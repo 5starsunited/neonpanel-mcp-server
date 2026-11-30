@@ -33,7 +33,7 @@ v2_lines AS (
         i.amount_type                                                AS breakdown_type,
         i.description                                                AS description,
         lowerUTF8(trimBoth(coalesce(s.name, '')))                    AS service_name,
-        upper(b.currency)                                            AS currency,
+        upper(h.currency)                                            AS currency,
         toFloat64(b.amount)                                          AS amount
     FROM app.invoices_v2 h
     INNER JOIN app.invoices_v2_items i ON i.invoice_id = h.id
@@ -41,6 +41,7 @@ v2_lines AS (
     LEFT JOIN app.services s ON toInt64(s.id) = toInt64(i.service_id)
     LEFT JOIN app.amazon_marketplaces m ON toInt64(m.id) = toInt64(h.marketplace_id)
     WHERE h.source = 'amazon'
+      AND h.deleted_at IS NULL
       AND toInt64(h.company_id) = (SELECT company_id FROM params)
 ),
 source_rows AS (
@@ -66,6 +67,10 @@ all_lines AS (
                 THEN breakdown_type || ':' || COALESCE(description, '')
             WHEN breakdown_type = 'FBADisposalFee' AND posted_date_day < toDate('2026-06-19')
                 THEN 'FBADisposalFee:legacy'
+            -- Tax Amazon charges on the ad invoice is an advertising cost, not sales tax
+            -- (clickhouse_etl migration 0098, as in the Amazon Profitability adapter).
+            WHEN breakdown_type = 'Tax' AND description = 'ProductAdsPayment'
+                THEN 'Tax:ProductAdsPayment'
             WHEN breakdown_type = 'Tax'
                  AND (description = 'Adjustment' OR endsWith(service_name, ' adjustment'))
                 THEN breakdown_type || ':' || COALESCE(description, '')

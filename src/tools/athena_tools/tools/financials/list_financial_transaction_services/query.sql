@@ -50,6 +50,7 @@ src AS (
     LEFT JOIN app.services s ON toInt64(s.id) = toInt64(i.service_id)
     CROSS JOIN params p
     WHERE h.source = 'amazon'
+      AND h.deleted_at IS NULL
       AND toInt64(h.company_id) = p.company_id
       AND (length(p.report_months) = 0 OR has(p.report_months, formatDateTime(toDate(b.date), '%Y-%m')))
       AND b.amount <> 0
