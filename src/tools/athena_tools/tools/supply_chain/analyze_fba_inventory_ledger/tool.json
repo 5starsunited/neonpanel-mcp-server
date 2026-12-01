@@ -1,0 +1,329 @@
+{
+  "name": "supply_chain_analyze_fba_inventory_ledger",
+  "description": "Analyze Amazon FBA inventory by fulfillment center and Amazon US region (West / Central / East) from the FBA Inventory Ledger (SP-API GET_LEDGER_SUMMARY_VIEW_DATA, daily, per fulfillment center). This is the same data as the \"FBA Inventory Ledger Summary by Fulfilment Centers\" table in the 60.0 FBA Inventory dashboard. Served from ClickHouse etl.fba_ledger_fc_daily_serving (deduplicated: newest report per company, seller and day), refreshed daily around 17:00 UTC; history starts 2026-02.\n\nIMPORTANT — flat input: pass all parameters at top level. Do NOT use nested query/filters/tool_specific wrappers.\n\nUse it when the user asks where FBA stock sits geographically (West vs East coast, a specific FC), how much was received / shipped / lost per region or FC, or wants the inventory ledger roll-up (starting balance → events → ending balance) for a date range. Other supply-chain tools treat FBA as one warehouse per marketplace and cannot answer per-FC or per-region questions.\n\nMETRICS (units):\n- starting_balance: balance on the first available day of the range\n- ending_balance: balance on the last available day of the range (per seller — sellers' reports can lag by a day or two)\n- in_transit_between_warehouses: units moving between FCs on the last day\n- receipts, customer_shipments, customer_returns, vendor_returns, warehouse_transfer_in_out, found, lost, damaged, disposed, other_events, unknown_events: summed over the range (Amazon sign convention: outflows are negative)\n- net_change = ending_balance - starting_balance\n- sku_count, fulfillment_center_count, first_date, last_date\nWith group_by containing \"date\" every row is one day and balances are that day's values.\n\nREGIONS (from the FC's US state in the NeonPanel Amazon FC dictionary):\n- West: WA, OR, CA, NV, AZ, UT, ID, MT, WY, CO, NM, AK, HI\n- Central: ND, SD, NE, KS, OK, TX, MN, IA, MO, AR, LA, WI, IL\n- East: all other US states\n- Non-US: FC belongs to another marketplace (CA, UK, EU, JP, ...)\n- Unknown: FC code missing from the dictionary. When results contain Unknown, meta.unmapped_fulfillment_centers lists the largest such FCs.\n\nDEFAULTS:\n- Date range: last 7 days ending today (reports lag 1-3 days; first_date/last_date show what was available).\n- group_by: [\"region\"]. Use [] for one total row, [\"region\", \"fulfillment_center\"] for FC detail, [\"region\", \"sku\"] for SKU split by region, [\"date\", \"region\"] for a daily trend.\n- All dispositions are included; pass disposition: [\"SELLABLE\"] for sellable stock only.\n\nEXAMPLES:\n- Sellable stock by region now: {company_id, disposition: [\"SELLABLE\"]}\n- Top West-coast FCs for a SKU: {company_id, sku: [\"ABC-1\"], region: [\"West\"], group_by: [\"fulfillment_center\"]}\n- November receipts and shipments by region: {company_id, date_from: \"2026-11-01\", date_to: \"2026-11-30\", group_by: [\"region\"]}\n\nRange is limited to 366 days. Requires view:quicksight_group.inventory_management_new or view:quicksight_group.finance-new for the company.",
+  "isConsequential": false,
+  "inputSchema": {
+    "type": "object",
+    "description": "Flat input for the FBA inventory ledger by fulfillment center / region",
+    "properties": {
+      "company_id": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Company identifier (required)"
+      },
+      "date_from": {
+        "type": "string",
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+        "description": "Start date (YYYY-MM-DD). Default: date_to minus 6 days."
+      },
+      "date_to": {
+        "type": "string",
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+        "description": "End date (YYYY-MM-DD). Default: today."
+      },
+      "group_by": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "region",
+            "fulfillment_center",
+            "state",
+            "country",
+            "sku",
+            "asin",
+            "fnsku",
+            "disposition",
+            "date",
+            "seller_id"
+          ]
+        },
+        "default": [
+          "region"
+        ],
+        "description": "Dimensions to group by. Default [\"region\"]; [] returns one total row."
+      },
+      "region": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "West",
+            "Central",
+            "East",
+            "Non-US",
+            "Unknown"
+          ]
+        },
+        "description": "Keep only these Amazon regions."
+      },
+      "fulfillment_center": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Amazon FC codes, e.g. [\"PHX7\", \"ABE8\"]. Case-insensitive exact match."
+      },
+      "country": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Marketplace code of the FC, e.g. [\"US\"], [\"CA\"]."
+      },
+      "sku": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Merchant SKUs (exact match)."
+      },
+      "asin": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "ASINs."
+      },
+      "fnsku": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "FNSKUs."
+      },
+      "disposition": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Inventory disposition, e.g. [\"SELLABLE\"], [\"DEFECTIVE\", \"CUSTOMER_DAMAGED\"]."
+      },
+      "sort_field": {
+        "type": "string",
+        "enum": [
+          "ending_balance",
+          "starting_balance",
+          "in_transit_between_warehouses",
+          "receipts",
+          "customer_shipments",
+          "customer_returns",
+          "lost",
+          "damaged",
+          "disposed",
+          "sku_count",
+          "fulfillment_center_count",
+          "first_date"
+        ],
+        "default": "ending_balance"
+      },
+      "sort_direction": {
+        "type": "string",
+        "enum": [
+          "asc",
+          "desc"
+        ],
+        "default": "desc"
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 5000,
+        "default": 200
+      }
+    },
+    "required": [
+      "company_id"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "items": {
+        "type": "array",
+        "description": "One row per group_by combination",
+        "items": {
+          "type": "object",
+          "properties": {
+            "region": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "fulfillment_center": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "country": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sku": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "asin": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "fnsku": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "disposition": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "date": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "seller_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "starting_balance": {
+              "type": "number"
+            },
+            "ending_balance": {
+              "type": "number"
+            },
+            "net_change": {
+              "type": "number"
+            },
+            "in_transit_between_warehouses": {
+              "type": "number"
+            },
+            "receipts": {
+              "type": "number"
+            },
+            "customer_shipments": {
+              "type": "number"
+            },
+            "customer_returns": {
+              "type": "number"
+            },
+            "vendor_returns": {
+              "type": "number"
+            },
+            "warehouse_transfer_in_out": {
+              "type": "number"
+            },
+            "found": {
+              "type": "number"
+            },
+            "lost": {
+              "type": "number"
+            },
+            "damaged": {
+              "type": "number"
+            },
+            "disposed": {
+              "type": "number"
+            },
+            "other_events": {
+              "type": "number"
+            },
+            "unknown_events": {
+              "type": "number"
+            },
+            "sku_count": {
+              "type": "number"
+            },
+            "fulfillment_center_count": {
+              "type": "number"
+            },
+            "first_date": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "last_date": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": true
+        }
+      },
+      "meta": {
+        "type": "object",
+        "properties": {
+          "company_id": {
+            "type": "integer"
+          },
+          "date_from": {
+            "type": "string"
+          },
+          "date_to": {
+            "type": "string"
+          },
+          "group_by": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "balance_rule": {
+            "type": "string"
+          },
+          "region_rule": {
+            "type": "string"
+          },
+          "unmapped_fulfillment_centers": {
+            "type": "array",
+            "description": "Largest FCs (by ending balance) that are missing from the FC dictionary and therefore reported as Unknown",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "row_count": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "required": [
+      "items",
+      "meta"
+    ]
+  }
+}

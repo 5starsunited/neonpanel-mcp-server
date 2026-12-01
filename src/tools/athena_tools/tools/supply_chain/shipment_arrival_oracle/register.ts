@@ -7,6 +7,8 @@ import { config } from '../../../../../config';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
+import { FC_REGIONS, fcRegionCteSql, loadFcRegionMap, type FcRegionEntry } from '../_fc_region';
+import { logger } from '../../../../../logging/logger';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{
@@ -29,6 +31,8 @@ const inputSchema = z
     min_days_in_transit: z.coerce.number().int().min(1).optional(),
     origin_country_code: z.array(z.string()).optional(),
     destination_country_code: z.array(z.string()).optional(),
+    destination_region: z.array(z.enum(FC_REGIONS)).optional(),
+    destination_fulfillment_center: z.array(z.string()).optional(),
     include_received: z.boolean().default(false).optional(),
     include_terminal_status: z.boolean().default(false).optional(),
     signal: z.array(z.enum(['Ghost Shipment', 'Delayed', 'On Track', 'Early Arrival'])).optional(),
@@ -44,6 +48,7 @@ const inputSchema = z
     sort_direction: z.enum(['asc', 'desc']).default('desc').optional(),
     limit: z.coerce.number().int().min(1).max(500).default(50).optional(),
     aggregate_by_route: z.boolean().default(false).optional(),
+    split_routes_by_destination_region: z.boolean().default(false).optional(),
   })
   .strict();
 
@@ -123,8 +128,24 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
       const filters = input;
       const isRouteMode = input.aggregate_by_route === true;
       
+      // Amazon FC -> US region map (ClickHouse). The tool still answers without it;
+      // regions then come back as 'Unknown' and a warning explains why.
+      const warnings: string[] = [];
+      let fcRegionMap = new Map<string, FcRegionEntry>();
+      try {
+        fcRegionMap = await loadFcRegionMap();
+      } catch (err) {
+        logger.warn({ err }, '[shipment_arrival_oracle] FC region map unavailable');
+        warnings.push('Amazon fulfillment center region lookup is unavailable; destination_region is reported as Unknown.');
+      }
+      const splitByRegion = input.split_routes_by_destination_region === true;
+
       const templateData: Record<string, string | number> = {
         company_id: companyId,
+        fc_region_cte: fcRegionCteSql(fcRegionMap),
+        destination_region_filter: '1=1',
+        destination_fc_filter: '1=1',
+        route_region_select: splitByRegion ? 's.destination_region' : 'CAST(NULL AS VARCHAR)',
         shipment_type_filter: '1=1',
         shipment_status_filter: "s.shipment_status NOT IN ('CLOSED', 'CANCELLED', 'DELETED', 'ERROR', 'ABANDONED')",
         destination_warehouse_filter: '1=1',
@@ -172,6 +193,18 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
 
       if (filters.destination_country_code && filters.destination_country_code.length > 0) {
         templateData.destination_country_filter = `s.destination_country_code IN (${toSqlStringList(filters.destination_country_code)})`;
+      }
+
+      // Amazon destination region / fulfillment center filters (FBA inbound shipments only)
+      if (filters.destination_region && filters.destination_region.length > 0) {
+        templateData.destination_region_filter = `s.destination_region IN (${toSqlStringList(filters.destination_region)})`;
+      }
+
+      if (filters.destination_fulfillment_center && filters.destination_fulfillment_center.length > 0) {
+        const fcs = filters.destination_fulfillment_center.map((fc) => fc.trim().toUpperCase()).filter(Boolean);
+        if (fcs.length > 0) {
+          templateData.destination_fc_filter = `UPPER(s.destination_fulfillment_center) IN (${toSqlStringList(fcs)})`;
+        }
       }
 
       // Delay threshold filter
@@ -283,6 +316,7 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
       if (isRouteMode) {
         return {
           mode: 'route_aggregation',
+          ...(warnings.length > 0 ? { warnings } : {}),
           summary: {
             total_routes: rows.length,
             total_shipments: rows.reduce((sum: number, r: any) => sum + (Number(r.total_shipments) || 0), 0),
@@ -292,6 +326,7 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
           routes: rows.map((row: any) => ({
             origin_warehouse: row.origin_warehouse,
             destination_warehouse: row.destination_warehouse,
+            ...(splitByRegion ? { destination_region: row.destination_region ?? null } : {}),
             origin_country: row.origin_country_code,
             destination_country: row.destination_country_code,
             shipment_counts: {
@@ -335,6 +370,13 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
         byDestination[dest] = (byDestination[dest] || 0) + 1;
       });
 
+      // Group FBA inbound shipments by Amazon destination region (West / Central / East)
+      const byDestinationRegion: Record<string, number> = {};
+      rows.forEach((r: any) => {
+        if (!r.destination_region) return;
+        byDestinationRegion[r.destination_region] = (byDestinationRegion[r.destination_region] || 0) + 1;
+      });
+
       const summary = {
         total_shipments: rows.length,
         in_transit_count: rows.filter((r: any) => !r.arrived_at).length,
@@ -347,20 +389,26 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
           stuck_in_transit: stuckInTransit.length,
         },
         by_destination: byDestination,
+        by_destination_region: byDestinationRegion,
       };
 
       return {
+        ...(warnings.length > 0 ? { warnings } : {}),
         summary,
         shipments: rows.map((row: any) => ({
           shipment_id: row.shipment_id,
           shipment_name: row.shipment_name,
           ref_number: row.ref_number,
+          shipment_type: row.shipment_type,
           shipment_status: row.shipment_status,
           route: {
             origin: row.original_warehouse_name,
             origin_country: row.origin_country_code,
             destination: row.destination_warehouse_name,
             destination_country: row.destination_country_code,
+            destination_fulfillment_center: row.destination_fulfillment_center ?? null,
+            destination_state: row.destination_state ?? null,
+            destination_region: row.destination_region ?? null,
           },
           timing: {
             date_shipped: row.date_shipped,
