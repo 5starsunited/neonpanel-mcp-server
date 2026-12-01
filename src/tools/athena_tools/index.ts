@@ -77,6 +77,7 @@ import { registerFinancialsListUnmappedStatementTransactionsTool } from './tools
 import { registerShopifyListInventoryBalancesTool } from './tools/shopify/list_shopify_inventory_balances/register';
 import { registerShopifyListOrdersTool } from './tools/shopify/list_shopify_orders/register';
 import { registerAccountLookupAsinCatalogTool } from './tools/account/lookup_asin_catalog/register';
+import { registerDeliveryMonitorTools } from './tools/delivery_monitor';
 
 export function registerAthenaTools(registry: ToolRegistry) {
   // Keep this list small and explicit to control ordering in tools/list.
@@ -122,6 +123,7 @@ export function registerAthenaTools(registry: ToolRegistry) {
   registerBrandAnalyticsClusterSearchTermsTool(registry);
   registerBrandAnalyticsCreateUserIntentClusterTool(registry);
   registerBrandAnalyticsListUserIntentClustersTool(registry);
+  registerDeliveryMonitorTools(registry);
   registerCogsAnalyzeFifoCogsTool(registry);
   registerCogsListFifoTransactionsTool(registry);
   registerCogsListLostBatchesTool(registry);

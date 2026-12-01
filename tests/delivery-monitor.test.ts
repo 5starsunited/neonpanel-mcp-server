@@ -1,0 +1,171 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { ToolRegistry } from '../src/tools/types';
+import { registerDeliveryMonitorTools } from '../src/tools/athena_tools/tools/delivery_monitor';
+import { classify, DEFAULT_CUTOFFS, signalFor } from '../src/tools/athena_tools/tools/delivery_monitor/_parser';
+import { effectiveRegions, nextCaptureDate, localParts } from '../src/tools/athena_tools/tools/delivery_monitor/_common';
+import {
+  buildListSignalsSql,
+  inputSchema as listSignalsInput,
+} from '../src/tools/athena_tools/tools/delivery_monitor/list_signals/register';
+import { mergeRow, inputSchema as writeTrackedInput } from '../src/tools/athena_tools/tools/delivery_monitor/write_tracked_asins/register';
+import { validateCutoffs } from '../src/tools/athena_tools/tools/delivery_monitor/write_ryg_thresholds/register';
+import { shapeDigest } from '../src/tools/athena_tools/tools/delivery_monitor/get_daily_digest/register';
+import { resolveWindow } from '../src/tools/athena_tools/tools/delivery_monitor/get_asin_history/register';
+
+const golden = JSON.parse(
+  fs.readFileSync(path.join(__dirname, 'fixtures/delivery_monitor_golden_messages.json'), 'utf8'),
+).cases as Array<{ message: string; capture_date: string; tier: string; fastest?: number; standard?: number; cutoffs?: Record<string, number> }>;
+
+function resultWith(message: string, seller = 'Acme Store') {
+  return {
+    datetime: '2026-12-01 18:05:12 +00:00',
+    check_url: 'https://www.amazon.com/dp/X',
+    items: [
+      {
+        type: 'amazon_seller_main_item',
+        seller_name: seller,
+        condition: 'New',
+        price: { current: 19.99, currency: 'USD' },
+        delivery_info: { delivery_message: message },
+      },
+    ],
+  };
+}
+
+test('registers the eleven delivery_monitor tools within the connector name limit', () => {
+  const registry = new ToolRegistry();
+  registerDeliveryMonitorTools(registry);
+  const names = registry.list().map((t) => t.name);
+  assert.equal(names.length, 11);
+  for (const name of names) {
+    assert.ok(name.startsWith('delivery_monitor_'), name);
+    assert.ok(`mcp_neonpanel_${name}`.length <= 64, name);
+  }
+  const writes = registry.list().filter((t) => t.isConsequential).map((t) => t.name).sort();
+  assert.deepEqual(writes, [
+    'delivery_monitor_run_check',
+    'delivery_monitor_write_regions',
+    'delivery_monitor_write_ryg_thresholds',
+    'delivery_monitor_write_tracked_asins',
+  ]);
+});
+
+test('TypeScript parser matches the shared golden set (same file as the Python worker)', () => {
+  for (const c of golden) {
+    const r = classify(resultWith(c.message), c.capture_date, { cutoffs: { ...DEFAULT_CUTOFFS, ...(c.cutoffs ?? {}) } });
+    assert.equal(r.tier, c.tier, c.message);
+    if (c.fastest !== undefined) assert.equal(r.days_to_delivery_fastest, c.fastest, c.message);
+    if (c.standard !== undefined) assert.equal(r.days_to_delivery_standard, c.standard, c.message);
+  }
+});
+
+test('parser precedence: buy box loss, failed task, UNKNOWN never red', () => {
+  const lost = classify(resultWith('FREE delivery Tomorrow', 'Reseller'), '2026-12-01', { expectedSeller: 'Acme Store' });
+  assert.equal(lost.tier, 'NO_BUYBOX');
+  assert.equal(lost.is_expected_seller, false);
+  assert.equal(classify(null, '2026-12-01', { taskOk: false }).tier, 'UNKNOWN');
+  assert.equal(signalFor('UNKNOWN', { UNKNOWN: 'red' }), 'grey');
+  assert.equal(classify({ items: [] }, '2026-12-01').tier, 'OUT_OF_STOCK');
+});
+
+test('write_tracked_asins validates ASINs and keeps omitted fields on update', () => {
+  assert.throws(() =>
+    writeTrackedInput.parse({ company_id: 1, reason: 'seed list', writes: [{ marketplace: 'US', asin: 'X123' }] }),
+  );
+  const parsed = writeTrackedInput.parse({
+    company_id: 1,
+    reason: 'seed list',
+    writes: [{ marketplace: 'US', asin: ' b0b61478t9 ', priority: 2 }],
+  });
+  assert.equal(parsed.writes![0].asin, 'B0B61478T9');
+  const row = mergeRow(
+    { asin: 'B0B61478T9', marketplace_id: 'ATVPDKIKX0DER', is_active: 1, brand: 'Acme', tags: ['hero'], created_at: '2026-11-01' },
+    parsed.writes![0],
+    { companyId: 1, marketplaceId: 'ATVPDKIKX0DER', version: '2026-12-01T00:00:00Z', userId: 'u', reason: 'seed list' },
+  );
+  assert.equal(row.brand, 'Acme');
+  assert.deepEqual(row.tags, ['hero']);
+  assert.equal(row.priority, 2);
+  assert.equal(row.created_at, '2026-11-01');
+  const cleared = mergeRow(
+    { asin: 'B0B61478T9', marketplace_id: 'M', is_active: 1, brand: 'Acme' },
+    { marketplace: 'US', asin: 'B0B61478T9', brand: null },
+    { companyId: 1, marketplaceId: 'M', version: 'v', userId: 'u', reason: 'clear brand' },
+  );
+  assert.equal(cleared.brand, '');
+});
+
+test('threshold cut-offs must stay ordered', () => {
+  assert.equal(validateCutoffs({ one_day_max_days: 1, two_day_max_days: 3, standard_max_days: 5 }), null);
+  assert.match(String(validateCutoffs({ one_day_max_days: 2, two_day_max_days: 1, standard_max_days: 5 })), /must satisfy/);
+});
+
+test('regions: company rows override defaults; capture dates follow local time', () => {
+  const rows = [
+    { company_id: 0, region_code: 'EAST', zip: '10001', location_code: 0, timezone: 'America/New_York', capture_time: '10:00', is_active: 1 },
+    { company_id: 0, region_code: 'WEST', zip: '90210', location_code: 9030997, timezone: 'America/Los_Angeles', capture_time: '10:00', is_active: 1 },
+    { company_id: 7, region_code: 'WEST', zip: '90210', location_code: 9030997, timezone: 'America/Los_Angeles', capture_time: '10:00', is_active: 0 },
+  ];
+  const eff = effectiveRegions(rows, 7);
+  assert.deepEqual(eff.map((r) => [r.region_code, r.is_active, r.source]), [['EAST', 1, 'default'], ['WEST', 0, 'company']]);
+  // 2026-12-02 03:00 UTC is still Dec 1 in Los Angeles.
+  assert.equal(localParts(new Date('2026-12-02T03:00:00Z'), 'America/Los_Angeles').date, '2026-12-01');
+  // Before the 10:00 capture hour -> today; after it -> tomorrow.
+  assert.equal(nextCaptureDate({ timezone: 'America/New_York', capture_time: '10:00' }, new Date('2026-12-01T14:00:00Z')), '2026-12-01');
+  assert.equal(nextCaptureDate({ timezone: 'America/New_York', capture_time: '10:00' }, new Date('2026-12-01T17:00:00Z')), '2026-12-02');
+});
+
+test('list_signals answers the four spec questions with the right filters', () => {
+  const sql = (args: Record<string, unknown>) =>
+    buildListSignalsSql(listSignalsInput.parse({ company_ids: [5], ...args }), [5]).filtered;
+
+  const q1 = sql({ view: 'region', region_code: ['WEST'], signal: ['red'], signal_changed: true });
+  assert.match(q1, /s\.signal IN \('red'\)/);
+  assert.match(q1, /s\.region_code IN \('WEST'\)/);
+  assert.match(q1, /s\.signal_changed = 1/);
+  assert.match(q1, /latest_date AS/);
+
+  const q3 = sql({ pattern: ['REGIONAL_GAP'], min_days_in_signal: 3 });
+  assert.match(q3, /r\.pattern IN \('REGIONAL_GAP'\)/);
+  assert.match(q3, /x\.days_in_current_signal >= 3/);
+
+  const q4 = sql({ view: 'region', tier: ['NO_BUYBOX'], date_from: '2026-11-25', date_to: '2026-12-01' });
+  assert.match(q4, /s\.capture_date >= toDate\('2026-11-25'\)/);
+  assert.doesNotMatch(q4, /latest_date AS/);
+
+  // Tenant scope is applied to every source.
+  for (const q of [q1, q3, q4]) {
+    assert.match(q, /company_id IN \(5\)/);
+    assert.doesNotMatch(q, /company_id IN \(5, /);
+  }
+  assert.throws(() => listSignalsInput.parse({ company_ids: [5], date: '2026-12-01', date_from: '2026-11-01' }));
+  // String filters are escaped.
+  assert.match(sql({ brand: ["O'Brien"] }), /O\\'Brien/);
+});
+
+test('digest buckets, caps and data-completeness', () => {
+  const base = { company_id: 1, as_of_date: '2026-12-01', captured_now: 1, brand: 'B', priority: 1, check_url: '' };
+  const rows = [
+    { ...base, asin: 'A1', region_code: 'WEST', signal_now: 'red', tier_now: 'SLOW', signal_then: 'green', days_in_signal: 1, severity_score: 55, digest_bucket: 'new_red' },
+    { ...base, asin: 'A2', region_code: 'EAST', signal_now: 'green', tier_now: 'ONE_DAY', signal_then: 'red', days_in_signal: 1, severity_score: 5, digest_bucket: 'recovered' },
+    { ...base, asin: 'A3', region_code: 'EAST', signal_now: 'red', tier_now: 'OUT_OF_STOCK', signal_then: 'red', days_in_signal: 5, severity_score: 88, digest_bucket: 'persistent_red' },
+    { ...base, asin: 'A4', region_code: 'EAST', signal_now: 'grey', tier_now: 'UNKNOWN', signal_then: 'green', days_in_signal: 1, severity_score: 0, digest_bucket: 'other' },
+  ];
+  const [d] = shapeDigest(rows, { minSeverity: 10, onlyChanges: true, expectedRegions: new Map([[1, ['EAST', 'WEST', 'CENTRAL']]]) });
+  assert.equal(d.new_red.total, 1);
+  assert.equal(d.persistent_red.items[0].days_in_red, 5);
+  assert.equal(d.recovered.total, 0); // below min_severity
+  assert.equal(d.data_complete, false);
+  assert.deepEqual(d.data_quality.regions_not_captured, ['CENTRAL']);
+  assert.equal(d.data_quality.unknown_captures, 1);
+  assert.equal(d.headline.counts_by_signal.red, 2);
+  assert.ok(JSON.stringify(d).length < 20_000);
+});
+
+test('history window defaults to 30 days and reports its length', () => {
+  assert.deepEqual(resolveWindow(undefined, '2026-12-01'), { from: '2026-11-01', to: '2026-12-01', days: 30 });
+  assert.equal(resolveWindow('2026-08-01', '2026-12-01').days, 122);
+});

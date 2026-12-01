@@ -44,6 +44,13 @@ export class NeonpanelMcpStack extends cdk.Stack {
       'ClickhouseSecret',
       'neonpanel-mcp/clickhouse',
     );
+    // DataForSEO credentials for delivery_monitor_run_check (keys `login`, `password`).
+    // Same secret the clickhouse_etl delivery monitor worker uses.
+    const dataforseoSecret = secretsmanager.Secret.fromSecretNameV2(
+      this,
+      'DataForSeoSecret',
+      'delivery-monitor/dataforseo',
+    );
 
     const service = new ecsPatterns.ApplicationLoadBalancedFargateService(this, 'NeonpanelMcpService', {
       cluster,
@@ -88,6 +95,8 @@ export class NeonpanelMcpStack extends cdk.Stack {
         },
         secrets: {
           CLICKHOUSE_PASSWORD: ecs.Secret.fromSecretsManager(clickhouseSecret, 'password'),
+          DATAFORSEO_LOGIN: ecs.Secret.fromSecretsManager(dataforseoSecret, 'login'),
+          DATAFORSEO_PASSWORD: ecs.Secret.fromSecretsManager(dataforseoSecret, 'password'),
         },
         logDriver: ecs.LogDrivers.awsLogs({ streamPrefix: 'neonpanel-mcp', logGroup }),
       },
