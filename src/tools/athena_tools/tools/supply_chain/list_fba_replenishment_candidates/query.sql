@@ -123,9 +123,11 @@ snapshot_rows AS (
         JSONExtractArrayRaw(coalesce(pil.fba_shipments_json, '[]')))),
       0
     )) AS fba_inbound_units,
-    -- Revenue class comes from the snapshot, which ranks every item of the company and
-    -- country. Ranking only the rows left after SKU/ASIN filters made a single-SKU query
-    -- always land in class D.
+    -- Revenue class comes from the snapshot (etl.sku_classification_last30_by_marketplace):
+    -- each item's own share of the company's 30-day marketplace revenue against the
+    -- company's thresholds (defaults A >= 10%, B >= 3%, C >= 0.5%, else D). The tool used
+    -- to compute its own cumulative 80/95/99% class over the filtered rows, which disagreed
+    -- with every other tool.
     pil.revenue_abcd_class AS snapshot_revenue_abcd_class,
     pil.revenue_abcd_class_description AS snapshot_revenue_abcd_class_description,
     pil.pareto_abc_class AS snapshot_pareto_abc_class,
@@ -247,19 +249,15 @@ t_velocity AS (
 t_classed AS (
   SELECT
     velocity.*,
-    coalesce(velocity.snapshot_revenue_abcd_class, 'D') AS revenue_abcd_class,
-    coalesce(velocity.snapshot_pareto_abc_class, 'C') AS pareto_abc_class
+    -- NULL when the snapshot has not classified the item (no Amazon restock row)
+    velocity.snapshot_revenue_abcd_class AS revenue_abcd_class,
+    velocity.snapshot_pareto_abc_class AS pareto_abc_class
   FROM t_velocity AS velocity
 )
 SELECT
   t.company_id AS company_id,
   t.revenue_abcd_class AS revenue_abcd_class,
-  coalesce(t.snapshot_revenue_abcd_class_description, CASE t.revenue_abcd_class
-    WHEN 'A' THEN 'Top 80% of 30d revenue (cumulative)'
-    WHEN 'B' THEN 'Next 15% of 30d revenue (80%-95% cumulative)'
-    WHEN 'C' THEN 'Next 4% of 30d revenue (95%-99% cumulative)'
-    ELSE 'Remaining / no revenue (bottom 1%+ or zero)'
-  END) AS revenue_abcd_class_description,
+  coalesce(t.snapshot_revenue_abcd_class_description, 'Unclassified') AS revenue_abcd_class_description,
   t.pareto_abc_class AS pareto_abc_class,
   t.child_asin AS child_asin,
   t.parent_asin AS parent_asin,

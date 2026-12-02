@@ -42,8 +42,11 @@ test('stock risk sort maps to ORDER BY and falls back with a warning', () => {
 
 test('FBA replenishment takes revenue class from the snapshot and reports in-transit units', () => {
   const sql = read('list_fba_replenishment_candidates', 'query.sql');
-  // Ranking only the filtered rows put a single-SKU query in class D.
+  // The tool used its own cumulative 80/95/99% rule over the filtered rows; the company rule
+  // (own revenue share vs company thresholds) lives in the snapshot.
   assert.doesNotMatch(sql, /sum\(velocity\.revenue_30d\) OVER/);
+  assert.doesNotMatch(sql, /cumulative\)'|no revenue/);
+  assert.doesNotMatch(sql, /coalesce\(velocity\.snapshot_revenue_abcd_class, 'D'\)/);
   assert.match(sql, /pil\.revenue_abcd_class AS snapshot_revenue_abcd_class/);
   assert.match(sql, /pil\.pareto_abc_class AS snapshot_pareto_abc_class/);
   assert.doesNotMatch(sql, /CAST\(NULL, 'Nullable\(Int64\)'\) AS fba_inbound/);
