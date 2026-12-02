@@ -52,3 +52,12 @@ test('route SQL measures transit on received shipments only', () => {
   assert.match(sql, /AS p95_days_in_transit/);
   assert.match(sql, /AS oldest_in_transit_days/);
 });
+
+test('cancelled shipments are excluded; route mode keeps closed ones for lane stats', () => {
+  const shipments = render('query.sql', { company_id: 106 });
+  assert.match(shipments, /COALESCE\(s\.document_status_code, -1\) NOT IN \(8, 9, 10, 11\)/);
+  assert.match(shipments, /UPPER\(COALESCE\(amazon_status, ''\)\) NOT IN \('CANCELLED', 'DELETED', 'ERROR'\)/);
+  const routes = render('query-routes.sql', { company_id: 106, aggregate_by_route: true });
+  assert.match(routes, /NOT IN \(9, 10, 11\)/);
+  assert.doesNotMatch(routes, /NOT IN \(8, 9, 10, 11\)/);
+});

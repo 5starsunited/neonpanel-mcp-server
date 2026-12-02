@@ -94,34 +94,64 @@ inventory_base AS (
     AND (empty(p.revenue_abcd_classes) OR has(p.revenue_abcd_classes, pil.revenue_abcd_class))
 ),
 
-velocity_calculations AS (
+-- Inbound arrival per scenario. Each fba_shipments_json entry carries the lane lead time
+-- (p50/p80/p95_days, counted from the ship date), so the days still to wait are
+-- lead time - days since shipped. Entries with no lead time or ship date are left out.
+inbound_arrivals AS (
   SELECT
     ib.*,
+    arrayFilter(x -> JSONExtractString(x, 'shipped') != 'N/A', ib.inbound_entries) AS dated_entries,
+    arrayMap(x -> dateDiff('day', toDateOrNull(JSONExtractString(x, 'shipped')), today()), dated_entries) AS days_since_shipped,
+    arrayFilter(d -> d IS NOT NULL, arrayMap((x, age) -> if(toFloat64OrZero(JSONExtractString(x, 'p50_days')) > 0 AND age IS NOT NULL,
+      greatest(0.0, toFloat64OrZero(JSONExtractString(x, 'p50_days')) - age), NULL), dated_entries, days_since_shipped)) AS remaining_p50,
+    arrayFilter(d -> d IS NOT NULL, arrayMap((x, age) -> if(toFloat64OrZero(JSONExtractString(x, 'p80_days')) > 0 AND age IS NOT NULL,
+      greatest(0.0, toFloat64OrZero(JSONExtractString(x, 'p80_days')) - age), NULL), dated_entries, days_since_shipped)) AS remaining_p80,
+    arrayFilter(d -> d IS NOT NULL, arrayMap((x, age) -> if(toFloat64OrZero(JSONExtractString(x, 'p95_days')) > 0 AND age IS NOT NULL,
+      greatest(0.0, toFloat64OrZero(JSONExtractString(x, 'p95_days')) - age), NULL), dated_entries, days_since_shipped)) AS remaining_p95
+  FROM inventory_base AS ib
+),
+
+velocity_calculations AS (
+  SELECT
+    ia.*,
     p.min_days_of_supply AS min_days_of_supply,
 
-    -- Inbound: units and the latest p50/p80/p95 arrival (conservative: worst shipment)
-    toFloat64(arraySum(arrayMap(x -> toInt64OrZero(JSONExtractString(x, 'qty')), ib.inbound_entries))) AS inbound_units,
-    length(arrayDistinct(arrayMap(x -> JSONExtractString(x, 'ref'), ib.inbound_entries))) AS inbound_shipment_count,
-    greatest(0.0, arrayMax(arrayPushBack(arrayMap(x -> toFloat64OrZero(JSONExtractString(x, 'p50_days')), ib.inbound_entries), 0.0))
-      - p.p80_arrival_buffer_days) AS inbound_p50_days,
-    greatest(0.0, arrayMax(arrayPushBack(arrayMap(x -> toFloat64OrZero(JSONExtractString(x, 'p80_days')), ib.inbound_entries), 0.0))
-      - p.p80_arrival_buffer_days) AS inbound_p80_days,
-    greatest(0.0, arrayMax(arrayPushBack(arrayMap(x -> toFloat64OrZero(JSONExtractString(x, 'p95_days')), ib.inbound_entries), 0.0))
-      - p.p80_arrival_buffer_days) AS inbound_p95_days,
+    toFloat64(arraySum(arrayMap(x -> toInt64OrZero(JSONExtractString(x, 'qty')), ia.inbound_entries))) AS inbound_units,
+    length(arrayDistinct(arrayMap(x -> JSONExtractString(x, 'ref'), ia.inbound_entries))) AS inbound_shipment_count,
+    -- Days until the first inbound shipment arrives (first relief), less the optional buffer.
+    -- NULL when nothing inbound has a usable estimate.
+    if(empty(ia.remaining_p50), NULL, greatest(0.0, arrayMin(ia.remaining_p50) - p.p80_arrival_buffer_days)) AS inbound_p50_days,
+    if(empty(ia.remaining_p80), NULL, greatest(0.0, arrayMin(ia.remaining_p80) - p.p80_arrival_buffer_days)) AS inbound_p80_days,
+    if(empty(ia.remaining_p95), NULL, greatest(0.0, arrayMin(ia.remaining_p95) - p.p80_arrival_buffer_days)) AS inbound_p95_days,
 
-    p.weight_30d * ib.sales_velocity_30d + p.weight_7d * ib.sales_velocity_7d + p.weight_3d * ib.sales_velocity_3d
+    p.weight_30d * ia.sales_velocity_30d + p.weight_7d * ia.sales_velocity_7d + p.weight_3d * ia.sales_velocity_3d
       AS weighted_velocity,
-    if(p.include_warehouse_stock, ib.current_fba_stock + ib.warehouse_stock, ib.current_fba_stock) AS total_available_stock
-  FROM inventory_base AS ib
+    if(p.include_warehouse_stock, ia.current_fba_stock + ia.warehouse_stock, ia.current_fba_stock) AS total_available_stock
+  FROM inbound_arrivals AS ia
   CROSS JOIN params AS p
 ),
 
 dos AS (
+  -- Days of supply per arrival scenario:
+  --   no sales                      -> 999
+  --   nothing inbound with an ETA   -> FBA stock / velocity
+  --   stock runs out before arrival -> negative: days of stockout before the first arrival
+  --   otherwise                     -> (FBA stock + all inbound units) / velocity
   SELECT
     v.*,
-    if(v.weighted_velocity > 0, v.current_fba_stock / v.weighted_velocity, 999.0) AS days_of_supply_p50,
-    if(v.weighted_velocity > 0, v.current_fba_stock / v.weighted_velocity, 999.0) AS days_of_supply_p80,
-    if(v.weighted_velocity > 0, v.current_fba_stock / v.weighted_velocity, 999.0) AS days_of_supply_p95
+    if(v.weighted_velocity > 0, v.current_fba_stock / v.weighted_velocity, 999.0) AS fba_days_of_supply,
+    multiIf(v.weighted_velocity <= 0, 999.0,
+            v.inbound_p50_days IS NULL, v.current_fba_stock / v.weighted_velocity,
+            v.current_fba_stock / v.weighted_velocity < v.inbound_p50_days, v.current_fba_stock / v.weighted_velocity - v.inbound_p50_days,
+            (v.current_fba_stock + v.inbound_units) / v.weighted_velocity) AS days_of_supply_p50,
+    multiIf(v.weighted_velocity <= 0, 999.0,
+            v.inbound_p80_days IS NULL, v.current_fba_stock / v.weighted_velocity,
+            v.current_fba_stock / v.weighted_velocity < v.inbound_p80_days, v.current_fba_stock / v.weighted_velocity - v.inbound_p80_days,
+            (v.current_fba_stock + v.inbound_units) / v.weighted_velocity) AS days_of_supply_p80,
+    multiIf(v.weighted_velocity <= 0, 999.0,
+            v.inbound_p95_days IS NULL, v.current_fba_stock / v.weighted_velocity,
+            v.current_fba_stock / v.weighted_velocity < v.inbound_p95_days, v.current_fba_stock / v.weighted_velocity - v.inbound_p95_days,
+            (v.current_fba_stock + v.inbound_units) / v.weighted_velocity) AS days_of_supply_p95
   FROM velocity_calculations AS v
 ),
 
@@ -142,9 +172,9 @@ risk_classification AS (
     END AS supply_buffer_risk_tier,
 
     -- Velocity thresholds (units/day at which risk boundary is crossed)
-    if(d.current_fba_stock >= 0, d.current_fba_stock / greatest(0.1, d.inbound_p50_days), 999.0) AS stockout_critical_velocity_p50,
-    if(d.current_fba_stock >= 0, d.current_fba_stock / greatest(0.1, d.inbound_p80_days), 999.0) AS stockout_critical_velocity_p80,
-    if(d.current_fba_stock >= 0, d.current_fba_stock / greatest(0.1, d.inbound_p95_days), 999.0) AS stockout_critical_velocity_p95,
+    if(d.inbound_p50_days IS NULL, 999.0, d.current_fba_stock / greatest(0.1, d.inbound_p50_days)) AS stockout_critical_velocity_p50,
+    if(d.inbound_p80_days IS NULL, 999.0, d.current_fba_stock / greatest(0.1, d.inbound_p80_days)) AS stockout_critical_velocity_p80,
+    if(d.inbound_p95_days IS NULL, 999.0, d.current_fba_stock / greatest(0.1, d.inbound_p95_days)) AS stockout_critical_velocity_p95,
     if(d.weighted_velocity > 0, d.current_fba_stock / greatest(0.1, toFloat64(d.min_days_of_supply)), 0.0) AS supply_buffer_critical_velocity
   FROM dos AS d
 )
@@ -183,6 +213,7 @@ SELECT
   r.days_of_supply_p50 AS days_of_supply_p50,
   r.days_of_supply_p80 AS days_of_supply_p80,
   r.days_of_supply_p95 AS days_of_supply_p95,
+  r.fba_days_of_supply AS fba_days_of_supply,
 
   r.stockout_risk_tier AS stockout_risk_tier,
   r.supply_buffer_risk_tier AS supply_buffer_risk_tier,

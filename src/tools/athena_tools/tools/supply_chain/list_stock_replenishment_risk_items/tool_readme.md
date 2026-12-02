@@ -104,7 +104,11 @@ Supply buffer risk: ok (exclude critical/moderate)
 2. **Inventory Aggregation**: Combine FBA stock (available + fc_transfer + fc_processing) + warehouse stock
 3. **Inbound Parsing**: Extract shipment counts, quantities, and arrival confidence levels
 4. **Velocity Weighting**: Apply user-configured weights to 30d/7d/3d windows
-5. **Days-of-Supply Calculation**: Compute three scenarios (p50/p80/p95) accounting for inbound arrivals
+5. **Days-of-Supply Calculation**: Compute three scenarios (p50/p80/p95) accounting for inbound arrivals.
+   Days until arrival = lane lead time (p50/p80/p95_days in fba_shipments_json) minus days since the shipment was shipped,
+   taken for the first shipment to arrive (inbound_pXX_days). days_of_supply_pXX is negative (days of stockout) when FBA
+   stock runs out before that arrival, otherwise (FBA stock + all inbound units) / weighted velocity. With nothing inbound
+   it is FBA stock / weighted velocity (also returned as fba_days_of_supply). No sales gives 999.
 6. **Risk Classification**: Assign stockout risk and buffer risk tiers based on calculated days-of-supply
 7. **Velocity Thresholds**: Derive critical velocity benchmarks (units/day) for each risk boundary
 8. **Warehouse Ranking**: Identify viable warehouse transfers and PO alternatives

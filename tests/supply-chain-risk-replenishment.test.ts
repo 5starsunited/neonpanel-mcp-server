@@ -53,3 +53,21 @@ test('FBA replenishment takes revenue class from the snapshot and reports in-tra
   assert.match(sql, /pil\.fba_quantity_in_transit/);
   assert.match(sql, /t\.fba_inbound_units AS fba_inbound/);
 });
+
+test('stock risk days of supply count inbound arriving after days already in transit', () => {
+  const sql = read('list_stock_replenishment_risk_items', 'query.sql');
+  // p50_days in fba_shipments_json is the lane lead time from the ship date, not days left.
+  assert.match(sql, /dateDiff\('day', toDateOrNull\(JSONExtractString\(x, 'shipped'\)\), today\(\)\)/);
+  assert.match(sql, /arrayMin\(ia\.remaining_p80\)/);
+  assert.match(sql, /\(v\.current_fba_stock \+ v\.inbound_units\) \/ v\.weighted_velocity\) AS days_of_supply_p80/);
+});
+
+test('arrival oracle: sku filter and prefix-only ref search', async () => {
+  const { buildTemplateData, inputSchema } = await import(
+    '../src/tools/athena_tools/tools/supply_chain/shipment_arrival_oracle/register'
+  );
+  const data = buildTemplateData(inputSchema.parse({ company_id: 106, search: 'SC', sku: ["5SU-MFC-SEAT'X"] }), '');
+  assert.match(String(data.search_filter), /LOWER\(s\.ref_number\) LIKE LOWER\('SC%'\)/);
+  assert.match(String(data.sku_filter), /ap\.sku IN \('5SU-MFC-SEAT''X'\)/);
+  assert.equal(buildTemplateData(inputSchema.parse({ company_id: 106 }), '').sku_filter, '1=1');
+});

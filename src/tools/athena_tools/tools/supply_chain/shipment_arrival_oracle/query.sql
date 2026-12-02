@@ -15,6 +15,10 @@ shipments AS (
       ELSE 'REGULAR'
     END AS shipment_type,
     afis.destination_fulfillment_center_id AS destination_fulfillment_center,
+    -- The snapshot's shipment_status is generic ("FBA INBOUND"); cancellation and closure
+    -- live on the shipment document and the Amazon inbound shipment.
+    ishp.status AS document_status_code,
+    afis.amazon_status AS amazon_status,
     fcr.fc_state AS destination_state,
     CASE
       WHEN afis.destination_fulfillment_center_id IS NULL THEN NULL
@@ -47,6 +51,8 @@ lane_samples AS (
     AND date_shipped IS NOT NULL
     AND CAST(date_shipped AS DATE) >= DATE_ADD('day', -{{lane_history_days}}, CURRENT_DATE)
     AND shipment_status NOT IN ('CANCELLED', 'DELETED', 'ERROR', 'ABANDONED')
+    AND COALESCE(document_status_code, -1) NOT IN (9, 10, 11)
+    AND UPPER(COALESCE(amazon_status, '')) NOT IN ('CANCELLED', 'DELETED', 'ERROR')
     AND DATE_DIFF('day', CAST(date_shipped AS DATE), CAST(arrived_at AS DATE)) > 0
 ),
 
@@ -110,6 +116,8 @@ enriched AS (
     e.ref_number,
     e.shipment_type,
     e.shipment_status,
+    e.document_status_code,
+    e.amazon_status,
     e.original_warehouse_name,
     e.destination_warehouse_name,
     e.destination_fulfillment_center,
@@ -162,6 +170,7 @@ SELECT
   s.ref_number,
   s.shipment_type,
   s.shipment_status,
+  s.amazon_status,
   s.original_warehouse_name,
   s.destination_warehouse_name,
   s.destination_fulfillment_center,
@@ -237,6 +246,7 @@ WHERE {{shipment_type_filter}}
   AND {{shipped_before_filter}}
   AND {{eta_before_filter}}
   AND {{search_filter}}
+  AND {{sku_filter}}
 
 ORDER BY {{sort_clause}}
 LIMIT {{limit}}

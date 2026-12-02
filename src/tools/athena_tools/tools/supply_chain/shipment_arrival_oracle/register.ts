@@ -41,6 +41,7 @@ export const inputSchema = z
     eta_before: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     search: z.string().optional(),
     ref_number: z.string().optional(),
+    sku: z.array(z.string()).optional(),
     sort_field: z
       .enum(['delay_days', 'days_in_transit', 'tracked_eta', 'p80_eta', 'date_shipped', 'shipment_name', 'urgency_score'])
       .default('delay_days')
@@ -56,6 +57,10 @@ export type Input = z.infer<typeof inputSchema>;
 
 function isTrue(value: unknown): boolean {
   return value === true || value === 'true';
+}
+
+function escapeLike(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
 }
 
 function toSqlStringList(items: string[]): string {
@@ -83,7 +88,12 @@ export function buildTemplateData(input: Input, fcRegionCte: string): Record<str
     destination_fc_filter: '1=1',
     route_region_select: splitByRegion ? 's.destination_region' : 'CAST(NULL AS VARCHAR)',
     shipment_type_filter: '1=1',
-    shipment_status_filter: "s.shipment_status NOT IN ('CLOSED', 'CANCELLED', 'DELETED', 'ERROR', 'ABANDONED')",
+    // Terminal = closed/cancelled/deleted/error on the snapshot, the shipment document
+    // (status 8 Closed, 9 Cancelled, 10 Deleted, 11 Error) or the Amazon inbound shipment.
+    shipment_status_filter:
+      "(s.shipment_status NOT IN ('CLOSED', 'CANCELLED', 'DELETED', 'ERROR', 'ABANDONED')" +
+      ' AND COALESCE(s.document_status_code, -1) NOT IN (8, 9, 10, 11)' +
+      " AND UPPER(COALESCE(s.amazon_status, '')) NOT IN ('CLOSED', 'CANCELLED', 'DELETED', 'ERROR'))",
     destination_warehouse_filter: '1=1',
     original_warehouse_filter: '1=1',
     origin_country_filter: '1=1',
@@ -98,6 +108,7 @@ export function buildTemplateData(input: Input, fcRegionCte: string): Record<str
     eta_before_filter: '1=1',
     // Search filter defaults
     search_filter: '1=1',
+    sku_filter: '1=1',
   };
 
   // Shipment type filter (logistics model: REGULAR, FBA INBOUND, AWD INBOUND)
@@ -109,6 +120,11 @@ export function buildTemplateData(input: Input, fcRegionCte: string): Record<str
   // Disabled when: searching (search/ref_number) or include_terminal_status=true
   if (filters.include_terminal_status || filters.search || filters.ref_number) {
     templateData.shipment_status_filter = '1=1';
+  } else if (isRouteMode) {
+    // Lane statistics need closed (received) shipments; only drop ones that never travelled.
+    templateData.shipment_status_filter =
+      "(COALESCE(s.document_status_code, -1) NOT IN (9, 10, 11)" +
+      " AND UPPER(COALESCE(s.amazon_status, '')) NOT IN ('CANCELLED', 'DELETED', 'ERROR'))";
   }
 
   // Warehouse filters (partial match)
@@ -180,14 +196,28 @@ export function buildTemplateData(input: Input, fcRegionCte: string): Record<str
     templateData.signal_filter = `(${signalConditions.join(' OR ')})`;
   }
 
-  // Search filter (NEW) - searches shipment_name and ref_number
+  // Search: anywhere in shipment_name, or the start of ref_number. A substring match on refs
+  // made short name codes match unrelated refs (e.g. "SC" matched FBA19SCZXD5C).
   if (filters.search) {
-    const escaped = filters.search.replace(/'/g, "''");
-    templateData.search_filter = `(LOWER(s.shipment_name) LIKE LOWER('%${escaped}%') OR LOWER(s.ref_number) LIKE LOWER('%${escaped}%'))`;
+    const escaped = escapeLike(filters.search.replace(/'/g, "''"));
+    templateData.search_filter = `(LOWER(s.shipment_name) LIKE LOWER('%${escaped}%') ESCAPE '\\' OR LOWER(s.ref_number) LIKE LOWER('${escaped}%') ESCAPE '\\')`;
   } else if (filters.ref_number) {
     // Exact match for ref_number if specified directly
     const escaped = filters.ref_number.replace(/'/g, "''");
     templateData.search_filter = `s.ref_number = '${escaped}'`;
+  }
+
+  // SKU filter: shipments carrying any of these seller SKUs (on either side of the move)
+  const skus = (filters.sku ?? []).map((v) => v.trim()).filter(Boolean);
+  if (skus.length > 0) {
+    templateData.sku_filter = `s.shipment_id IN (
+      SELECT isi.shipment_id
+      FROM neonpanel_iceberg.inventory_shipment_items isi
+      JOIN neonpanel_iceberg.inventory_items ii
+        ON ii.id = isi.original_inventory_id OR ii.id = isi.destination_inventory_id
+      JOIN neonpanel_iceberg.app_products ap ON ap.id = ii.product_id
+      WHERE ap.sku IN (${toSqlStringList(skus)})
+    )`;
   }
 
   // Date range filters (NEW)
@@ -433,6 +463,7 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
           ref_number: row.ref_number,
           shipment_type: row.shipment_type,
           shipment_status: row.shipment_status,
+          amazon_status: row.amazon_status ?? null,
           route: {
             origin: row.original_warehouse_name,
             origin_country: row.origin_country_code,

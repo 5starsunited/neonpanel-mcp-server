@@ -70,6 +70,7 @@ const SORTABLE_FIELDS: Record<string, string> = {
   days_of_supply_p50: 'days_of_supply_p50',
   days_of_supply_p80: 'days_of_supply_p80',
   days_of_supply_p95: 'days_of_supply_p95',
+  fba_days_of_supply: 'fba_days_of_supply',
 };
 
 const DEFAULT_ORDER_BY = 'stockout_risk_rank ASC, supply_buffer_risk_rank ASC, days_of_supply_p80 ASC';

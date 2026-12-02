@@ -13,6 +13,10 @@ shipments AS (
       ELSE 'REGULAR'
     END AS shipment_type,
     afis.destination_fulfillment_center_id AS destination_fulfillment_center,
+    -- The snapshot's shipment_status is generic ("FBA INBOUND"); cancellation and closure
+    -- live on the shipment document and the Amazon inbound shipment.
+    ishp.status AS document_status_code,
+    afis.amazon_status AS amazon_status,
     CASE
       WHEN afis.destination_fulfillment_center_id IS NULL THEN NULL
       ELSE COALESCE(fcr.fc_region, 'Unknown')
@@ -90,6 +94,7 @@ WHERE {{shipment_type_filter}}
   AND {{destination_fc_filter}}
   AND {{shipped_after_filter}}
   AND {{shipped_before_filter}}
+  AND {{sku_filter}}
 
 GROUP BY
   s.original_warehouse_name,
