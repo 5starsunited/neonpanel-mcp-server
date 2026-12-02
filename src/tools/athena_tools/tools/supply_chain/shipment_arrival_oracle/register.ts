@@ -93,7 +93,7 @@ export function buildTemplateData(input: Input, fcRegionCte: string): Record<str
     shipment_status_filter:
       "(s.shipment_status NOT IN ('CLOSED', 'CANCELLED', 'DELETED', 'ERROR', 'ABANDONED')" +
       ' AND COALESCE(s.document_status_code, -1) NOT IN (8, 9, 10, 11)' +
-      " AND UPPER(COALESCE(s.amazon_status, '')) NOT IN ('CLOSED', 'CANCELLED', 'DELETED', 'ERROR'))",
+      " AND UPPER(COALESCE(s.amazon_status, '')) NOT IN ('CLOSED', 'CANCELLED', 'DELETED', 'ERROR', 'ABANDONED'))",
     destination_warehouse_filter: '1=1',
     original_warehouse_filter: '1=1',
     origin_country_filter: '1=1',
@@ -124,7 +124,7 @@ export function buildTemplateData(input: Input, fcRegionCte: string): Record<str
     // Lane statistics need closed (received) shipments; only drop ones that never travelled.
     templateData.shipment_status_filter =
       "(COALESCE(s.document_status_code, -1) NOT IN (9, 10, 11)" +
-      " AND UPPER(COALESCE(s.amazon_status, '')) NOT IN ('CANCELLED', 'DELETED', 'ERROR'))";
+      " AND UPPER(COALESCE(s.amazon_status, '')) NOT IN ('CANCELLED', 'DELETED', 'ERROR', 'ABANDONED'))";
   }
 
   // Warehouse filters (partial match)
@@ -414,7 +414,10 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
       // Standard shipment-level response
       // Calculate summary with direct data analysis (not relying on signals column)
       const ghostShipments = rows.filter(
-        (r: any) => r.arrived_at && (r.total_items_received === null || Number(r.total_items_received) === 0)
+        (r: any) =>
+          !isTrue(r.is_terminal) &&
+          r.arrived_at &&
+          (r.total_items_received === null || Number(r.total_items_received) === 0),
       );
       const delayedShipments = rows.filter((r: any) => r.delay_days && Number(r.delay_days) > 0);
       const severelyDelayed = rows.filter((r: any) => r.delay_days && Number(r.delay_days) > 7);
@@ -422,6 +425,7 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
       const stuckInTransit = rows.filter(
         (r: any) =>
           !r.arrived_at &&
+          !isTrue(r.is_terminal) &&
           (isTrue(r.is_overdue) || (!r.p95_eta && r.days_in_transit && Number(r.days_in_transit) > 45)),
       );
 
@@ -497,6 +501,7 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
                 : null,
           },
           is_overdue: isTrue(row.is_overdue),
+          is_terminal: isTrue(row.is_terminal),
           urgency_score: row.urgency_score ? Number(row.urgency_score) : 0,
           status: {
             signals: row.signals,

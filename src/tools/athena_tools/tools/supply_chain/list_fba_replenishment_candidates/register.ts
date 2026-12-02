@@ -346,6 +346,8 @@ async function executeSupplyChainListFbaReplenishmentCandidates(
       days_overdue: toNumber(getRowValue(record, 'days_overdue')) ?? 0,
       fba_on_hand: toInt(getRowValue(record, 'fba_on_hand')) ?? 0,
       fba_inbound: toInt(getRowValue(record, 'fba_inbound')) ?? 0,
+      fba_amazon_inbound: toInt(getRowValue(record, 'fba_amazon_inbound')) ?? 0,
+      fba_inventory_position: toInt(getRowValue(record, 'fba_inventory_position')) ?? 0,
       fba_shipments_json: (getRowValue(record, 'fba_shipments_json') ?? undefined) as string | undefined,
       recommended_ship_units: toInt(getRowValue(record, 'recommended_ship_units')) ?? 0,
       recommended_by_amazon_replenishment_quantity:
@@ -397,7 +399,8 @@ export function registerSupplyChainListFbaReplenishmentCandidatesTool(registry: 
           (parsed.target_inventory_ids?.length ?? 0) > 0 ||
           (parsed.parent_asins?.length ?? 0) > 0;
         if (hasTargets) {
-          planning_base = 'targeted_only';
+          // Explicitly named items are returned whatever their sales target or velocity.
+          planning_base = 'all';
         } else {
           const velocityMode = parsed.sales_velocity ?? 'current';
           if (velocityMode === 'target') {
