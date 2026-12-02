@@ -1,5 +1,5 @@
 {
-  "_note": "Delivery-message golden set. The first two entries are the real messages from the 2026-12-01 DataForSEO test (ASIN B0B61478T9). The rest are SYNTHETIC, written in Amazon's message formats; replace them with real captured messages during the pilot until the set holds at least 50 real ones (spec acceptance: >= 97% parse rate). capture_date is region-local. The same file is copied to neonpanel-mcp-server/tests/fixtures/delivery_monitor_golden_messages.json for the TypeScript parser used by delivery_monitor_run_check.",
+  "_note": "Delivery-message golden set. The first two entries are the real messages from the 2026-12-01 DataForSEO test (ASIN B0B61478T9). The rest are SYNTHETIC, written in Amazon's message formats; replace them with real captured messages during the pilot until the set holds at least 50 real ones (spec acceptance: >= 97% parse rate). capture_date is region-local. The same file is copied to neonpanel-mcp-server/tests/fixtures/delivery_monitor_golden_messages.json for the TypeScript parser used by delivery_monitor_run_check. language (default en_US) is the result's language_code; non-US cases are SYNTHETIC too, written from Amazon's local formats, and must be replaced with real captures per marketplace.",
   "cases": [
     {"source": "real", "capture_date": "2026-12-01", "message": "FREE delivery Wednesday, December 9 on orders shipped by Amazon over $35", "tier": "SLOW", "fastest": 8},
     {"source": "real", "capture_date": "2026-12-01", "message": "FREE delivery Sunday, December 6. Or Prime members get FREE Same-Day delivery Today 5 PM - 8 PM", "tier": "SAME_DAY", "fastest": 0, "standard": 5},
@@ -19,6 +19,34 @@
     {"source": "synthetic", "capture_date": "2026-12-01", "message": "Temporarily out of stock. We are working hard to be back in stock.", "tier": "BACKORDER"},
     {"source": "synthetic", "capture_date": "2026-12-01", "message": "Available to ship in 1-2 days", "tier": "BACKORDER"},
     {"source": "synthetic", "capture_date": "2026-12-01", "message": "Currently unavailable. We don't know when or if this item will be back in stock.", "tier": "OUT_OF_STOCK"},
-    {"source": "synthetic", "capture_date": "2026-12-01", "message": "", "tier": "UNKNOWN"}
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "", "tier": "UNKNOWN"},
+    {"source": "synthetic", "language": "en_GB", "capture_date": "2026-12-01", "message": "FREE delivery Thursday, 3 December on your first eligible order", "tier": "TWO_DAY", "fastest": 2},
+    {"source": "synthetic", "language": "en_GB", "capture_date": "2026-12-01", "message": "FREE delivery Wednesday, 9 December. Or fastest delivery Tomorrow, 2 December. Order within 4 hrs 20 mins", "tier": "ONE_DAY", "fastest": 1, "standard": 8},
+    {"source": "synthetic", "language": "en_AU", "capture_date": "2026-12-01", "message": "FREE delivery Sun, 6 Dec", "tier": "STANDARD", "fastest": 5},
+    {"source": "synthetic", "language": "de_DE", "capture_date": "2026-12-01", "message": "GRATIS Lieferung Donnerstag, 3. Dezember", "tier": "TWO_DAY", "fastest": 2},
+    {"source": "synthetic", "language": "de_DE", "capture_date": "2026-12-01", "message": "GRATIS Lieferung Mittwoch, 9. Dezember. Oder schnellste Lieferung Morgen, 2. Dezember", "tier": "ONE_DAY", "fastest": 1, "standard": 8},
+    {"source": "synthetic", "language": "de_DE", "capture_date": "2026-12-01", "message": "Prime-Mitglieder erhalten GRATIS Lieferung heute 17:00 - 22:00", "tier": "SAME_DAY", "fastest": 0},
+    {"source": "synthetic", "language": "de_DE", "capture_date": "2026-12-01", "message": "Derzeit nicht verfügbar. Ob und wann dieser Artikel wieder vorrätig sein wird, ist unbekannt.", "tier": "OUT_OF_STOCK"},
+    {"source": "synthetic", "language": "de_DE", "capture_date": "2026-12-01", "message": "Gewöhnlich versandfertig in 1 bis 2 Monaten", "tier": "BACKORDER"},
+    {"source": "synthetic", "language": "fr_FR", "capture_date": "2026-12-01", "message": "Livraison GRATUITE jeudi 3 décembre", "tier": "TWO_DAY", "fastest": 2},
+    {"source": "synthetic", "language": "fr_FR", "capture_date": "2026-12-01", "message": "Livraison à 2,99 € mercredi 9 décembre. Ou livraison la plus rapide demain 2 décembre", "tier": "ONE_DAY", "fastest": 1, "standard": 8},
+    {"source": "synthetic", "language": "fr_FR", "capture_date": "2026-12-01", "message": "Actuellement indisponible.", "tier": "OUT_OF_STOCK"},
+    {"source": "synthetic", "language": "it_IT", "capture_date": "2026-12-01", "message": "Consegna GRATUITA giovedì 3 dicembre", "tier": "TWO_DAY", "fastest": 2},
+    {"source": "synthetic", "language": "it_IT", "capture_date": "2026-12-01", "message": "Consegna più rapida domani 2 dicembre", "tier": "ONE_DAY", "fastest": 1},
+    {"source": "synthetic", "language": "es_ES", "capture_date": "2026-12-01", "message": "Entrega GRATIS el jueves, 3 de diciembre", "tier": "TWO_DAY", "fastest": 2},
+    {"source": "synthetic", "language": "es_ES", "capture_date": "2026-12-01", "message": "Entrega GRATIS el miércoles, 9 de diciembre. O entrega más rápida mañana, 2 de diciembre", "tier": "ONE_DAY", "fastest": 1, "standard": 8},
+    {"source": "synthetic", "language": "es_MX", "capture_date": "2026-12-01", "message": "No disponible por el momento.", "tier": "OUT_OF_STOCK"},
+    {"source": "synthetic", "language": "pt_BR", "capture_date": "2026-12-01", "message": "Entrega GRÁTIS: quarta-feira, 9 de dezembro", "tier": "SLOW", "fastest": 8},
+    {"source": "synthetic", "language": "pt_BR", "capture_date": "2026-12-01", "message": "Entrega GRÁTIS amanhã, 2 de dezembro", "tier": "ONE_DAY", "fastest": 1},
+    {"source": "synthetic", "language": "nl_NL", "capture_date": "2026-12-01", "message": "GRATIS bezorging donderdag 3 december", "tier": "TWO_DAY", "fastest": 2},
+    {"source": "synthetic", "language": "nl_NL", "capture_date": "2026-12-01", "message": "Bezorging morgen 2 december", "tier": "ONE_DAY", "fastest": 1},
+    {"source": "synthetic", "language": "pl_PL", "capture_date": "2026-12-01", "message": "Dostawa GRATIS czwartek, 3 grudnia", "tier": "TWO_DAY", "fastest": 2},
+    {"source": "synthetic", "language": "pl_PL", "capture_date": "2026-12-01", "message": "Obecnie niedostępny.", "tier": "OUT_OF_STOCK"},
+    {"source": "synthetic", "language": "sv_SE", "capture_date": "2026-12-01", "message": "Leverans torsdag 3 december", "tier": "TWO_DAY", "fastest": 2},
+    {"source": "synthetic", "language": "tr_TR", "capture_date": "2026-12-01", "message": "Perşembe, 3 Aralık tarihinde ÜCRETSİZ teslimat", "tier": "TWO_DAY", "fastest": 2},
+    {"source": "synthetic", "language": "ja_JP", "capture_date": "2026-12-01", "message": "12月3日 木曜日 にお届け", "tier": "TWO_DAY", "fastest": 2},
+    {"source": "synthetic", "language": "ja_JP", "capture_date": "2026-12-01", "message": "最短で明日 12月2日 8:00 - 12:00 の間にお届け", "tier": "ONE_DAY", "fastest": 1},
+    {"source": "synthetic", "language": "ja_JP", "capture_date": "2026-12-01", "message": "現在在庫切れです。この商品の再入荷予定は立っておりません。", "tier": "OUT_OF_STOCK"},
+    {"source": "synthetic", "language": "ar_AE", "capture_date": "2026-12-01", "message": "FREE delivery Thursday, 3 December", "tier": "TWO_DAY", "fastest": 2}
   ]
 }

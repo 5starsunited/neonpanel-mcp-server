@@ -11,7 +11,7 @@ import { registerDeliveryMonitorWriteRegionsTool } from './write_regions/registe
 import { registerDeliveryMonitorWriteRygThresholdsTool } from './write_ryg_thresholds/register';
 import { registerDeliveryMonitorWriteTrackedAsinsTool } from './write_tracked_asins/register';
 
-/** Amazon Delivery Monitor (clickhouse_etl etl/delivery_monitor, migration 0109). */
+/** Amazon Delivery Monitor, every Amazon marketplace (clickhouse_etl etl/delivery_monitor, migrations 0109-0112). */
 export function registerDeliveryMonitorTools(registry: ToolRegistry) {
   registerDeliveryMonitorListSignalsTool(registry);
   registerDeliveryMonitorGetDailyDigestTool(registry);

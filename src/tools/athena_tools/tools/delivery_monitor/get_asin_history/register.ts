@@ -14,7 +14,9 @@ import {
   query,
   regionCodeSchema,
   sqlStringLiteral,
+  withMarketplaceLabel,
 } from '../_common';
+import { US_MARKETPLACE_ID, marketFor } from '../_markets';
 import { classify, signalFor } from '../_parser';
 import { thresholdsFor } from '../run_check/register';
 
@@ -47,7 +49,7 @@ export function resolveWindow(dateFrom: string | undefined, dateTo: string | und
 export function buildHistorySql(companyIds: number[], asins: string[], from: string, to: string, regions?: string[]) {
   return `-- delivery_monitor_get_asin_history
 SELECT
-  company_id, asin, region_code, zip, capture_date, captured_at, tier, tier_rank, signal,
+  company_id, marketplace_id, asin, region_code, zip, capture_date, captured_at, tier, tier_rank, signal,
   days_to_delivery_fastest, days_to_delivery_standard, delivery_message,
   delivery_message_raw, fastest_delivery_message_raw, delivery_price,
   buybox_seller, is_expected_seller, buybox_price, offer_count, used_offer_count,
@@ -57,13 +59,13 @@ WHERE company_id IN (${companyIdsSql(companyIds)})
   AND asin IN (${asins.map(sqlStringLiteral).join(', ')})
   AND capture_date BETWEEN ${dateLiteral(from)} AND ${dateLiteral(to)}
   AND (${inList('region_code', regions)})
-ORDER BY company_id, asin, capture_date, region_code`;
+ORDER BY company_id, marketplace_id, asin, capture_date, region_code`;
 }
 
 export function buildAdhocSql(companyIds: number[], asins: string[], from: string, to: string, zips?: string[]) {
   return `-- delivery_monitor_get_asin_history (ad-hoc)
 SELECT
-  run_id AS check_id, task_id, requested_by_company_id AS company_id, asin, zip, location_code, capture_date,
+  run_id AS check_id, task_id, requested_by_company_id AS company_id, marketplace_id, asin, zip, location_code, capture_date,
   speed, status, posted_at, completed_at, captured_at, cost_usd, check_url, response_json
 FROM analytics.dm_snapshots_raw FINAL
 WHERE is_adhoc = 1
@@ -113,7 +115,7 @@ export function registerDeliveryMonitorGetAsinHistoryTool(registry: ToolRegistry
       if (days < 0) return { error: 'date_from must be on or before date_to.', items: [] };
       if (days > MAX_DAYS) return { error: `At most ${MAX_DAYS} days per call.`, items: [] };
 
-      const items = await query(buildHistorySql(companyIds, parsed.asin, from, to, parsed.region_code));
+      const items = withMarketplaceLabel(await query(buildHistorySql(companyIds, parsed.asin, from, to, parsed.region_code)));
       if (parsed.include_offers) {
         const taskIds = Array.from(new Set(items.map((i) => String(i.snapshot_task_id ?? '')).filter(Boolean)));
         const byTask = await loadOffers(taskIds, from, to);
@@ -123,7 +125,9 @@ export function registerDeliveryMonitorGetAsinHistoryTool(registry: ToolRegistry
 
       const regionRows = await loadRegionRows(companyIds);
       const regionByZip = new Map<string, string>();
-      for (const id of companyIds) for (const r of effectiveRegions(regionRows, id)) regionByZip.set(`${id}|${r.zip}`, r.region_code);
+      for (const id of companyIds) {
+        for (const r of effectiveRegions(regionRows, id)) regionByZip.set(`${id}|${r.marketplace_id}|${r.zip}`, r.region_code);
+      }
       const zips = parsed.region_code?.length
         ? Array.from(
             new Set(
@@ -139,29 +143,35 @@ export function registerDeliveryMonitorGetAsinHistoryTool(registry: ToolRegistry
         query(buildAdhocSql(companyIds, parsed.asin, from, to, zips)),
         loadThresholdRows(companyIds),
         query(
-          `SELECT company_id, asin, expected_seller FROM analytics.dm_tracked_asins FINAL\n` +
+          `SELECT company_id, marketplace_id, asin, expected_seller FROM analytics.dm_tracked_asins FINAL\n` +
             `WHERE company_id IN (${companyIdsSql(companyIds)}) AND asin IN (${parsed.asin.map(sqlStringLiteral).join(', ')})`,
         ),
       ]);
-      const expected = new Map(sellers.map((r) => [`${r.company_id}|${r.asin}`, String(r.expected_seller ?? '')]));
+      const expected = new Map(
+        sellers.map((r) => [`${r.company_id}|${r.marketplace_id || US_MARKETPLACE_ID}|${r.asin}`, String(r.expected_seller ?? '')]),
+      );
       const offersByTask = parsed.include_offers
         ? await loadOffers(snapshots.filter((s) => s.status === 'ok').map((s) => String(s.task_id)), from, to)
         : undefined;
       const adhoc_checks = snapshots.map((s) => {
         const companyId = Number(s.company_id);
+        const marketplaceId = String(s.marketplace_id || US_MARKETPLACE_ID);
         const t = thresholdsFor(thresholdRows, companyId);
         const result = s.response_json ? JSON.parse(String(s.response_json)) : null;
         const finished = s.status !== 'posted';
         const c = classify(result, String(s.capture_date), {
           cutoffs: t.cutoffs,
-          expectedSeller: expected.get(`${companyId}|${s.asin}`) ?? '',
+          expectedSeller: expected.get(`${companyId}|${marketplaceId}|${s.asin}`) ?? '',
           taskOk: s.status === 'ok',
+          language: marketFor(marketplaceId)?.language_code,
         });
         return {
           check_id: s.check_id,
           company_id: companyId,
+          marketplace: marketFor(marketplaceId)?.country ?? marketplaceId,
+          marketplace_id: marketplaceId,
           asin: s.asin,
-          region_code: regionByZip.get(`${companyId}|${s.zip}`) ?? null,
+          region_code: regionByZip.get(`${companyId}|${marketplaceId}|${s.zip}`) ?? null,
           zip: s.zip,
           capture_date: s.capture_date,
           posted_at: s.posted_at,

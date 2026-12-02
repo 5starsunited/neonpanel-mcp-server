@@ -15,23 +15,26 @@ import {
   loadRegionRows,
   loadThresholdRows,
   localParts,
+  marketplaceSchema,
   nowVersion,
   query,
   regionCodeSchema,
+  regionTarget,
   sqlStringLiteral,
 } from '../_common';
+import { US_MARKETPLACE_ID, marketFor } from '../_markets';
 import { DEFAULT_CUTOFFS, classify, extractOffers, signalFor, type Cutoffs } from '../_parser';
 
 const MAX_ASINS = 50;
 /** Live is one synchronous request per ASIN x region; keep a call well inside the MCP timeout. */
 export const MAX_LIVE_TASKS = 10;
 const SNAPSHOT_COLUMNS = [
-  'task_id', 'run_id', 'is_adhoc', 'requested_by_company_id', 'asin', 'location_code', 'zip', 'capture_date',
+  'task_id', 'run_id', 'is_adhoc', 'requested_by_company_id', 'marketplace_id', 'asin', 'location_code', 'zip', 'capture_date',
   'attempt', 'status', 'status_code', 'status_message', 'posted_at', 'completed_at', 'captured_at', 'cost_usd',
   'speed', 'check_url', 'response_json', 'version',
 ];
 const OFFER_COLUMNS = [
-  'task_id', 'asin', 'location_code', 'capture_date', 'offer_rank', 'is_main_offer', 'seller_name', 'condition',
+  'task_id', 'marketplace_id', 'asin', 'location_code', 'capture_date', 'offer_rank', 'is_main_offer', 'seller_name', 'condition',
   'price', 'currency', 'delivery_date', 'fastest_date_from', 'fastest_date_to', 'delivery_message',
   'delivery_message_raw', 'fastest_delivery_message_raw', 'delivery_price', 'is_prime_eligible', 'inserted_at',
 ];
@@ -40,6 +43,7 @@ const OFFER_COLUMNS = [
 export function offerRowsFor(snapshot: Record<string, unknown>, result: unknown, insertedAt: string) {
   return extractOffers(result as Record<string, any>).map((o) => ({
     task_id: snapshot.task_id,
+    marketplace_id: snapshot.marketplace_id || US_MARKETPLACE_ID,
     asin: snapshot.asin,
     location_code: snapshot.location_code,
     capture_date: snapshot.capture_date,
@@ -58,7 +62,10 @@ export const inputSchema = z
   .object({
     company_id: z.coerce.number().int().min(1),
     asin: z.array(asinSchema).min(1).max(MAX_ASINS).optional().describe('ASINs to check now (post mode).'),
-    region_code: z.array(regionCodeSchema).optional().describe('Default: every active region of the company.'),
+    marketplace: marketplaceSchema
+      .optional()
+      .describe("Country code (US, UK, DE, JP, ...) or marketplace id. Default: each ASIN's tracked marketplace(s), else US."),
+    region_code: z.array(regionCodeSchema).optional().describe("Default: every active region of the ASIN's marketplace."),
     check_id: z.string().uuid().optional().describe('Collect mode: the check_id a previous call returned.'),
     speed: z
       .enum(['standard', 'priority', 'live'])
@@ -95,6 +102,21 @@ async function dataforseo(method: 'GET' | 'POST', path: string, body?: unknown):
   return payload;
 }
 
+/** Marketplaces to check each ASIN in: the explicit one, else where the company tracks it (untracked: none, caller uses US). */
+async function marketplacesFor(companyId: number, asins: string[], explicit?: string): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>();
+  if (explicit) {
+    for (const a of asins) out.set(a, [explicit]);
+    return out;
+  }
+  const rows = await query(
+    `SELECT asin, marketplace_id FROM analytics.dm_tracked_asins FINAL\n` +
+      `WHERE company_id = ${companyIdsSql([companyId])} AND is_active = 1 AND asin IN (${asins.map(sqlStringLiteral).join(', ')})`,
+  );
+  for (const r of rows) out.set(String(r.asin), [...(out.get(String(r.asin)) ?? []), String(r.marketplace_id || US_MARKETPLACE_ID)]);
+  return out;
+}
+
 export function thresholdsFor(rows: Awaited<ReturnType<typeof loadThresholdRows>>, companyId: number) {
   const effective = effectiveThresholds(rows, companyId);
   const cutoffs: Cutoffs = { ...DEFAULT_CUTOFFS };
@@ -110,7 +132,8 @@ export function registerDeliveryMonitorRunCheckTool(registry: ToolRegistry) {
   registry.register({
     name: 'delivery_monitor_run_check',
     description:
-      'On-demand Amazon delivery check straight from DataForSEO, outside the daily schedule. Paid per ASIN per region. Consequential. ' +
+      'On-demand Amazon delivery check straight from DataForSEO, outside the daily schedule, in any supported Amazon marketplace. Paid per ASIN per region. Consequential. ' +
+      "Each ASIN is checked in the regions of the marketplace it is tracked in (or marketplace=UK etc. for an untracked ASIN; default US), on that marketplace's Amazon site. " +
       "speed: 'standard' ($0.0015, results within ~45 min), 'priority' ($0.003, within ~1 min) or 'live' ($0.0033, results returned in the same call, max 10 ASIN x region tasks). " +
       'Post mode: asin[] (max 50) and optional region_code[]; dry_run defaults to true and returns the task count and cost; dry_run=false runs it. ' +
       'standard / priority return a check_id: call again with check_id to collect tier, signal and delivery message per ASIN x region (pending ones say so). live returns those items directly. ' +
@@ -130,25 +153,42 @@ export function registerDeliveryMonitorRunCheckTool(registry: ToolRegistry) {
 
       if (parsed.check_id) return collect(parsed.check_id, companyId, regions);
 
-      const wanted = parsed.region_code?.length ? regions.filter((r) => parsed.region_code!.includes(r.region_code)) : regions;
       const missing = (parsed.region_code ?? []).filter((c) => !regions.some((r) => r.region_code === c));
       if (missing.length > 0) return { dry_run: dryRun, error: `Unknown or inactive region_code(s): ${missing.join(', ')}.` };
-      const unresolved = wanted.filter((r) => !r.location_code);
+      const asins = Array.from(new Set(parsed.asin ?? []));
+      const marketsByAsin = await marketplacesFor(companyId, asins, parsed.marketplace);
+      const pairs = asins.flatMap((asin) =>
+        (marketsByAsin.get(asin) ?? [US_MARKETPLACE_ID]).flatMap((marketplaceId) =>
+          regions
+            .filter((r) => r.marketplace_id === marketplaceId)
+            .filter((r) => !parsed.region_code?.length || parsed.region_code.includes(r.region_code))
+            .map((r) => ({ asin, region: r })),
+        ),
+      );
+      const wanted = Array.from(new Map(pairs.map((p) => [p.region.region_code, p.region])).values());
+      if (pairs.length === 0) {
+        return {
+          dry_run: dryRun,
+          error: 'No active region matches these ASINs: check marketplace and region_code (regions belong to one marketplace).',
+          marketplaces: Object.fromEntries(asins.map((a) => [a, (marketsByAsin.get(a) ?? [US_MARKETPLACE_ID]).map((m) => marketFor(m)?.country ?? m)])),
+        };
+      }
+      const unresolved = wanted.filter((r) => !regionTarget(r).location);
       if (unresolved.length > 0) {
         return {
           dry_run: dryRun,
-          error: `Region(s) ${unresolved.map((r) => r.region_code).join(', ')} have no DataForSEO location_code yet; it is resolved on the first scheduled run (or set it with delivery_monitor_write_regions).`,
+          error: `Region(s) ${unresolved.map((r) => r.region_code).join(', ')} have no DataForSEO location_code yet; it is resolved on the first scheduled run (or set location_code / location_coordinate with delivery_monitor_write_regions).`,
         };
       }
-      const asins = Array.from(new Set(parsed.asin ?? []));
       const speed: Speed = parsed.speed ?? 'standard';
-      const taskCount = asins.length * wanted.length;
+      const taskCount = pairs.length;
       const summary = {
         dry_run: dryRun,
         speed,
         speed_note: SPEED_NOTE[speed],
         tasks: taskCount,
         regions: wanted.map((r) => r.region_code),
+        marketplaces: Array.from(new Set(wanted.map((r) => regionTarget(r).marketplace))),
         cost_usd: Math.round(taskCount * SPEED_COST_USD[speed] * 10000) / 10000,
       };
       if (speed === 'live' && taskCount > MAX_LIVE_TASKS) {
@@ -162,16 +202,18 @@ export function registerDeliveryMonitorRunCheckTool(registry: ToolRegistry) {
 
       const checkId = randomUUID();
       const now = new Date();
-      const bodies = wanted.flatMap((r) =>
-        asins.map((asin) => ({
+      const bodies = pairs.map(({ asin, region: r }) => {
+        const target = regionTarget(r);
+        return {
           asin,
-          location_code: r.location_code,
-          language_code: 'en_US',
+          ...target.location,
+          language_code: target.language_code,
+          se_domain: target.se_domain,
           tag: `dm-adhoc|${companyId}|${r.region_code}|${asin}`,
           ...(speed === 'priority' ? { priority: 2 } : {}),
           _region: r,
-        })),
-      );
+        };
+      });
       const rows: Record<string, unknown>[] = [];
 
       if (speed === 'live') {
@@ -194,8 +236,9 @@ export function registerDeliveryMonitorRunCheckTool(registry: ToolRegistry) {
             run_id: checkId,
             is_adhoc: 1,
             requested_by_company_id: companyId,
+            marketplace_id: b._region.marketplace_id,
             asin: b.asin,
-            location_code: b.location_code,
+            location_code: b._region.location_code,
             zip: b._region.zip,
             capture_date: localParts(now, b._region.timezone).date,
             attempt: 1,
@@ -234,8 +277,9 @@ export function registerDeliveryMonitorRunCheckTool(registry: ToolRegistry) {
             run_id: checkId,
             is_adhoc: 1,
             requested_by_company_id: companyId,
+            marketplace_id: b._region.marketplace_id,
             asin: b.asin,
-            location_code: b.location_code,
+            location_code: b._region.location_code,
             zip: b._region.zip,
             capture_date: localParts(now, b._region.timezone).date,
             attempt: 1,
@@ -286,10 +330,11 @@ async function collect(
 
   const thresholds = thresholdsFor(await loadThresholdRows([companyId]), companyId);
   const sellers = await query(
-    `SELECT asin, expected_seller FROM analytics.dm_tracked_asins FINAL WHERE company_id = ${companyIdsSql([companyId])} AND is_active = 1`,
+    `SELECT marketplace_id, asin, expected_seller FROM analytics.dm_tracked_asins FINAL WHERE company_id = ${companyIdsSql([companyId])} AND is_active = 1`,
   );
-  const expectedSeller = new Map(sellers.map((s) => [String(s.asin), String(s.expected_seller ?? '')]));
-  const regionByZip = new Map(regions.map((r) => [r.zip, r.region_code]));
+  const expectedSeller = new Map(sellers.map((s) => [`${s.marketplace_id || US_MARKETPLACE_ID}|${s.asin}`, String(s.expected_seller ?? '')]));
+  const regionByZip = new Map(regions.map((r) => [`${r.marketplace_id}|${r.zip}`, r]));
+  const marketOf = (s: Record<string, unknown>) => String(s.marketplace_id || US_MARKETPLACE_ID);
   const updates: Record<string, unknown>[] = [];
   const offers: Record<string, unknown>[] = [];
   const items = [];
@@ -301,7 +346,12 @@ async function collect(
       const task = (await dataforseo('GET', `/v3/merchant/amazon/sellers/task_get/advanced/${encodeURIComponent(String(s.task_id))}`)).tasks?.[0];
       const code = Number(task?.status_code ?? 0);
       if (code === 40601 || code === 40602) {
-        items.push({ asin: s.asin, region_code: regionByZip.get(String(s.zip)) ?? s.zip, status: 'pending' });
+        items.push({
+          asin: s.asin,
+          marketplace: marketFor(marketOf(s))?.country ?? marketOf(s),
+          region_code: regionByZip.get(`${marketOf(s)}|${s.zip}`)?.region_code ?? s.zip,
+          status: 'pending',
+        });
         continue;
       }
       result = code === 20000 ? task?.result?.[0] ?? null : null;
@@ -322,14 +372,17 @@ async function collect(
     } else if (justWritten && status === 'ok' && result) {
       offers.push(...offerRowsFor(s, result, String(s.version)));
     }
+    const region = regionByZip.get(`${marketOf(s)}|${s.zip}`);
     const c = classify(result, String(s.capture_date), {
       cutoffs: thresholds.cutoffs,
-      expectedSeller: expectedSeller.get(String(s.asin)) ?? '',
+      expectedSeller: expectedSeller.get(`${marketOf(s)}|${s.asin}`) ?? '',
       taskOk: status === 'ok',
+      language: region ? regionTarget(region).language_code : marketFor(marketOf(s))?.language_code,
     });
     items.push({
       asin: s.asin,
-      region_code: regionByZip.get(String(s.zip)) ?? s.zip,
+      marketplace: marketFor(marketOf(s))?.country ?? marketOf(s),
+      region_code: region?.region_code ?? s.zip,
       capture_date: s.capture_date,
       status,
       tier: c.tier,
