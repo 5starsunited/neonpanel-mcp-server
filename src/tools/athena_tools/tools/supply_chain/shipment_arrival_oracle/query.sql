@@ -29,6 +29,131 @@ shipments AS (
   LEFT JOIN fc_region_map fcr
     ON fcr.fc_name = afis.destination_fulfillment_center_id
   WHERE s.company_id = {{company_id}}
+),
+
+-- Lane history: shipped -> arrived days of shipments that were actually received
+-- (arrived, with units received) over the last year. Used for p50/p80/p95 ETAs when
+-- the snapshot carries none. Same-day transfers (0 days) are bookkeeping moves, not
+-- physical transit, and are left out.
+lane_samples AS (
+  SELECT
+    original_warehouse_name,
+    destination_warehouse_name,
+    COALESCE(destination_region, '-') AS region_key,
+    DATE_DIFF('day', CAST(date_shipped AS DATE), CAST(arrived_at AS DATE)) AS transit_days
+  FROM shipments
+  WHERE arrived_at IS NOT NULL
+    AND total_items_received > 0
+    AND date_shipped IS NOT NULL
+    AND CAST(date_shipped AS DATE) >= DATE_ADD('day', -{{lane_history_days}}, CURRENT_DATE)
+    AND shipment_status NOT IN ('CANCELLED', 'DELETED', 'ERROR', 'ABANDONED')
+    AND DATE_DIFF('day', CAST(date_shipped AS DATE), CAST(arrived_at AS DATE)) > 0
+),
+
+lane_by_region AS (
+  SELECT
+    original_warehouse_name,
+    destination_warehouse_name,
+    region_key,
+    COUNT(*) AS sample_size,
+    APPROX_PERCENTILE(transit_days, 0.5) AS p50_days,
+    APPROX_PERCENTILE(transit_days, 0.8) AS p80_days,
+    APPROX_PERCENTILE(transit_days, 0.95) AS p95_days
+  FROM lane_samples
+  GROUP BY 1, 2, 3
+  HAVING COUNT(*) >= {{lane_min_samples}}
+),
+
+lane_by_pair AS (
+  SELECT
+    original_warehouse_name,
+    destination_warehouse_name,
+    COUNT(*) AS sample_size,
+    APPROX_PERCENTILE(transit_days, 0.5) AS p50_days,
+    APPROX_PERCENTILE(transit_days, 0.8) AS p80_days,
+    APPROX_PERCENTILE(transit_days, 0.95) AS p95_days
+  FROM lane_samples
+  GROUP BY 1, 2
+  HAVING COUNT(*) >= {{lane_min_samples}}
+),
+
+with_etas AS (
+  SELECT
+    s.*,
+    CAST(s.date_shipped AS DATE) AS shipped_date,
+    -- Received shipments stop the clock at arrival
+    DATE_DIFF('day', CAST(s.date_shipped AS DATE), COALESCE(CAST(s.arrived_at AS DATE), CURRENT_DATE)) AS days_in_transit,
+    CASE
+      WHEN s.p80_eta IS NOT NULL THEN 'snapshot'
+      WHEN lr.p80_days IS NOT NULL THEN 'lane_history_region'
+      WHEN lp.p80_days IS NOT NULL THEN 'lane_history'
+      ELSE NULL
+    END AS eta_source,
+    COALESCE(lr.sample_size, lp.sample_size) AS lane_sample_size,
+    COALESCE(lr.p50_days, lp.p50_days) AS lane_p50_days,
+    COALESCE(lr.p80_days, lp.p80_days) AS lane_p80_days,
+    COALESCE(lr.p95_days, lp.p95_days) AS lane_p95_days
+  FROM shipments s
+  LEFT JOIN lane_by_region lr
+    ON lr.original_warehouse_name = s.original_warehouse_name
+   AND lr.destination_warehouse_name = s.destination_warehouse_name
+   AND lr.region_key = COALESCE(s.destination_region, '-')
+  LEFT JOIN lane_by_pair lp
+    ON lp.original_warehouse_name = s.original_warehouse_name
+   AND lp.destination_warehouse_name = s.destination_warehouse_name
+),
+
+enriched AS (
+  SELECT
+    e.shipment_id,
+    e.shipment_name,
+    e.ref_number,
+    e.shipment_type,
+    e.shipment_status,
+    e.original_warehouse_name,
+    e.destination_warehouse_name,
+    e.destination_fulfillment_center,
+    e.destination_state,
+    e.destination_region,
+    e.origin_country_code,
+    e.destination_country_code,
+    e.date_shipped,
+    e.days_in_transit,
+    e.tracked_eta,
+    e.first_tracked_eta,
+    e.signals,
+    e.arrived_at,
+    e.total_items_received,
+    e.shipment_tracking_details,
+    e.eta_source,
+    e.lane_sample_size,
+    e.lane_p50_days,
+    e.lane_p80_days,
+    e.lane_p95_days,
+    COALESCE(e.p50_eta, DATE_ADD('day', e.lane_p50_days, e.shipped_date)) AS p50_eta,
+    COALESCE(e.p80_eta, DATE_ADD('day', e.lane_p80_days, e.shipped_date)) AS p80_eta,
+    COALESCE(e.p95_eta, DATE_ADD('day', e.lane_p95_days, e.shipped_date)) AS p95_eta
+  FROM with_etas e
+),
+
+scored AS (
+  SELECT
+    s.*,
+    -- Delay: days beyond P80. Carrier ETA when there is one; otherwise an in-transit
+    -- shipment already past its P80 date is late by (today - P80).
+    CASE
+      WHEN s.tracked_eta IS NOT NULL AND s.p80_eta IS NOT NULL
+      THEN DATE_DIFF('day', s.p80_eta, s.tracked_eta)
+      WHEN s.arrived_at IS NULL AND s.p80_eta IS NOT NULL AND CURRENT_DATE > s.p80_eta
+      THEN DATE_DIFF('day', s.p80_eta, CURRENT_DATE)
+      ELSE NULL
+    END AS delay_days,
+    -- Overdue: still open past the P95 date. Usually arrived but never received/closed.
+    CASE
+      WHEN s.arrived_at IS NULL AND s.p95_eta IS NOT NULL AND CURRENT_DATE > s.p95_eta THEN TRUE
+      ELSE FALSE
+    END AS is_overdue
+  FROM enriched s
 )
 
 SELECT
@@ -45,47 +170,40 @@ SELECT
   s.origin_country_code,
   s.destination_country_code,
   s.date_shipped,
-
-  -- Days in transit calculation
-  DATE_DIFF('day', CAST(s.date_shipped AS DATE), CURRENT_DATE) AS days_in_transit,
+  s.days_in_transit,
 
   -- Carrier tracking data
   s.tracked_eta,
   s.first_tracked_eta,
 
-  -- Statistical ETA predictions (from historical data)
+  -- Statistical ETA predictions (snapshot, else lane history)
   s.p50_eta,
   s.p80_eta,
   s.p95_eta,
+  s.eta_source,
+  s.lane_sample_size,
+  s.lane_p50_days,
+  s.lane_p80_days,
+  s.lane_p95_days,
 
   -- Historical data quality indicators
   CASE WHEN s.p80_eta IS NOT NULL THEN TRUE ELSE FALSE END AS has_historical_data,
 
-  -- Delay calculation: how many days beyond P80 estimate
-  CASE
-    WHEN s.tracked_eta IS NOT NULL AND s.p80_eta IS NOT NULL
-    THEN DATE_DIFF('day', s.p80_eta, s.tracked_eta)
-    ELSE NULL
-  END AS delay_days,
+  s.delay_days,
+  s.is_overdue,
 
-  -- Urgency score: combines delay severity and time in transit
-  -- Higher score = more urgent (max 100)
+  -- Urgency score: combines delay severity and time in transit (max 100)
   CASE
     WHEN s.arrived_at IS NOT NULL AND (s.total_items_received IS NULL OR s.total_items_received = 0) THEN 100  -- Ghost shipment = highest urgency
+    WHEN s.arrived_at IS NOT NULL THEN 0  -- received: nothing to chase
     ELSE LEAST(100, GREATEST(0,
       -- Delay component (0-50 points): days past P80
-      COALESCE(
-        CASE
-          WHEN s.tracked_eta IS NOT NULL AND s.p80_eta IS NOT NULL
-          THEN GREATEST(0, DATE_DIFF('day', s.p80_eta, s.tracked_eta)) * 5
-          ELSE 0
-        END, 0
-      ) +
-      -- Time in transit component (0-50 points): days in transit penalty
+      LEAST(50, COALESCE(GREATEST(0, s.delay_days), 0) * 5) +
+      -- Time in transit component (0-50 points)
       CASE
-        WHEN DATE_DIFF('day', CAST(s.date_shipped AS DATE), CURRENT_DATE) > 30 THEN 50
-        WHEN DATE_DIFF('day', CAST(s.date_shipped AS DATE), CURRENT_DATE) > 14 THEN 30
-        WHEN DATE_DIFF('day', CAST(s.date_shipped AS DATE), CURRENT_DATE) > 7 THEN 15
+        WHEN s.days_in_transit > 30 THEN 50
+        WHEN s.days_in_transit > 14 THEN 30
+        WHEN s.days_in_transit > 7 THEN 15
         ELSE 0
       END
     ))
@@ -101,7 +219,7 @@ SELECT
   -- Tracking details (JSON)
   s.shipment_tracking_details
 
-FROM shipments s
+FROM scored s
 
 WHERE {{shipment_type_filter}}
   AND {{shipment_status_filter}}
