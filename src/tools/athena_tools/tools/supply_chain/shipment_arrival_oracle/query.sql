@@ -83,6 +83,33 @@ lane_by_pair AS (
   HAVING COUNT(*) >= {{lane_min_samples}}
 ),
 
+-- Fallback for lanes without enough history (e.g. a new origin): every origin into the
+-- same destination warehouse, by destination region, then the whole destination.
+dest_by_region AS (
+  SELECT
+    destination_warehouse_name,
+    region_key,
+    COUNT(*) AS sample_size,
+    APPROX_PERCENTILE(transit_days, 0.5) AS p50_days,
+    APPROX_PERCENTILE(transit_days, 0.8) AS p80_days,
+    APPROX_PERCENTILE(transit_days, 0.95) AS p95_days
+  FROM lane_samples
+  GROUP BY 1, 2
+  HAVING COUNT(*) >= {{lane_min_samples}}
+),
+
+dest_all AS (
+  SELECT
+    destination_warehouse_name,
+    COUNT(*) AS sample_size,
+    APPROX_PERCENTILE(transit_days, 0.5) AS p50_days,
+    APPROX_PERCENTILE(transit_days, 0.8) AS p80_days,
+    APPROX_PERCENTILE(transit_days, 0.95) AS p95_days
+  FROM lane_samples
+  GROUP BY 1
+  HAVING COUNT(*) >= {{lane_min_samples}}
+),
+
 with_etas AS (
   SELECT
     s.*,
@@ -93,12 +120,14 @@ with_etas AS (
       WHEN s.p80_eta IS NOT NULL THEN 'snapshot'
       WHEN lr.p80_days IS NOT NULL THEN 'lane_history_region'
       WHEN lp.p80_days IS NOT NULL THEN 'lane_history'
+      WHEN dr.p80_days IS NOT NULL THEN 'destination_history_region'
+      WHEN da.p80_days IS NOT NULL THEN 'destination_history'
       ELSE NULL
     END AS eta_source,
-    COALESCE(lr.sample_size, lp.sample_size) AS lane_sample_size,
-    COALESCE(lr.p50_days, lp.p50_days) AS lane_p50_days,
-    COALESCE(lr.p80_days, lp.p80_days) AS lane_p80_days,
-    COALESCE(lr.p95_days, lp.p95_days) AS lane_p95_days
+    COALESCE(lr.sample_size, lp.sample_size, dr.sample_size, da.sample_size) AS lane_sample_size,
+    COALESCE(lr.p50_days, lp.p50_days, dr.p50_days, da.p50_days) AS lane_p50_days,
+    COALESCE(lr.p80_days, lp.p80_days, dr.p80_days, da.p80_days) AS lane_p80_days,
+    COALESCE(lr.p95_days, lp.p95_days, dr.p95_days, da.p95_days) AS lane_p95_days
   FROM shipments s
   LEFT JOIN lane_by_region lr
     ON lr.original_warehouse_name = s.original_warehouse_name
@@ -107,6 +136,11 @@ with_etas AS (
   LEFT JOIN lane_by_pair lp
     ON lp.original_warehouse_name = s.original_warehouse_name
    AND lp.destination_warehouse_name = s.destination_warehouse_name
+  LEFT JOIN dest_by_region dr
+    ON dr.destination_warehouse_name = s.destination_warehouse_name
+   AND dr.region_key = COALESCE(s.destination_region, '-')
+  LEFT JOIN dest_all da
+    ON da.destination_warehouse_name = s.destination_warehouse_name
 ),
 
 enriched AS (

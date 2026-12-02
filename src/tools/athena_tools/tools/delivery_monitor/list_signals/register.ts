@@ -108,18 +108,23 @@ function attributeFilters(p: ListSignalsInput, alias: string, trackedAlias: stri
   return f.filter((x) => x !== '1');
 }
 
-const TRACKED_JOIN = (ids: string, on: string) => `LEFT JOIN (
-  SELECT company_id, marketplace_id, asin, tags
+/*
+ * Every joined side exposes its own column names (t_asin, ti_asin, d_asin, r_asin, ...).
+ * When two sides of a JOIN both carried `asin`, production ClickHouse rejected the query
+ * with "JOIN ... ambiguous identifier 'asin'" (Code 207), in both views.
+ */
+const TRACKED_JOIN = (ids: string, base: string) => `LEFT JOIN (
+  SELECT company_id AS t_company_id, marketplace_id AS t_marketplace_id, asin AS t_asin, tags
   FROM analytics.dm_tracked_asins FINAL
   WHERE company_id IN (${ids})
-) AS t ON ${on}`;
+) AS t ON t.t_company_id = ${base}.company_id AND t.t_marketplace_id = ${base}.marketplace_id AND t.t_asin = ${base}.asin`;
 
-const TITLE_JOIN = (ids: string, on: string) => `LEFT JOIN (
-  SELECT ifNull(company_id, 0) AS company_id, marketplace_id, asin, any(title) AS title
-  FROM etl.ba_asin_attributes
-  WHERE has([${ids}], ifNull(company_id, 0))
-  GROUP BY company_id, marketplace_id, asin
-) AS ti ON ${on}`;
+const TITLE_JOIN = (ids: string, base: string) => `LEFT JOIN (
+  SELECT ifNull(a.company_id, 0) AS ti_company_id, a.marketplace_id AS ti_marketplace_id, a.asin AS ti_asin, any(a.title) AS title
+  FROM etl.ba_asin_attributes AS a
+  WHERE has([${ids}], ifNull(a.company_id, 0))
+  GROUP BY ti_company_id, ti_marketplace_id, ti_asin
+) AS ti ON ti.ti_company_id = ${base}.company_id AND ti.ti_marketplace_id = ${base}.marketplace_id AND ti.ti_asin = ${base}.asin`;
 
 /** Returns the filtered row set (no ORDER/LIMIT) and the expression to sort by. */
 export function buildListSignalsSql(p: ListSignalsInput, companyIds: number[]): { filtered: string; orderBy: string } {
@@ -130,12 +135,12 @@ export function buildListSignalsSql(p: ListSignalsInput, companyIds: number[]): 
   const ctes = [
     withLatest ? latestDateCte(ids) : null,
     `sig AS (
-  SELECT * FROM analytics.dm_daily_signals AS s FINAL
-  WHERE s.company_id IN (${ids}) AND ${dateFilterSql(p, 's')}
+  SELECT * FROM analytics.dm_daily_signals AS sig_src FINAL
+  WHERE sig_src.company_id IN (${ids}) AND ${dateFilterSql(p, 'sig_src')}
 )`,
     `roll AS (
-  SELECT * FROM etl.dm_asin_daily_rollup AS r
-  WHERE r.company_id IN (${ids}) AND ${dateFilterSql(p, 'r')}
+  SELECT * FROM etl.dm_asin_daily_rollup AS roll_src
+  WHERE roll_src.company_id IN (${ids}) AND ${dateFilterSql(p, 'roll_src')}
 )`,
   ].filter(Boolean);
 
@@ -160,9 +165,13 @@ SELECT
   r.overall_signal AS overall_signal, r.pattern AS pattern, r.severity_score AS severity_score,
   s.captured_at AS captured_at, s.check_url AS check_url, s.parse_confidence AS parse_confidence
 FROM sig AS s
-LEFT JOIN roll AS r ON r.company_id = s.company_id AND r.marketplace_id = s.marketplace_id AND r.asin = s.asin AND r.capture_date = s.capture_date
-${TRACKED_JOIN(ids, 't.company_id = s.company_id AND t.marketplace_id = s.marketplace_id AND t.asin = s.asin')}
-${TITLE_JOIN(ids, 'ti.company_id = s.company_id AND ti.marketplace_id = s.marketplace_id AND ti.asin = s.asin')}
+LEFT JOIN (
+  SELECT company_id AS r_company_id, marketplace_id AS r_marketplace_id, asin AS r_asin, capture_date AS r_capture_date,
+    overall_signal, pattern, severity_score
+  FROM roll
+) AS r ON r.r_company_id = s.company_id AND r.r_marketplace_id = s.marketplace_id AND r.r_asin = s.asin AND r.r_capture_date = s.capture_date
+${TRACKED_JOIN(ids, 's')}
+${TITLE_JOIN(ids, 's')}
 WHERE ${where.length ? where.join('\n  AND ') : '1'}`;
     const orderBy = {
       severity_score: 'severity_score DESC, tier_rank DESC, asin, region_code',
@@ -195,7 +204,7 @@ SELECT
   d.regions AS regions
 FROM roll AS r
 LEFT JOIN (
-  SELECT company_id, marketplace_id, asin, capture_date,
+  SELECT company_id AS d_company_id, marketplace_id AS d_marketplace_id, asin AS d_asin, capture_date AS d_capture_date,
     groupArray(CAST(tuple(region_code, tier, signal, days_to_delivery_fastest, days_in_current_signal, trend,
       buybox_seller, is_expected_seller, delivery_message, captured_at, check_url)
       AS Tuple(region_code String, tier String, signal String, days_to_delivery_fastest Nullable(Int16),
@@ -203,9 +212,9 @@ LEFT JOIN (
         delivery_message String, captured_at Nullable(DateTime64(3, 'UTC')), check_url String))) AS regions
   FROM sig
   GROUP BY company_id, marketplace_id, asin, capture_date
-) AS d ON d.company_id = r.company_id AND d.marketplace_id = r.marketplace_id AND d.asin = r.asin AND d.capture_date = r.capture_date
-${TRACKED_JOIN(ids, 't.company_id = r.company_id AND t.marketplace_id = r.marketplace_id AND t.asin = r.asin')}
-${TITLE_JOIN(ids, 'ti.company_id = r.company_id AND ti.marketplace_id = r.marketplace_id AND ti.asin = r.asin')}
+) AS d ON d.d_company_id = r.company_id AND d.d_marketplace_id = r.marketplace_id AND d.d_asin = r.asin AND d.d_capture_date = r.capture_date
+${TRACKED_JOIN(ids, 'r')}
+${TITLE_JOIN(ids, 'r')}
 WHERE ${where.length ? where.join('\n  AND ') : '1'}`;
   const orderBy = {
     severity_score: 'severity_score DESC, tier_rank DESC, asin',

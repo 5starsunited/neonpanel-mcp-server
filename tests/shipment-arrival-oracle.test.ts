@@ -4,6 +4,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fcRegionCteSql } from '../src/tools/athena_tools/tools/supply_chain/_fc_region';
 import {
+  buildSkuInventoryIdsSql,
   buildTemplateData,
   inputSchema,
 } from '../src/tools/athena_tools/tools/supply_chain/shipment_arrival_oracle/register';
@@ -70,4 +71,26 @@ test('terminal shipments found through search are never delayed, overdue or urge
   assert.match(sql, /WHEN s\.is_terminal THEN FALSE/);
   // terminal check comes before the ghost-shipment rule
   assert.ok(sql.indexOf('WHEN s.is_terminal THEN 0') < sql.indexOf('THEN 100'));
+});
+
+test('sku filter matches shipment lines by the inventory ids resolved from ClickHouse', () => {
+  const input = inputSchema.parse({ company_id: 106, sku: ['SIV-5SU-MFHMP-001-ISDWM', " O'Brien "] });
+  const lookup = buildSkuInventoryIdsSql(106, ['SIV-5SU-MFHMP-001-ISDWM', "O'Brien"]);
+  assert.match(lookup, /FROM etl\.sku_dimensions/);
+  assert.match(lookup, /company_id = 106 AND sku IN \('SIV-5SU-MFHMP-001-ISDWM', 'O\\'Brien'\)/);
+
+  const resolved = String(buildTemplateData(input, '', [8912, 9124]).sku_filter);
+  assert.match(resolved, /isi\.original_inventory_id IN \(8912, 9124\) OR isi\.destination_inventory_id IN \(8912, 9124\)/);
+  assert.doesNotMatch(resolved, /app_products/);
+  // No inventory item for the SKUs: match nothing rather than everything.
+  assert.match(String(buildTemplateData(input, '', []).sku_filter), /IN \(NULL\)/);
+  // Lookup unavailable: the Iceberg product join is the fallback.
+  assert.match(String(buildTemplateData(input, '', undefined).sku_filter), /app_products/);
+});
+
+test('ETAs fall back to destination-warehouse history when the lane has none', () => {
+  const sql = render('query.sql', { company_id: 106 });
+  assert.match(sql, /dest_by_region AS \(/);
+  assert.match(sql, /WHEN dr\.p80_days IS NOT NULL THEN 'destination_history_region'/);
+  assert.match(sql, /COALESCE\(lr\.p80_days, lp\.p80_days, dr\.p80_days, da\.p80_days\) AS lane_p80_days/);
 });
