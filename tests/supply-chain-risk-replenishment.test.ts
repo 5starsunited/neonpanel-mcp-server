@@ -1,0 +1,52 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { buildOrderByClause } from '../src/tools/athena_tools/tools/supply_chain/list_stock_replenishment_risk_items/register';
+
+const root = path.join(process.cwd(), 'src/tools/athena_tools/tools/supply_chain');
+const read = (tool: string, file: string) => fs.readFileSync(path.join(root, tool, file), 'utf8');
+
+test('stock risk tool reads the ClickHouse snapshot, not the stale Athena copy', () => {
+  const register = read('list_stock_replenishment_risk_items', 'register.ts');
+  const sql = read('list_stock_replenishment_risk_items', 'query.sql');
+  assert.match(register, /runClickHouseQuery/);
+  assert.doesNotMatch(register, /runAthenaQuery|config\.athena/);
+  assert.match(sql, /FROM etl\.inventory_planning_snapshot AS pil/);
+  assert.doesNotMatch(sql, /inventory_planning_snapshot_iceberg|\{\{catalog\}\}|\bUNNEST\b|\bcontains\s*\(|\bCARDINALITY\b/i);
+  assert.match(sql, /ORDER BY \{\{order_by_clause\}\}/);
+});
+
+test('stock risk SQL placeholders are all supplied by register.ts', () => {
+  const register = read('list_stock_replenishment_risk_items', 'register.ts');
+  const sql = read('list_stock_replenishment_risk_items', 'query.sql');
+  const placeholders = [...new Set([...sql.matchAll(/\{\{(\w+)\}\}/g)].map((m) => m[1]))];
+  const missing = placeholders.filter((name) => !new RegExp(`\\b${name}:`).test(register));
+  assert.deepEqual(missing, []);
+});
+
+test('stock risk sort maps to ORDER BY and falls back with a warning', () => {
+  assert.equal(
+    buildOrderByClause(undefined).clause,
+    'stockout_risk_rank ASC, supply_buffer_risk_rank ASC, days_of_supply_p80 ASC',
+  );
+  const byVelocity = buildOrderByClause({ field: 'sales_velocity_30d', direction: 'desc' });
+  assert.match(byVelocity.clause, /^sales_velocity_30d DESC NULLS LAST, stockout_risk_rank ASC/);
+  assert.deepEqual(byVelocity.applied, { field: 'sales_velocity_30d', direction: 'desc' });
+  assert.match(buildOrderByClause({ field: 'stockout_risk_tier' }).clause, /^stockout_risk_rank ASC NULLS LAST/);
+
+  const bad = buildOrderByClause({ field: 'sales_velocity_30d; DROP TABLE x' });
+  assert.equal(bad.clause, 'stockout_risk_rank ASC, supply_buffer_risk_rank ASC, days_of_supply_p80 ASC');
+  assert.match(bad.warning ?? '', /not sortable/);
+});
+
+test('FBA replenishment takes revenue class from the snapshot and reports in-transit units', () => {
+  const sql = read('list_fba_replenishment_candidates', 'query.sql');
+  // Ranking only the filtered rows put a single-SKU query in class D.
+  assert.doesNotMatch(sql, /sum\(velocity\.revenue_30d\) OVER/);
+  assert.match(sql, /pil\.revenue_abcd_class AS snapshot_revenue_abcd_class/);
+  assert.match(sql, /pil\.pareto_abc_class AS snapshot_pareto_abc_class/);
+  assert.doesNotMatch(sql, /CAST\(NULL, 'Nullable\(Int64\)'\) AS fba_inbound/);
+  assert.match(sql, /pil\.fba_quantity_in_transit/);
+  assert.match(sql, /t\.fba_inbound_units AS fba_inbound/);
+});

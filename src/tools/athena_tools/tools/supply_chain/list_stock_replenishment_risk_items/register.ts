@@ -1,9 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runAthenaQuery } from '../../../../../clients/athena';
+import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
-import { config } from '../../../../../config';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
@@ -25,17 +24,17 @@ function sqlStringLiteral(value: string): string {
 }
 
 function sqlVarcharArrayExpr(values: string[]): string {
-  if (values.length === 0) return 'CAST(ARRAY[] AS ARRAY(VARCHAR))';
-  return `CAST(ARRAY[${values.map(sqlStringLiteral).join(',')}] AS ARRAY(VARCHAR))`;
+  if (values.length === 0) return "CAST([], 'Array(String)')";
+  return `[${values.map(sqlStringLiteral).join(',')}]`;
 }
 
 function sqlCompanyIdArrayExpr(values: number[]): string {
-  if (values.length === 0) return 'CAST(ARRAY[] AS ARRAY(BIGINT))';
-  return `CAST(ARRAY[${values.map((n) => String(Math.trunc(n))).join(',')}] AS ARRAY(BIGINT))`;
+  if (values.length === 0) return "CAST([], 'Array(UInt64)')";
+  return `[${values.map((n) => String(Math.trunc(n))).join(',')}]`;
 }
 
 function sqlBooleanLiteral(value: boolean): string {
-  return value ? 'TRUE' : 'FALSE';
+  return value ? 'true' : 'false';
 }
 
 function sqlIntegerLiteral(value: number): string {
@@ -46,12 +45,59 @@ function sqlDoubleLiteral(value: number): string {
   return String(value);
 }
 
-function sqlStringLiteralExpr(value: string | null | undefined): string {
-  if (!value) return 'CAST(NULL AS VARCHAR)';
-  return sqlStringLiteral(value);
+// Output columns callers may sort by. Risk tiers sort by severity (high first when ascending).
+const SORTABLE_FIELDS: Record<string, string> = {
+  stockout_risk_tier: 'stockout_risk_rank',
+  supply_buffer_risk_tier: 'supply_buffer_risk_rank',
+  sku: 'sku',
+  country_code: 'country_code',
+  child_asin: 'child_asin',
+  brand: 'brand',
+  product_family: 'product_family',
+  revenue_abcd_class: 'revenue_abcd_class',
+  current_fba_stock: 'current_fba_stock',
+  warehouse_stock: 'warehouse_stock',
+  total_available_stock: 'total_available_stock',
+  sales_velocity_30d: 'sales_velocity_30d',
+  sales_velocity_7d: 'sales_velocity_7d',
+  sales_velocity_3d: 'sales_velocity_3d',
+  weighted_velocity: 'weighted_velocity',
+  inbound_units: 'inbound_units',
+  inbound_shipment_count: 'inbound_shipment_count',
+  inbound_p50_days: 'inbound_p50_days',
+  inbound_p80_days: 'inbound_p80_days',
+  inbound_p95_days: 'inbound_p95_days',
+  days_of_supply_p50: 'days_of_supply_p50',
+  days_of_supply_p80: 'days_of_supply_p80',
+  days_of_supply_p95: 'days_of_supply_p95',
+};
+
+const DEFAULT_ORDER_BY = 'stockout_risk_rank ASC, supply_buffer_risk_rank ASC, days_of_supply_p80 ASC';
+
+export function buildOrderByClause(
+  sort: { field?: string; direction?: 'asc' | 'desc'; nulls?: 'first' | 'last' } | undefined,
+): { clause: string; applied: { field: string; direction: 'asc' | 'desc' }; warning?: string } {
+  const defaultApplied = { field: 'stockout_risk_tier', direction: 'asc' as const };
+  const field = sort?.field?.trim();
+  if (!field) return { clause: DEFAULT_ORDER_BY, applied: defaultApplied };
+  const column = SORTABLE_FIELDS[field];
+  if (!column) {
+    return {
+      clause: DEFAULT_ORDER_BY,
+      applied: defaultApplied,
+      warning: `sort.field '${field}' is not sortable; allowed: ${Object.keys(SORTABLE_FIELDS).join(', ')}. Default order used.`,
+    };
+  }
+  const direction = sort?.direction === 'desc' ? 'desc' : 'asc';
+  const nulls = sort?.nulls === 'first' ? 'NULLS FIRST' : 'NULLS LAST';
+  // Tie-break with the default risk order so results stay stable.
+  return {
+    clause: `${column} ${direction.toUpperCase()} ${nulls}, ${DEFAULT_ORDER_BY}`,
+    applied: { field, direction },
+  };
 }
 
-const inputSchema = z
+export const inputSchema = z
   .object({
     // --- Selector filters & pagination ---
     company_id: z.coerce.number().int().min(1),
@@ -129,7 +175,7 @@ async function getPermittedCompanyIds(context: ToolExecutionContext): Promise<nu
 function parseJsonField(value: unknown): unknown {
   if (value == null) return null;
   if (typeof value !== 'string') return value;
-  // Athena returns CAST(... AS JSON) as a JSON-encoded string.
+  // The query returns these objects as JSON strings (toJSONString).
   try {
     return JSON.parse(value);
   } catch {
@@ -215,6 +261,9 @@ export function registerSupplyChainListStockReplenishmentRiskItemsTool(registry:
           .filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
           .map((v: string) => v.trim());
 
+        const orderBy = buildOrderByClause(parsed.sort);
+        const warnings = orderBy.warning ? [orderBy.warning] : [];
+
         // Render template with parameters
         const renderedSql = renderSqlTemplate(sqlTemplate, {
           company_ids_array: sqlCompanyIdArrayExpr(companyIds),
@@ -230,7 +279,6 @@ export function registerSupplyChainListStockReplenishmentRiskItemsTool(registry:
           min_days_of_supply: sqlIntegerLiteral(parsed.min_days_of_supply ?? 28),
           p80_arrival_buffer_days: sqlIntegerLiteral(parsed.p80_arrival_buffer_days ?? 0),
           include_warehouse_stock: sqlBooleanLiteral(parsed.include_warehouse_stock ?? true),
-          include_inbound_details: sqlBooleanLiteral(parsed.include_inbound_details ?? true),
           weight_30d: sqlDoubleLiteral(weight30d),
           weight_7d: sqlDoubleLiteral(weight7d),
           weight_3d: sqlDoubleLiteral(weight3d),
@@ -238,27 +286,17 @@ export function registerSupplyChainListStockReplenishmentRiskItemsTool(registry:
           supply_buffer_risk_filter_array: sqlVarcharArrayExpr(parsed.supply_buffer_risk_filter ?? []),
 
           limit_top_n: sqlIntegerLiteral(parsed.limit ?? 50),
-          sort_field: sqlStringLiteralExpr(parsed.sort?.field ?? null),
-          sort_direction: sqlStringLiteralExpr(parsed.sort?.direction ?? 'asc'),
-
-          catalog: config.athena.catalog,
-          database: config.athena.database,
+          order_by_clause: orderBy.clause,
         });
 
         // Execute query
-        const results = await runAthenaQuery({
-          query: renderedSql,
-          database: config.athena.database,
-          workGroup: config.athena.workgroup,
-          outputLocation: config.athena.outputLocation,
-          maxRows: parsed.limit ?? 50,
-        });
+        const results = await runClickHouseQuery({ query: renderedSql });
 
         if (!results?.rows || results.rows.length === 0) {
           return {
             items: [],
             meta: {
-              applied_sort: parsed.sort ?? { field: 'stockout_risk_tier', direction: 'asc' },
+              applied_sort: orderBy.applied,
               selected_fields: parsed.select_fields,
               included_fields: [
                 'inventory_id',
@@ -276,7 +314,7 @@ export function registerSupplyChainListStockReplenishmentRiskItemsTool(registry:
                 'recommendation',
               ],
               risk_distribution: { stockout_risk: {}, supply_buffer_risk: {} },
-              warnings: [],
+              warnings,
             },
           };
         }
@@ -303,7 +341,7 @@ export function registerSupplyChainListStockReplenishmentRiskItemsTool(registry:
         return {
           items: enriched,
           meta: {
-            applied_sort: parsed.sort ?? { field: 'stockout_risk_tier', direction: 'asc' },
+            applied_sort: orderBy.applied,
             selected_fields: parsed.select_fields,
             included_fields: [
               'inventory_id',
@@ -336,8 +374,9 @@ export function registerSupplyChainListStockReplenishmentRiskItemsTool(registry:
               'po_recommended',
               'po_recommendation_note',
             ],
+            snapshot_date: enriched[0]?.snapshot_date ?? null,
             risk_distribution: risk_dist,
-            warnings: [],
+            warnings,
           },
         };
       } catch (err) {

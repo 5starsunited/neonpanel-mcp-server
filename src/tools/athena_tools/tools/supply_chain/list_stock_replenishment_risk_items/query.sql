@@ -1,10 +1,12 @@
 -- Tool: supply_chain_list_stock_replenishment_risk_items
 -- Identifies items at stockout or days-of-supply risk using probabilistic inbound arrival (p50/p80/p95).
--- Key data sources: inventory snapshot, FBA inbound shipments (JSON), warehouse stock, sales velocity.
+-- Source: ClickHouse etl.inventory_planning_snapshot (the same daily snapshot as
+-- supply_chain_list_fba_replenishment_candidates). The Athena copy of the snapshot is
+-- no longer refreshed.
 -- Notes:
--- - company_id filtering is REQUIRED for authorization + partition pruning.
+-- - company_id filtering is REQUIRED for authorization.
 -- - Weighted velocity calculated from precalculated 30d, 7d, 3d windows.
--- - Inbound JSON contains p50_days, p80_days, p95_days, units_shipped for each shipment.
+-- - Inbound JSON elements carry name, ref, qty, shipped, p50_days, p80_days, p95_days (as strings).
 
 WITH params AS (
   SELECT
@@ -17,281 +19,198 @@ WITH params AS (
     {{product_families_array}} AS product_families,
     {{countries_array}} AS countries,
     {{revenue_abcd_classes_array}} AS revenue_abcd_classes,
-    
+
     -- Risk analysis parameters
-    CAST({{min_days_of_supply}} AS INTEGER) AS min_days_of_supply,
-    CAST({{p80_arrival_buffer_days}} AS INTEGER) AS p80_arrival_buffer_days,
-    CAST({{include_warehouse_stock}} AS BOOLEAN) AS include_warehouse_stock,
-    CAST({{include_inbound_details}} AS BOOLEAN) AS include_inbound_details,
+    toInt64({{min_days_of_supply}}) AS min_days_of_supply,
+    toFloat64({{p80_arrival_buffer_days}}) AS p80_arrival_buffer_days,
+    {{include_warehouse_stock}} AS include_warehouse_stock,
     {{stockout_risk_filter_array}} AS stockout_risk_filter,
     {{supply_buffer_risk_filter_array}} AS supply_buffer_risk_filter,
-    
+
     -- Velocity weighting (individual weights)
-    CAST({{weight_30d}} AS DOUBLE) AS weight_30d,
-    CAST({{weight_7d}} AS DOUBLE) AS weight_7d,
-    CAST({{weight_3d}} AS DOUBLE) AS weight_3d,
-    
-    CAST({{limit_top_n}} AS INTEGER) AS limit_results,
-    {{sort_field}} AS sort_field,
-    {{sort_direction}} AS sort_direction
+    toFloat64({{weight_30d}}) AS weight_30d,
+    toFloat64({{weight_7d}}) AS weight_7d,
+    toFloat64({{weight_3d}}) AS weight_3d
 ),
 
 latest_snapshot AS (
-  -- Get latest snapshot partition for authorized companies.
-  SELECT year, month, day
-  FROM "{{catalog}}"."{{database}}"."inventory_planning_snapshot_iceberg"
-  WHERE company_id IN (SELECT DISTINCT company_id FROM "{{catalog}}"."{{database}}"."inventory_planning_snapshot_iceberg" WHERE company_id > 0)
-  GROUP BY year, month, day
-  ORDER BY CAST(year AS INTEGER) DESC, CAST(month AS INTEGER) DESC, CAST(day AS INTEGER) DESC
+  -- Latest snapshot partition for the requested company.
+  SELECT pil.year AS year, pil.month AS month, pil.day AS day
+  FROM etl.inventory_planning_snapshot AS pil
+  CROSS JOIN params AS p
+  WHERE has(p.company_ids, toUInt64(pil.company_id))
+  GROUP BY pil.year, pil.month, pil.day
+  ORDER BY toInt32(pil.year) DESC, toInt32(pil.month) DESC, toInt32(pil.day) DESC
   LIMIT 1
 ),
 
 inventory_base AS (
-  -- Join snapshot with warehouse stock and apply filters.
   SELECT
-    s.company_id,
-    s.inventory_id,
-    s.sku,
-    s.country_code,
-    s.child_asin,
-    s.parent_asin,
-    s.brand,
-    s.product_family,
-    s.product_name,
-    
+    toUInt64(pil.company_id) AS company_id,
+    toUInt64(pil.inventory_id) AS inventory_id,
+    pil.sku AS sku,
+    pil.country_code AS country_code,
+    pil.child_asin AS child_asin,
+    pil.parent_asin AS parent_asin,
+    pil.brand AS brand,
+    pil.product_family AS product_family,
+    pil.product_name AS product_name,
+    concat(toString(pil.year), '-', leftPad(toString(pil.month), 2, '0'), '-', leftPad(toString(pil.day), 2, '0'))
+      AS snapshot_date,
+
     -- FBA stock components
-    COALESCE(s.inbound, 0) AS fba_inbound,
-    COALESCE(s.available, 0) AS fba_available,
-    COALESCE(s.fc_transfer, 0) AS fba_fc_transfer,
-    COALESCE(s.fc_processing, 0) AS fba_fc_processing,
-    (COALESCE(s.available, 0) + COALESCE(s.fc_transfer, 0) + COALESCE(s.fc_processing, 0)) AS current_fba_stock,
-    
-    -- Warehouse stock (aggregated from warehouse_balance_details_json)
-    COALESCE(SUM(CAST(json_extract_scalar(warehouse, '$.balance_quantity') AS BIGINT)), 0) AS warehouse_stock,
-    COALESCE(s.warehouse_balance_details_json, '[]') AS warehouse_balance_details_json,
-    
+    coalesce(toFloat64(pil.inbound), 0.0) AS fba_inbound,
+    coalesce(toFloat64(pil.available), 0.0) + coalesce(toFloat64(pil.fc_transfer), 0.0)
+      + coalesce(toFloat64(pil.fc_processing), 0.0) AS current_fba_stock,
+
+    -- Warehouse stock
+    coalesce(toFloat64(pil.total_balance_quantity), 0.0) AS warehouse_stock,
+    coalesce(pil.warehouse_balance_details_json, '[]') AS warehouse_balance_details_json,
+
     -- Sales velocity (precalculated windows)
-    COALESCE(CAST(s.avg_units_30d AS DOUBLE), 0.0) AS sales_velocity_30d,
-    COALESCE(CAST(s.avg_units_7d AS DOUBLE), 0.0) AS sales_velocity_7d,
-    COALESCE(CAST(s.avg_units_3d AS DOUBLE), 0.0) AS sales_velocity_3d,
-    
-    -- Revenue for ABCD classification
-    COALESCE(CAST(s.sales_last_30_days AS DOUBLE), 0.0) AS revenue_30d,
-    s.revenue_abcd_class,
-    s.pareto_abc_class,
-    
-    -- Inbound shipments (JSON array of {p50_days, p80_days, p95_days, qty, ref, shipped})
-    COALESCE(s.fba_shipments_json, '[]') AS fba_shipments_json
-    
-  FROM "{{catalog}}"."{{database}}"."inventory_planning_snapshot_iceberg" s
-  CROSS JOIN latest_snapshot ls
-  CROSS JOIN params p
-  LEFT JOIN UNNEST(CAST(JSON_PARSE(COALESCE(s.warehouse_balance_details_json, '[]')) AS ARRAY(JSON))) AS t(warehouse) ON TRUE
-  
-  WHERE s.year = ls.year 
-    AND s.month = ls.month 
-    AND s.day = ls.day
-    AND contains(p.company_ids, s.company_id)
-    -- Apply optional filters
-    AND (CARDINALITY(p.skus) = 0 OR contains(p.skus, s.sku))
-    AND (CARDINALITY(p.inventory_ids) = 0 OR contains(p.inventory_ids, CAST(s.inventory_id AS VARCHAR)))
-    AND (CARDINALITY(p.asins) = 0 OR contains(p.asins, s.child_asin))
-    AND (CARDINALITY(p.parent_asins) = 0 OR contains(p.parent_asins, s.parent_asin))
-    AND (CARDINALITY(p.brands) = 0 OR contains(p.brands, s.brand))
-    AND (CARDINALITY(p.product_families) = 0 OR contains(p.product_families, s.product_family))
-    AND (CARDINALITY(p.countries) = 0 OR contains(p.countries, s.country_code))
-    AND (CARDINALITY(p.revenue_abcd_classes) = 0 OR contains(p.revenue_abcd_classes, s.revenue_abcd_class))
-  
-  GROUP BY s.company_id, s.inventory_id, s.sku, s.country_code, s.child_asin, s.parent_asin, s.brand, s.product_family, s.product_name,
-           s.inbound, s.available, s.fc_transfer, s.fc_processing, s.avg_units_30d, s.avg_units_7d, s.avg_units_3d,
-           s.sales_last_30_days, s.revenue_abcd_class, s.pareto_abc_class, s.fba_shipments_json, s.warehouse_balance_details_json
-),
+    coalesce(toFloat64(pil.avg_units_30d), 0.0) AS sales_velocity_30d,
+    coalesce(toFloat64(pil.avg_units_7d), 0.0) AS sales_velocity_7d,
+    coalesce(toFloat64(pil.avg_units_3d), 0.0) AS sales_velocity_3d,
 
-inbound_analysis AS (
-  -- Parse inbound shipments JSON and aggregate by percentile.
-  SELECT
-    company_id,
-    inventory_id,
-    COALESCE(SUM(CAST(json_extract_scalar(shipment, '$.qty') AS INTEGER)), 0) AS inbound_units,
-    -- p50, p80, p95 are max of all shipments' likelihood days (conservative: use worst case).
-    CAST(MAX(COALESCE(CAST(json_extract_scalar(shipment, '$.p50_days') AS DOUBLE), 0)) AS DOUBLE) AS inbound_p50_days_raw,
-    CAST(MAX(COALESCE(CAST(json_extract_scalar(shipment, '$.p80_days') AS DOUBLE), 0)) AS DOUBLE) AS inbound_p80_days_raw,
-    CAST(MAX(COALESCE(CAST(json_extract_scalar(shipment, '$.p95_days') AS DOUBLE), 0)) AS DOUBLE) AS inbound_p95_days_raw,
-    COUNT(DISTINCT json_extract_scalar(shipment, '$.ref')) AS inbound_shipment_count
-  FROM inventory_base ib
-  CROSS JOIN UNNEST(CAST(JSON_PARSE(ib.fba_shipments_json) AS ARRAY(JSON))) AS t(shipment)
-  GROUP BY 1, 2
-),
+    -- Revenue class, ranked company-wide by the snapshot
+    pil.revenue_abcd_class AS revenue_abcd_class,
+    pil.pareto_abc_class AS pareto_abc_class,
 
-inbound_with_buffer AS (
-  -- Apply safety buffer to inbound arrival estimates.
-  SELECT
-    company_id,
-    inventory_id,
-    inbound_units,
-    GREATEST(0.0, inbound_p50_days_raw - {{p80_arrival_buffer_days}}) AS inbound_p50_days,
-    GREATEST(0.0, inbound_p80_days_raw - {{p80_arrival_buffer_days}}) AS inbound_p80_days,
-    GREATEST(0.0, inbound_p95_days_raw - {{p80_arrival_buffer_days}}) AS inbound_p95_days,
-    inbound_shipment_count
-  FROM inbound_analysis
+    -- Inbound shipments
+    coalesce(pil.fba_shipments_json, '[]') AS fba_shipments_json,
+    JSONExtractArrayRaw(coalesce(pil.fba_shipments_json, '[]')) AS inbound_entries
+  FROM etl.inventory_planning_snapshot AS pil
+  CROSS JOIN params AS p
+  CROSS JOIN latest_snapshot AS ls
+  WHERE pil.year = ls.year AND pil.month = ls.month AND pil.day = ls.day
+    AND has(p.company_ids, toUInt64(pil.company_id))
+    AND (empty(p.skus) OR has(p.skus, pil.sku))
+    AND (empty(p.inventory_ids) OR has(p.inventory_ids, toString(pil.inventory_id)))
+    AND (empty(p.asins) OR has(p.asins, pil.child_asin))
+    AND (empty(p.parent_asins) OR has(p.parent_asins, pil.parent_asin))
+    AND (empty(p.brands) OR has(p.brands, pil.brand))
+    AND (empty(p.product_families) OR has(p.product_families, pil.product_family))
+    AND (empty(p.countries) OR has(p.countries, pil.country_code))
+    AND (empty(p.revenue_abcd_classes) OR has(p.revenue_abcd_classes, pil.revenue_abcd_class))
 ),
 
 velocity_calculations AS (
-  -- Calculate weighted velocity and days-of-supply for three scenarios (p50, p80, p95).
   SELECT
     ib.*,
-    p.weight_30d,
-    p.weight_7d,
-    p.weight_3d,
-    p.min_days_of_supply,
-    p.include_warehouse_stock,
-    
-    -- Weighted velocity
-    (p.weight_30d * ib.sales_velocity_30d 
-     + p.weight_7d * ib.sales_velocity_7d 
-     + p.weight_3d * ib.sales_velocity_3d) AS weighted_velocity,
-    
-    -- Available supply for each scenario
-    ib.current_fba_stock AS supply_fba_only,
-    CASE WHEN p.include_warehouse_stock THEN ib.current_fba_stock + ib.warehouse_stock ELSE ib.current_fba_stock END AS total_available_stock,
-    
-    -- Days-of-supply scenarios (avoiding division by zero)
-     IF((p.weight_30d * ib.sales_velocity_30d + p.weight_7d * ib.sales_velocity_7d + p.weight_3d * ib.sales_velocity_3d) > 0, 
-       ib.current_fba_stock / (p.weight_30d * ib.sales_velocity_30d + p.weight_7d * ib.sales_velocity_7d + p.weight_3d * ib.sales_velocity_3d),
-       999.0) AS dos_p50_fba,
-     IF((p.weight_30d * ib.sales_velocity_30d + p.weight_7d * ib.sales_velocity_7d + p.weight_3d * ib.sales_velocity_3d) > 0,
-       ib.current_fba_stock / (p.weight_30d * ib.sales_velocity_30d + p.weight_7d * ib.sales_velocity_7d + p.weight_3d * ib.sales_velocity_3d),
-       999.0) AS dos_p80_fba,
-     IF((p.weight_30d * ib.sales_velocity_30d + p.weight_7d * ib.sales_velocity_7d + p.weight_3d * ib.sales_velocity_3d) > 0,
-       ib.current_fba_stock / (p.weight_30d * ib.sales_velocity_30d + p.weight_7d * ib.sales_velocity_7d + p.weight_3d * ib.sales_velocity_3d),
-       999.0) AS dos_p95_fba,
-       
-    inb.inbound_p50_days,
-    inb.inbound_p80_days,
-    inb.inbound_p95_days,
-    inb.inbound_units,
-    inb.inbound_shipment_count
-    
-  FROM inventory_base ib
-  LEFT JOIN inbound_with_buffer inb ON ib.company_id = inb.company_id AND ib.inventory_id = inb.inventory_id
-  CROSS JOIN params p
+    p.min_days_of_supply AS min_days_of_supply,
+
+    -- Inbound: units and the latest p50/p80/p95 arrival (conservative: worst shipment)
+    toFloat64(arraySum(arrayMap(x -> toInt64OrZero(JSONExtractString(x, 'qty')), ib.inbound_entries))) AS inbound_units,
+    length(arrayDistinct(arrayMap(x -> JSONExtractString(x, 'ref'), ib.inbound_entries))) AS inbound_shipment_count,
+    greatest(0.0, arrayMax(arrayPushBack(arrayMap(x -> toFloat64OrZero(JSONExtractString(x, 'p50_days')), ib.inbound_entries), 0.0))
+      - p.p80_arrival_buffer_days) AS inbound_p50_days,
+    greatest(0.0, arrayMax(arrayPushBack(arrayMap(x -> toFloat64OrZero(JSONExtractString(x, 'p80_days')), ib.inbound_entries), 0.0))
+      - p.p80_arrival_buffer_days) AS inbound_p80_days,
+    greatest(0.0, arrayMax(arrayPushBack(arrayMap(x -> toFloat64OrZero(JSONExtractString(x, 'p95_days')), ib.inbound_entries), 0.0))
+      - p.p80_arrival_buffer_days) AS inbound_p95_days,
+
+    p.weight_30d * ib.sales_velocity_30d + p.weight_7d * ib.sales_velocity_7d + p.weight_3d * ib.sales_velocity_3d
+      AS weighted_velocity,
+    if(p.include_warehouse_stock, ib.current_fba_stock + ib.warehouse_stock, ib.current_fba_stock) AS total_available_stock
+  FROM inventory_base AS ib
+  CROSS JOIN params AS p
+),
+
+dos AS (
+  SELECT
+    v.*,
+    if(v.weighted_velocity > 0, v.current_fba_stock / v.weighted_velocity, 999.0) AS days_of_supply_p50,
+    if(v.weighted_velocity > 0, v.current_fba_stock / v.weighted_velocity, 999.0) AS days_of_supply_p80,
+    if(v.weighted_velocity > 0, v.current_fba_stock / v.weighted_velocity, 999.0) AS days_of_supply_p95
+  FROM velocity_calculations AS v
 ),
 
 risk_classification AS (
-  -- Classify items by stockout risk and supply buffer risk.
   SELECT
-    *,
+    d.*,
     CASE
-      WHEN dos_p50_fba < 0 THEN 'high'
-      WHEN dos_p80_fba < 0 THEN 'moderate'
-      WHEN dos_p95_fba < 0 THEN 'low'
+      WHEN d.days_of_supply_p50 < 0 THEN 'high'
+      WHEN d.days_of_supply_p80 < 0 THEN 'moderate'
+      WHEN d.days_of_supply_p95 < 0 THEN 'low'
       ELSE 'ok'
     END AS stockout_risk_tier,
-    
     CASE
-      WHEN dos_p50_fba < min_days_of_supply THEN 'high'
-      WHEN dos_p80_fba < min_days_of_supply THEN 'moderate'
-      WHEN dos_p95_fba < min_days_of_supply THEN 'low'
+      WHEN d.days_of_supply_p50 < d.min_days_of_supply THEN 'high'
+      WHEN d.days_of_supply_p80 < d.min_days_of_supply THEN 'moderate'
+      WHEN d.days_of_supply_p95 < d.min_days_of_supply THEN 'low'
       ELSE 'ok'
     END AS supply_buffer_risk_tier,
-    
+
     -- Velocity thresholds (units/day at which risk boundary is crossed)
-    IF(current_fba_stock >= 0, current_fba_stock / GREATEST(0.1, inbound_p50_days), 999.0) AS stockout_critical_velocity_p50,
-    IF(current_fba_stock >= 0, current_fba_stock / GREATEST(0.1, inbound_p80_days), 999.0) AS stockout_critical_velocity_p80,
-    IF(current_fba_stock >= 0, current_fba_stock / GREATEST(0.1, inbound_p95_days), 999.0) AS stockout_critical_velocity_p95,
-    
-    IF(weighted_velocity > 0, current_fba_stock / GREATEST(0.1, CAST(min_days_of_supply AS DOUBLE)), 0.0) AS supply_buffer_critical_velocity_p50,
-    IF(weighted_velocity > 0, current_fba_stock / GREATEST(0.1, CAST(min_days_of_supply AS DOUBLE)), 0.0) AS supply_buffer_critical_velocity_p80,
-    IF(weighted_velocity > 0, current_fba_stock / GREATEST(0.1, CAST(min_days_of_supply AS DOUBLE)), 0.0) AS supply_buffer_critical_velocity_p95
-    
-  FROM velocity_calculations
-),
-
-filtered_results AS (
-  -- Apply risk tier filters (stockout_risk_filter and supply_buffer_risk_filter use OR logic).
-  SELECT rc.*
-  FROM risk_classification rc
-  CROSS JOIN params p
-  WHERE (
-    (CARDINALITY(p.stockout_risk_filter) = 0 OR contains(p.stockout_risk_filter, rc.stockout_risk_tier))
-    OR
-    (CARDINALITY(p.supply_buffer_risk_filter) = 0 OR contains(p.supply_buffer_risk_filter, rc.supply_buffer_risk_tier))
-  )
-),
-
-final_output AS (
-  SELECT
-    company_id,
-    inventory_id,
-    sku,
-    country_code,
-    child_asin,
-    parent_asin,
-    brand,
-    product_family,
-    product_name,
-    revenue_abcd_class,
-    pareto_abc_class,
-    
-    current_fba_stock,
-    warehouse_stock,
-    (current_fba_stock + warehouse_stock) AS total_available_stock,
-    fba_shipments_json AS inbound_shipments_json,
-    warehouse_balance_details_json,
-    
-    sales_velocity_30d,
-    sales_velocity_7d,
-    sales_velocity_3d,
-    weighted_velocity,
-    
-    inbound_units,
-    inbound_p50_days,
-    inbound_p80_days,
-    inbound_p95_days,
-    inbound_shipment_count,
-    
-    dos_p50_fba AS days_of_supply_p50,
-    dos_p80_fba AS days_of_supply_p80,
-    dos_p95_fba AS days_of_supply_p95,
-    
-    stockout_risk_tier,
-    supply_buffer_risk_tier,
-    
-    -- Velocity thresholds (JSON structure for output)
-    -- NOTE: We CAST the named ROW to JSON so Athena returns a proper JSON
-    -- string like {"p50_units_per_day":0.0,...} instead of the Trino
-    -- ROW.toString() representation {p50_units_per_day=0.0,...} that the
-    -- MCP client cannot parse. The TS layer JSON.parse's this into an object.
-    CAST(CAST(ROW(
-      stockout_critical_velocity_p50,
-      stockout_critical_velocity_p80,
-      stockout_critical_velocity_p95
-    ) AS ROW(p50_units_per_day DOUBLE, p80_units_per_day DOUBLE, p95_units_per_day DOUBLE)) AS JSON) AS stockout_critical_velocity,
-    
-    CAST(CAST(ROW(
-      supply_buffer_critical_velocity_p50,
-      supply_buffer_critical_velocity_p80,
-      supply_buffer_critical_velocity_p95
-    ) AS ROW(p50_units_per_day DOUBLE, p80_units_per_day DOUBLE, p95_units_per_day DOUBLE)) AS JSON) AS supply_buffer_critical_velocity,
-    
-    -- PO signal only (no PO details in this tool).
-    CASE WHEN stockout_risk_tier IN ('high','moderate') OR supply_buffer_risk_tier IN ('high','moderate') THEN TRUE ELSE FALSE END AS po_recommended,
-    CAST('Review supply_chain_list_po_placement_candidates for PO details.' AS VARCHAR) AS po_recommendation_note,
-    
-    -- Generic recommendation (to be enhanced by runtime logic).
-    CONCAT(
-      stockout_risk_tier, ' stockout risk / ',
-      supply_buffer_risk_tier, ' buffer risk (', 
-      CAST(ROUND(dos_p80_fba, 1) AS VARCHAR), 'd supply at p80)'
-    ) AS recommendation
-    
-  FROM filtered_results
-  -- Apply sorting (default: by stockout_risk_tier then supply_buffer_risk_tier, then by DOS ascending)
-  ORDER BY 
-    CASE stockout_risk_tier WHEN 'high' THEN 1 WHEN 'moderate' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
-    CASE supply_buffer_risk_tier WHEN 'high' THEN 1 WHEN 'moderate' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
-    dos_p80_fba ASC
-  LIMIT {{limit_top_n}}
+    if(d.current_fba_stock >= 0, d.current_fba_stock / greatest(0.1, d.inbound_p50_days), 999.0) AS stockout_critical_velocity_p50,
+    if(d.current_fba_stock >= 0, d.current_fba_stock / greatest(0.1, d.inbound_p80_days), 999.0) AS stockout_critical_velocity_p80,
+    if(d.current_fba_stock >= 0, d.current_fba_stock / greatest(0.1, d.inbound_p95_days), 999.0) AS stockout_critical_velocity_p95,
+    if(d.weighted_velocity > 0, d.current_fba_stock / greatest(0.1, toFloat64(d.min_days_of_supply)), 0.0) AS supply_buffer_critical_velocity
+  FROM dos AS d
 )
 
-SELECT * FROM final_output
+SELECT
+  r.company_id AS company_id,
+  r.inventory_id AS inventory_id,
+  r.sku AS sku,
+  r.country_code AS country_code,
+  r.child_asin AS child_asin,
+  r.parent_asin AS parent_asin,
+  r.brand AS brand,
+  r.product_family AS product_family,
+  r.product_name AS product_name,
+  r.snapshot_date AS snapshot_date,
+  r.revenue_abcd_class AS revenue_abcd_class,
+  r.pareto_abc_class AS pareto_abc_class,
+
+  r.current_fba_stock AS current_fba_stock,
+  r.warehouse_stock AS warehouse_stock,
+  r.current_fba_stock + r.warehouse_stock AS total_available_stock,
+  r.fba_shipments_json AS inbound_shipments_json,
+  r.warehouse_balance_details_json AS warehouse_balance_details_json,
+
+  r.sales_velocity_30d AS sales_velocity_30d,
+  r.sales_velocity_7d AS sales_velocity_7d,
+  r.sales_velocity_3d AS sales_velocity_3d,
+  r.weighted_velocity AS weighted_velocity,
+
+  r.inbound_units AS inbound_units,
+  r.inbound_p50_days AS inbound_p50_days,
+  r.inbound_p80_days AS inbound_p80_days,
+  r.inbound_p95_days AS inbound_p95_days,
+  r.inbound_shipment_count AS inbound_shipment_count,
+
+  r.days_of_supply_p50 AS days_of_supply_p50,
+  r.days_of_supply_p80 AS days_of_supply_p80,
+  r.days_of_supply_p95 AS days_of_supply_p95,
+
+  r.stockout_risk_tier AS stockout_risk_tier,
+  r.supply_buffer_risk_tier AS supply_buffer_risk_tier,
+  multiIf(r.stockout_risk_tier = 'high', 1, r.stockout_risk_tier = 'moderate', 2, r.stockout_risk_tier = 'low', 3, 4)
+    AS stockout_risk_rank,
+  multiIf(r.supply_buffer_risk_tier = 'high', 1, r.supply_buffer_risk_tier = 'moderate', 2, r.supply_buffer_risk_tier = 'low', 3, 4)
+    AS supply_buffer_risk_rank,
+
+  toJSONString(map(
+    'p50_units_per_day', r.stockout_critical_velocity_p50,
+    'p80_units_per_day', r.stockout_critical_velocity_p80,
+    'p95_units_per_day', r.stockout_critical_velocity_p95
+  )) AS stockout_critical_velocity,
+  toJSONString(map(
+    'p50_units_per_day', r.supply_buffer_critical_velocity,
+    'p80_units_per_day', r.supply_buffer_critical_velocity,
+    'p95_units_per_day', r.supply_buffer_critical_velocity
+  )) AS supply_buffer_critical_velocity,
+
+  concat(
+    r.stockout_risk_tier, ' stockout risk / ',
+    r.supply_buffer_risk_tier, ' buffer risk (',
+    toString(round(r.days_of_supply_p80, 1)), 'd supply at p80)'
+  ) AS recommendation
+FROM risk_classification AS r
+CROSS JOIN params AS p
+-- Risk tier filters (stockout_risk_filter and supply_buffer_risk_filter use OR logic)
+WHERE (empty(p.stockout_risk_filter) OR has(p.stockout_risk_filter, r.stockout_risk_tier))
+   OR (empty(p.supply_buffer_risk_filter) OR has(p.supply_buffer_risk_filter, r.supply_buffer_risk_tier))
+ORDER BY {{order_by_clause}}
+LIMIT {{limit_top_n}}

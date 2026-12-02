@@ -115,6 +115,20 @@ snapshot_rows AS (
     pil.product_name AS product_name,
     pil.recommended_replenishment_qty AS recommended_by_amazon_replenishment_quantity,
     coalesce(pil.fba_shipments_json, '[]') AS fba_shipments_json,
+    -- Units on open FBA inbound shipments (shipped minus received). The JSON sum is a
+    -- fallback for rows where the snapshot column is missing.
+    toInt64(coalesce(
+      pil.fba_quantity_in_transit,
+      arraySum(arrayMap(x -> toInt64OrZero(JSONExtractString(x, 'qty')),
+        JSONExtractArrayRaw(coalesce(pil.fba_shipments_json, '[]')))),
+      0
+    )) AS fba_inbound_units,
+    -- Revenue class comes from the snapshot, which ranks every item of the company and
+    -- country. Ranking only the rows left after SKU/ASIN filters made a single-SKU query
+    -- always land in class D.
+    pil.revenue_abcd_class AS snapshot_revenue_abcd_class,
+    pil.revenue_abcd_class_description AS snapshot_revenue_abcd_class_description,
+    pil.pareto_abc_class AS snapshot_pareto_abc_class,
     coalesce(toFloat64(pil.sales_last_30_days), 0.0) AS revenue_30d,
     coalesce(toFloat64(pil.daily_unit_sales_target), 0.0) AS target_units_per_day,
     coalesce(toFloat64(pil.avg_units_30d), 0.0) AS avg_units_30d,
@@ -205,6 +219,10 @@ t_velocity AS (
     windowed.product_name AS product_name,
     windowed.recommended_by_amazon_replenishment_quantity AS recommended_by_amazon_replenishment_quantity,
     windowed.fba_shipments_json AS fba_shipments_json,
+    windowed.fba_inbound_units AS fba_inbound_units,
+    windowed.snapshot_revenue_abcd_class AS snapshot_revenue_abcd_class,
+    windowed.snapshot_revenue_abcd_class_description AS snapshot_revenue_abcd_class_description,
+    windowed.snapshot_pareto_abc_class AS snapshot_pareto_abc_class,
     windowed.revenue_30d AS revenue_30d,
     windowed.target_units_per_day AS target_units_per_day,
     windowed.current_units_per_day AS current_units_per_day,
@@ -229,45 +247,19 @@ t_velocity AS (
 t_classed AS (
   SELECT
     velocity.*,
-    CASE
-      WHEN sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code) <= 0 THEN 'D'
-      WHEN sum(velocity.revenue_30d) OVER (
-        PARTITION BY velocity.company_id, velocity.country_code ORDER BY velocity.revenue_30d DESC
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-      ) / nullIf(sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code), 0) <= 0.80 THEN 'A'
-      WHEN sum(velocity.revenue_30d) OVER (
-        PARTITION BY velocity.company_id, velocity.country_code ORDER BY velocity.revenue_30d DESC
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-      ) / nullIf(sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code), 0) <= 0.95 THEN 'B'
-      WHEN sum(velocity.revenue_30d) OVER (
-        PARTITION BY velocity.company_id, velocity.country_code ORDER BY velocity.revenue_30d DESC
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-      ) / nullIf(sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code), 0) <= 0.99 THEN 'C'
-      ELSE 'D'
-    END AS revenue_abcd_class,
-    CASE
-      WHEN sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code) <= 0 THEN 'C'
-      WHEN sum(velocity.revenue_30d) OVER (
-        PARTITION BY velocity.company_id, velocity.country_code ORDER BY velocity.revenue_30d DESC
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-      ) / nullIf(sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code), 0) <= 0.80 THEN 'A'
-      WHEN sum(velocity.revenue_30d) OVER (
-        PARTITION BY velocity.company_id, velocity.country_code ORDER BY velocity.revenue_30d DESC
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-      ) / nullIf(sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code), 0) <= 0.95 THEN 'B'
-      ELSE 'C'
-    END AS pareto_abc_class
+    coalesce(velocity.snapshot_revenue_abcd_class, 'D') AS revenue_abcd_class,
+    coalesce(velocity.snapshot_pareto_abc_class, 'C') AS pareto_abc_class
   FROM t_velocity AS velocity
 )
 SELECT
   t.company_id AS company_id,
   t.revenue_abcd_class AS revenue_abcd_class,
-  CASE t.revenue_abcd_class
+  coalesce(t.snapshot_revenue_abcd_class_description, CASE t.revenue_abcd_class
     WHEN 'A' THEN 'Top 80% of 30d revenue (cumulative)'
     WHEN 'B' THEN 'Next 15% of 30d revenue (80%-95% cumulative)'
     WHEN 'C' THEN 'Next 4% of 30d revenue (95%-99% cumulative)'
     ELSE 'Remaining / no revenue (bottom 1%+ or zero)'
-  END AS revenue_abcd_class_description,
+  END) AS revenue_abcd_class_description,
   t.pareto_abc_class AS pareto_abc_class,
   t.child_asin AS child_asin,
   t.parent_asin AS parent_asin,
@@ -298,7 +290,7 @@ SELECT
       - toInt64(t.target_coverage_days))), NULL)
     AS shipment_due_date,
   toInt64(t.total_fba_available_units) AS fba_on_hand,
-  CAST(NULL, 'Nullable(Int64)') AS fba_inbound,
+  t.fba_inbound_units AS fba_inbound,
   if(t.sales_velocity > 0, greatest(toInt64(0), toInt64(ceil(
     toFloat64(t.target_coverage_days) * t.sales_velocity - t.total_fba_available_units))), toInt64(0))
     AS recommended_ship_units,

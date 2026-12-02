@@ -80,7 +80,7 @@
       },
       "sort": {
         "type": "object",
-        "description": "Sort by any output field. Default: stockout_risk_tier asc.",
+        "description": "Sort by an output field: stockout_risk_tier, supply_buffer_risk_tier (by severity, high first when asc), sku, country_code, child_asin, brand, product_family, revenue_abcd_class, current_fba_stock, warehouse_stock, total_available_stock, sales_velocity_30d, sales_velocity_7d, sales_velocity_3d, weighted_velocity, inbound_units, inbound_shipment_count, inbound_p50_days, inbound_p80_days, inbound_p95_days, days_of_supply_p50, days_of_supply_p80, days_of_supply_p95. Default: stockout_risk_tier asc, then supply_buffer_risk_tier, then days_of_supply_p80. An unknown field falls back to the default and adds a warning.",
         "properties": {
           "field": {
             "type": "string",
