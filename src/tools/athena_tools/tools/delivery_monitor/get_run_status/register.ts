@@ -6,12 +6,11 @@ import {
   allowedCompanyIds,
   companyIdsSql,
   dateLiteral,
-  derivedMonthlyBudget,
   isoDateSchema,
   loadRegionRows,
-  loadSettings,
   monthToDateSpend,
   notAuthorized,
+  projectedMonthlyCost,
   query,
 } from '../_common';
 
@@ -27,9 +26,8 @@ export function buildRunsSql(companyIds: number[], from?: string, to?: string): 
   return `-- delivery_monitor_get_run_status
 SELECT
   run_id, region_code, zip, location_code, timezone, capture_date, scheduled_for, started_at, finished_at, status,
-  tasks_posted, tasks_completed, tasks_failed, tasks_unknown, tasks_skipped_budget, median_latency_sec,
-  cost_usd AS run_cost_usd, length(company_ids) AS companies_sharing,
-  hasAny(budget_trimmed_company_ids, [${companyIdsSql(companyIds)}]) AS budget_trimmed, notes
+  tasks_posted, tasks_completed, tasks_failed, tasks_unknown, median_latency_sec,
+  cost_usd AS run_cost_usd, length(company_ids) AS companies_sharing, notes
 FROM analytics.dm_runs FINAL
 WHERE hasAny(company_ids, [${companyIdsSql(companyIds)}])
   AND capture_date >= ${from ? dateLiteral(from) : 'today() - 7'}
@@ -41,8 +39,8 @@ export function registerDeliveryMonitorGetRunStatusTool(registry: ToolRegistry) 
   registry.register({
     name: 'delivery_monitor_get_run_status',
     description:
-      'Amazon Delivery Monitor collection health and cost: one row per scheduled run (region, capture date, scheduled time, posted / completed / failed / unknown task counts, median latency, run cost, budget trimming), ' +
-      'plus per company the month-to-date spend against monthly_budget_usd and the active tracked ASIN count. ' +
+      'Amazon Delivery Monitor collection health and cost: one row per scheduled run (region, capture date, scheduled time, posted / completed / failed / unknown task counts, median latency, run cost), ' +
+      'plus per company the month-to-date spend (scheduled share + ad-hoc checks), the active tracked ASIN and region counts, and the projected monthly cost of the daily schedule at each region\'s speed. ' +
       'Runs are shared across companies tracking the same region; month_to_date_spend_usd is this company\'s share.',
     isConsequential: false,
     inputSchema,
@@ -56,24 +54,20 @@ export function registerDeliveryMonitorGetRunStatusTool(registry: ToolRegistry) 
         monthToDateSpend(companyIds),
         loadRegionRows(companyIds),
       ]);
-      const budgets = await Promise.all(
+      const companies = await Promise.all(
         companyIds.map(async (companyId) => {
-          const [settings, tracked] = await Promise.all([loadSettings(companyId), activeTrackedCount(companyId)]);
-          const regions = activeRegions(regionRows, companyId).length;
-          const budget = settings.monthly_budget_usd ?? derivedMonthlyBudget(tracked, regions);
-          const mtd = Math.round((spend.get(companyId) ?? 0) * 10000) / 10000;
+          const tracked = await activeTrackedCount(companyId);
+          const regions = activeRegions(regionRows, companyId);
           return {
             company_id: companyId,
             active_tracked_asins: tracked,
-            active_regions: regions,
-            month_to_date_spend_usd: mtd,
-            monthly_budget_usd: Math.round(budget * 100) / 100,
-            budget_source: settings.budget_source,
-            budget_used_pct: budget > 0 ? Math.round((mtd / budget) * 1000) / 10 : null,
+            active_regions: regions.map((r) => ({ region_code: r.region_code, speed: r.speed })),
+            month_to_date_spend_usd: Math.round((spend.get(companyId) ?? 0) * 10000) / 10000,
+            projected_monthly_cost_usd: projectedMonthlyCost(tracked, regions),
           };
         }),
       );
-      return { budgets, runs };
+      return { spend: companies, runs };
     },
   });
 }

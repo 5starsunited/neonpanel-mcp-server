@@ -3,21 +3,18 @@ import { z } from 'zod';
 import { config } from '../../../../../config';
 import type { ToolRegistry } from '../../../../types';
 import {
-  TASK_COST_USD,
+  SPEED_COST_USD,
+  type Speed,
   type Tier,
   activeRegions,
-  activeTrackedCount,
   allowedCompanyIds,
   asinSchema,
   companyIdsSql,
-  derivedMonthlyBudget,
   effectiveThresholds,
   insert,
   loadRegionRows,
-  loadSettings,
   loadThresholdRows,
   localParts,
-  monthToDateSpend,
   nowVersion,
   query,
   regionCodeSchema,
@@ -26,11 +23,18 @@ import {
 import { DEFAULT_CUTOFFS, classify, signalFor, type Cutoffs } from '../_parser';
 
 const MAX_ASINS = 50;
+/** Live is one synchronous request per ASIN x region; keep a call well inside the MCP timeout. */
+export const MAX_LIVE_TASKS = 10;
 const SNAPSHOT_COLUMNS = [
   'task_id', 'run_id', 'is_adhoc', 'requested_by_company_id', 'asin', 'location_code', 'zip', 'capture_date',
   'attempt', 'status', 'status_code', 'status_message', 'posted_at', 'completed_at', 'captured_at', 'cost_usd',
-  'check_url', 'response_json', 'version',
+  'speed', 'check_url', 'response_json', 'version',
 ];
+const SPEED_NOTE: Record<Speed, string> = {
+  standard: 'standard queue: results within ~45 minutes',
+  priority: 'priority queue: results within ~1 minute',
+  live: 'live: results returned in this call',
+};
 
 export const inputSchema = z
   .object({
@@ -38,6 +42,14 @@ export const inputSchema = z
     asin: z.array(asinSchema).min(1).max(MAX_ASINS).optional().describe('ASINs to check now (post mode).'),
     region_code: z.array(regionCodeSchema).optional().describe('Default: every active region of the company.'),
     check_id: z.string().uuid().optional().describe('Collect mode: the check_id a previous call returned.'),
+    speed: z
+      .enum(['standard', 'priority', 'live'])
+      .default('standard')
+      .optional()
+      .describe(
+        "standard ($0.0015 per ASIN per region, collect with check_id within ~45 min), priority ($0.003, collect within ~1 min) " +
+          `or live ($0.0033, results returned in this call; at most ${MAX_LIVE_TASKS} ASIN x region tasks).`,
+      ),
     reason: z.string().min(5).optional().describe('Required when dry_run=false in post mode.'),
     dry_run: z.boolean().default(true).optional(),
   })
@@ -80,10 +92,11 @@ export function registerDeliveryMonitorRunCheckTool(registry: ToolRegistry) {
   registry.register({
     name: 'delivery_monitor_run_check',
     description:
-      'On-demand Amazon delivery check outside the daily schedule (paid: ~$0.0015 per ASIN per region). Consequential. ' +
-      'Post mode: asin[] (max 50) and optional region_code[]; dry_run defaults to true and returns the task count and cost; dry_run=false posts and returns a check_id. ' +
-      'Collect mode: call again with check_id after 1-10 minutes to get tier, signal and delivery message per ASIN x region (pending ones say so). ' +
-      "Ad-hoc results are stored but never overwrite that day's scheduled signal. Refused when it would exceed the company's monthly budget.",
+      'On-demand Amazon delivery check straight from DataForSEO, outside the daily schedule. Paid per ASIN per region. Consequential. ' +
+      "speed: 'standard' ($0.0015, results within ~45 min), 'priority' ($0.003, within ~1 min) or 'live' ($0.0033, results returned in the same call, max 10 ASIN x region tasks). " +
+      'Post mode: asin[] (max 50) and optional region_code[]; dry_run defaults to true and returns the task count and cost; dry_run=false runs it. ' +
+      'standard / priority return a check_id: call again with check_id to collect tier, signal and delivery message per ASIN x region (pending ones say so). live returns those items directly. ' +
+      "Ad-hoc results are stored but never overwrite that day's scheduled signal.",
     isConsequential: true,
     inputSchema,
     outputSchema: { type: 'object', additionalProperties: true },
@@ -110,25 +123,22 @@ export function registerDeliveryMonitorRunCheckTool(registry: ToolRegistry) {
         };
       }
       const asins = Array.from(new Set(parsed.asin ?? []));
+      const speed: Speed = parsed.speed ?? 'standard';
       const taskCount = asins.length * wanted.length;
-      const cost = Math.round(taskCount * TASK_COST_USD * 10000) / 10000;
-
-      const [settings, tracked, spend] = await Promise.all([
-        loadSettings(companyId),
-        activeTrackedCount(companyId),
-        monthToDateSpend([companyId]),
-      ]);
-      const budget = settings.monthly_budget_usd ?? derivedMonthlyBudget(Math.max(tracked, 1), regions.length);
-      const mtd = spend.get(companyId) ?? 0;
       const summary = {
         dry_run: dryRun,
+        speed,
+        speed_note: SPEED_NOTE[speed],
         tasks: taskCount,
         regions: wanted.map((r) => r.region_code),
-        cost_usd: cost,
-        month_to_date_spend_usd: Math.round(mtd * 10000) / 10000,
-        monthly_budget_usd: Math.round(budget * 100) / 100,
+        cost_usd: Math.round(taskCount * SPEED_COST_USD[speed] * 10000) / 10000,
       };
-      if (mtd + cost > budget) return { ...summary, error: 'This check would exceed the monthly budget.' };
+      if (speed === 'live' && taskCount > MAX_LIVE_TASKS) {
+        return {
+          ...summary,
+          error: `live runs at most ${MAX_LIVE_TASKS} ASIN x region tasks per call (this is ${taskCount}). Use fewer ASINs or regions, or speed=priority.`,
+        };
+      }
       if (dryRun) return { ...summary, message: 'Dry run: nothing posted. Set dry_run=false (with a reason) to run the check.' };
       if (!parsed.reason) return { ...summary, error: 'reason is required when dry_run=false.' };
 
@@ -140,10 +150,59 @@ export function registerDeliveryMonitorRunCheckTool(registry: ToolRegistry) {
           location_code: r.location_code,
           language_code: 'en_US',
           tag: `dm-adhoc|${companyId}|${r.region_code}|${asin}`,
+          ...(speed === 'priority' ? { priority: 2 } : {}),
           _region: r,
         })),
       );
       const rows: Record<string, unknown>[] = [];
+
+      if (speed === 'live') {
+        const tasks = await Promise.all(
+          bodies.map(async ({ _region, ...body }) => {
+            try {
+              return (await dataforseo('POST', '/v3/merchant/amazon/sellers/live/advanced', [body])).tasks?.[0];
+            } catch (error) {
+              return { status_code: 0, status_message: error instanceof Error ? error.message : String(error) } as DfsTask;
+            }
+          }),
+        );
+        bodies.forEach((b, i) => {
+          const t = tasks[i];
+          const ok = t?.status_code === 20000;
+          const result = ok ? t?.result?.[0] ?? null : null;
+          const version = nowVersion();
+          rows.push({
+            task_id: t?.id || `failed-${randomUUID()}`,
+            run_id: checkId,
+            is_adhoc: 1,
+            requested_by_company_id: companyId,
+            asin: b.asin,
+            location_code: b.location_code,
+            zip: b._region.zip,
+            capture_date: localParts(now, b._region.timezone).date,
+            attempt: 1,
+            status: ok ? 'ok' : 'failed',
+            status_code: t?.status_code ?? 0,
+            status_message: String(t?.status_message ?? 'missing from live response').slice(0, 500),
+            posted_at: version,
+            completed_at: version,
+            captured_at: typeof result?.datetime === 'string' ? result.datetime : null,
+            cost_usd: Number(t?.cost ?? 0),
+            speed,
+            check_url: String(result?.check_url ?? ''),
+            response_json: result ? JSON.stringify(result) : '',
+            version,
+          });
+        });
+        await insert('analytics.dm_snapshots_raw', SNAPSHOT_COLUMNS, rows);
+        const collected = await collect(checkId, companyId, regions, rows);
+        return {
+          ...summary,
+          cost_usd: Math.round(rows.reduce((sum, r) => sum + Number(r.cost_usd), 0) * 10000) / 10000,
+          ...collected,
+        };
+      }
+
       for (let i = 0; i < bodies.length; i += 100) {
         const chunk = bodies.slice(i, i + 100);
         const payload = await dataforseo('POST', '/v3/merchant/amazon/sellers/task_post', chunk.map(({ _region, ...b }) => b));
@@ -169,6 +228,7 @@ export function registerDeliveryMonitorRunCheckTool(registry: ToolRegistry) {
             completed_at: null,
             captured_at: null,
             cost_usd: Number(t?.cost ?? 0),
+            speed,
             check_url: '',
             response_json: '',
             version,
@@ -181,18 +241,29 @@ export function registerDeliveryMonitorRunCheckTool(registry: ToolRegistry) {
         check_id: checkId,
         posted: rows.filter((r) => r.status === 'posted').length,
         failed: rows.filter((r) => r.status === 'failed').length,
-        message: `Posted. Call delivery_monitor_run_check with check_id=${checkId} in 1-10 minutes to collect results.`,
+        message:
+          speed === 'priority'
+            ? `Posted to the priority queue. Call delivery_monitor_run_check with check_id=${checkId} in about a minute to collect results.`
+            : `Posted to the standard queue. Call delivery_monitor_run_check with check_id=${checkId} to collect results; most finish within minutes, some take up to ~45.`,
       };
     },
   });
 }
 
-async function collect(checkId: string, companyId: number, regions: ReturnType<typeof activeRegions>) {
-  const snapshots = await query(
-    `SELECT * FROM analytics.dm_snapshots_raw FINAL\n` +
-      `WHERE run_id = ${sqlStringLiteral(checkId)} AND is_adhoc = 1 AND requested_by_company_id = ${companyIdsSql([companyId])}\n` +
-      `  AND capture_date >= today() - 7`,
-  );
+async function collect(
+  checkId: string,
+  companyId: number,
+  regions: ReturnType<typeof activeRegions>,
+  justWritten?: Record<string, unknown>[],
+) {
+  // Live checks pass the rows they just wrote, so the result does not wait on a read-back.
+  const snapshots =
+    justWritten ??
+    (await query(
+      `SELECT * FROM analytics.dm_snapshots_raw FINAL\n` +
+        `WHERE run_id = ${sqlStringLiteral(checkId)} AND is_adhoc = 1 AND requested_by_company_id = ${companyIdsSql([companyId])}\n` +
+        `  AND capture_date >= today() - 7`,
+    ));
   if (snapshots.length === 0) return { check_id: checkId, error: 'Unknown check_id for this company (checks are kept 7 days for collection).' };
 
   const thresholds = thresholdsFor(await loadThresholdRows([companyId]), companyId);

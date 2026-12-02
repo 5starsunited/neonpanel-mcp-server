@@ -9,6 +9,7 @@ import {
   isValidTimeZone,
   loadRegionRows,
   nowVersion,
+  SCHEDULE_SPEEDS,
   projectedMonthlyCost,
   regionCodeSchema,
 } from '../_common';
@@ -22,6 +23,10 @@ const writeItemSchema = z
     timezone: z.string().min(3).max(64).optional().describe('IANA name, e.g. America/Denver.'),
     capture_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'HH:MM, 24h').optional().describe('Local time; the worker runs hourly, so the capture happens during this hour.'),
     location_code: z.number().int().min(1).optional().describe('DataForSEO location_code. Omit to resolve from the ZIP on the next run.'),
+    speed: z
+      .enum(SCHEDULE_SPEEDS)
+      .optional()
+      .describe("Daily capture queue: 'standard' ($0.0015 per ASIN, results within ~45 min) or 'priority' ($0.003, within ~1 min). Omit to keep the current speed."),
   })
   .strict();
 
@@ -41,6 +46,7 @@ export function registerDeliveryMonitorWriteRegionsTool(registry: ToolRegistry) 
     description:
       "Overrides the Amazon Delivery Monitor regions for one company. Consequential: every active region multiplies the daily capture cost. " +
       "action='write' adds a region or changes a default one (fields omitted keep the current value; a new region needs zip, timezone and capture_time). " +
+      "speed sets the daily capture queue for that region: 'standard' ($0.0015 per ASIN per day, ready within ~45 min of capture_time) or 'priority' ($0.003, ready within ~1 min). " +
       "action='deactivate' stops capturing the given region_codes for this company. action='reset' returns the company to the system defaults. " +
       'dry_run defaults to true and returns the resulting region list and projected monthly cost.',
     isConsequential: true,
@@ -99,6 +105,7 @@ export function registerDeliveryMonitorWriteRegionsTool(registry: ToolRegistry) 
             timezone,
             capture_time: captureTime,
             is_active: 1,
+            speed: w.speed ?? existing?.speed ?? 'standard',
             ...audit,
           });
         }
@@ -122,13 +129,17 @@ export function registerDeliveryMonitorWriteRegionsTool(registry: ToolRegistry) 
           zip: r.zip,
           timezone: r.timezone,
           capture_time: r.capture_time,
+          speed: r.speed ?? 'standard',
           location_code: r.location_code || null,
         })),
         active_tracked_asins: tracked,
-        projected_monthly_cost_usd: projectedMonthlyCost(tracked, activeAfter.length),
+        projected_monthly_cost_usd: projectedMonthlyCost(tracked, activeAfter as Array<{ speed?: string }>),
         projected_monthly_cost_change_usd:
-          projectedMonthlyCost(tracked, activeAfter.length) -
-          projectedMonthlyCost(tracked, current.filter((r) => r.is_active === 1).length),
+          Math.round(
+            (projectedMonthlyCost(tracked, activeAfter as Array<{ speed?: string }>) -
+              projectedMonthlyCost(tracked, current.filter((r) => r.is_active === 1))) *
+              100,
+          ) / 100,
       };
       if (dryRun) return { ...result, message: `Dry run: ${rowsToWrite.length} region row(s) validated. Set dry_run=false to persist.` };
       await insert('analytics.dm_regions', REGION_COLUMNS, rowsToWrite);

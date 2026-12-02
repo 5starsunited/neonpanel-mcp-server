@@ -169,3 +169,27 @@ test('history window defaults to 30 days and reports its length', () => {
   assert.deepEqual(resolveWindow(undefined, '2026-12-01'), { from: '2026-11-01', to: '2026-12-01', days: 30 });
   assert.equal(resolveWindow('2026-08-01', '2026-12-01').days, 122);
 });
+
+test('projected monthly cost follows each region speed', async () => {
+  const { projectedMonthlyCost } = await import('../src/tools/athena_tools/tools/delivery_monitor/_common');
+  // 100 ASINs x 30.4 days: standard $0.0015, priority $0.003 per ASIN per region.
+  assert.equal(projectedMonthlyCost(100, [{ speed: 'standard' }, { speed: 'standard' }, { speed: 'standard' }]), 13.68);
+  assert.equal(projectedMonthlyCost(100, [{ speed: 'priority' }, { speed: 'standard' }, { speed: 'standard' }]), 18.24);
+  assert.equal(projectedMonthlyCost(0, [{ speed: 'priority' }]), 0);
+});
+
+test('run_check speed option: defaults to standard, live capped per call', async () => {
+  const { inputSchema, MAX_LIVE_TASKS } = await import('../src/tools/athena_tools/tools/delivery_monitor/run_check/register');
+  // Omitted speed is allowed; the tool treats it as standard (same .default().optional() pattern as dry_run).
+  assert.ok(['standard', undefined].includes(inputSchema.parse({ company_id: 1, asin: ['B0B61478T9'] }).speed));
+  assert.equal(inputSchema.parse({ company_id: 1, asin: ['B0B61478T9'], speed: 'live' }).speed, 'live');
+  assert.throws(() => inputSchema.parse({ company_id: 1, asin: ['B0B61478T9'], speed: 'turbo' }));
+  assert.equal(MAX_LIVE_TASKS, 10);
+});
+
+test('write_regions accepts a speed and rejects unknown ones', async () => {
+  const { inputSchema } = await import('../src/tools/athena_tools/tools/delivery_monitor/write_regions/register');
+  const ok = inputSchema.parse({ company_id: 1, reason: 'faster east', writes: [{ region_code: 'east', speed: 'priority' }] });
+  assert.equal(ok.writes![0].speed, 'priority');
+  assert.throws(() => inputSchema.parse({ company_id: 1, reason: 'faster east', writes: [{ region_code: 'EAST', speed: 'live' }] }));
+});
