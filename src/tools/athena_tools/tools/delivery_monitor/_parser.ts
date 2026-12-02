@@ -5,8 +5,12 @@
  * away. Scheduled signals are always built by the Python worker. Both parsers
  * are pinned to the same golden set (tests/fixtures/delivery_monitor_golden_messages.json,
  * a copy of etl/delivery_monitor/fixtures/golden_messages.json): change both together.
+ *
+ * Every Amazon marketplace: the result's language_code picks the word lists in _markets.ts
+ * (the language the task was posted with is the fallback), English is tried second.
  */
 import type { Tier } from './_common';
+import { ENGLISH, iterDates, lexiconFor, weekdayIndex, type Lexicon } from './_markets';
 
 export type Cutoffs = { one_day_max_days: number; two_day_max_days: number; standard_max_days: number };
 export const DEFAULT_CUTOFFS: Cutoffs = { one_day_max_days: 1, two_day_max_days: 2, standard_max_days: 5 };
@@ -41,33 +45,6 @@ export type Classification = {
   check_url: string;
 };
 
-const OUT_OF_STOCK = /currently unavailable|no featured offers? available/i;
-const BACKORDER =
-  /usually ships within|temporarily out of stock|available to ship in|ships? in \d+\s*(?:to|-)\s*\d+\s*(?:days|weeks|months)|pre-?order/i;
-const SAME_DAY = /same[- ]day|\btoday\b|overnight/gi;
-const TOMORROW = /\btomorrow\b/gi;
-const MONTH_NAMES: Array<[number, string[]]> = [
-  [1, ['jan', 'january']],
-  [2, ['feb', 'february']],
-  [3, ['mar', 'march']],
-  [4, ['apr', 'april']],
-  [5, ['may']],
-  [6, ['jun', 'june']],
-  [7, ['jul', 'july']],
-  [8, ['aug', 'august']],
-  [9, ['sep', 'sept', 'september']],
-  [10, ['oct', 'october']],
-  [11, ['nov', 'november']],
-  [12, ['dec', 'december']],
-];
-const MONTHS = new Map<string, number>(MONTH_NAMES.flatMap(([n, names]) => names.map((name) => [name, n] as [string, number])));
-const MONTH_ALT = Array.from(MONTHS.keys()).sort((a, b) => b.length - a.length).join('|');
-const MONTH_DAY = new RegExp(`\\b(${MONTH_ALT})\\.?\\s+(\\d{1,2})\\b`, 'gi');
-const MONTH_DAY_AT = new RegExp(`^(${MONTH_ALT})\\.?\\s+(\\d{1,2})\\b`, 'i');
-const WEEKDAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
-const WEEKDAY = new RegExp(`\\b(${WEEKDAYS.join('|')})\\b`, 'gi');
-const FASTEST_SPLIT = /\.\s*or\b|\bor fastest\b|\bfastest delivery\b|\bprime members get\b/i;
-
 const DAY_MS = 86_400_000;
 
 function utcDate(iso: string): number {
@@ -96,40 +73,66 @@ function resolveMonthDay(month: number, day: number, captureDate: string): numbe
   return candidate;
 }
 
-function promises(text: string, captureDate: string): number[] {
+function promises(text: string, captureDate: string, lex: Lexicon): number[] {
   const found: Array<[number, number]> = [];
-  for (const m of text.matchAll(SAME_DAY)) found.push([m.index ?? 0, 0]);
-  for (const m of text.matchAll(TOMORROW)) found.push([m.index ?? 0, 1]);
+  for (const m of text.matchAll(lex.sameDay)) found.push([m.index ?? 0, 0]);
+  for (const m of text.matchAll(lex.tomorrow)) found.push([m.index ?? 0, 1]);
   const dateSpans: Array<[number, number]> = [];
-  for (const m of text.matchAll(MONTH_DAY)) {
-    const t = resolveMonthDay(MONTHS.get(m[1].toLowerCase()) ?? 0, Number(m[2]), captureDate);
-    if (t !== null) {
-      const start = m.index ?? 0;
-      found.push([start, daysBetween(captureDate, t)]);
-      dateSpans.push([start - 12, start + m[0].length]);
-    }
+  const taken: Array<[number, number]> = [];
+  const dates = iterDates(lex, text).sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3]);
+  for (const [start, end, month, day] of dates) {
+    // Unknown month, or overlaps a date already read.
+    if (!month || taken.some(([a, b]) => a < end && start < b)) continue;
+    const t = resolveMonthDay(month, day, captureDate);
+    if (t === null) continue;
+    taken.push([start, end]);
+    found.push([start, daysBetween(captureDate, t)]);
+    dateSpans.push([start - 12, end + 4]);
   }
-  for (const m of text.matchAll(WEEKDAY)) {
+  for (const m of text.matchAll(lex.weekday)) {
     const start = m.index ?? 0;
-    if (dateSpans.some(([lo, hi]) => lo <= start && start <= hi)) continue;
     const end = start + m[0].length;
-    if (MONTH_DAY_AT.test(text.slice(end + 1)) || MONTH_DAY_AT.test(text.slice(end + 2))) continue;
-    const target = WEEKDAYS.indexOf(m[1].toLowerCase());
+    // A weekday next to an explicit date was already counted by the date.
+    if (dateSpans.some(([lo, hi]) => lo <= start && start <= hi)) continue;
+    if (taken.some(([s]) => end <= s && s <= end + 4)) continue;
+    const target = weekdayIndex(lex, m[1]);
+    if (target < 0) continue;
     const delta = (target - weekdayOf(captureDate) + 7) % 7;
     found.push([start, delta > 0 ? delta : 7]);
   }
-  found.sort((a, b) => a[0] - b[0]);
+  found.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   return found.map(([, days]) => days);
 }
 
-export function parseMessageDays(message: string, captureDate: string): { standard: number | null; fastest: number | null } {
+/** The language's word lists, then English (a marketplace can serve English text). */
+function lexicons(language?: string | null): Lexicon[] {
+  const lex = lexiconFor(language);
+  return lex === ENGLISH ? [lex] : [lex, ENGLISH];
+}
+
+export function parseMessageDays(
+  message: string,
+  captureDate: string,
+  language?: string | null,
+): { standard: number | null; fastest: number | null } {
   if (!message) return { standard: null, fastest: null };
-  const split = FASTEST_SPLIT.exec(message);
-  const head = split ? message.slice(0, split.index) : message;
-  const all = promises(message, captureDate);
-  if (all.length === 0) return { standard: null, fastest: null };
-  const headDays = promises(head, captureDate);
-  return { standard: headDays.length > 0 ? headDays[0] : all[0], fastest: Math.min(...all) };
+  for (const lex of lexicons(language)) {
+    const all = promises(message, captureDate, lex);
+    if (all.length === 0) continue;
+    const split = lex.fastestSplit.exec(message);
+    const head = split ? message.slice(0, split.index) : message;
+    const headDays = promises(head, captureDate, lex);
+    return { standard: headDays.length > 0 ? headDays[0] : all[0], fastest: Math.min(...all) };
+  }
+  return { standard: null, fastest: null };
+}
+
+export function isOutOfStock(message: string, language?: string | null): boolean {
+  return lexicons(language).some((lex) => lex.outOfStock.test(message));
+}
+
+export function isBackorder(message: string, language?: string | null): boolean {
+  return lexicons(language).some((lex) => lex.backorder.test(message));
 }
 
 export function tierForDays(days: number, cutoffs: Cutoffs): Tier {
@@ -215,8 +218,9 @@ export function extractOffers(result: Json | null | undefined): OfferRow[] {
 export function classify(
   result: Json | null | undefined,
   captureDate: string,
-  options: { cutoffs?: Cutoffs; expectedSeller?: string; taskOk?: boolean } = {},
+  options: { cutoffs?: Cutoffs; expectedSeller?: string; taskOk?: boolean; language?: string | null } = {},
 ): Classification {
+  const language = (typeof result?.language_code === 'string' && result.language_code) || options.language || null;
   const cutoffs = options.cutoffs ?? DEFAULT_CUTOFFS;
   const expected = (options.expectedSeller ?? '').trim();
   const taskOk = options.taskOk ?? true;
@@ -260,12 +264,12 @@ export function classify(
 
   if (!taskOk || !result) return build('UNKNOWN', null, null, 0);
   const allText = offers.map((o) => o.message).join(' ');
-  if (offers.length === 0 || (!main && OUT_OF_STOCK.test(allText))) return build('OUT_OF_STOCK');
-  if (main && OUT_OF_STOCK.test(main.message)) return build('OUT_OF_STOCK');
+  if (offers.length === 0 || (!main && isOutOfStock(allText, language))) return build('OUT_OF_STOCK');
+  if (main && isOutOfStock(main.message, language)) return build('OUT_OF_STOCK');
   if (!main || (expected && !isExpected)) return build('NO_BUYBOX');
-  if (BACKORDER.test(main.message)) return build('BACKORDER');
+  if (isBackorder(main.message, language)) return build('BACKORDER');
 
-  let { standard, fastest } = parseMessageDays(main.message, captureDate);
+  let { standard, fastest } = parseMessageDays(main.message, captureDate, language);
   let confidence = 1;
   if (fastest === null) {
     standard = main.deliveryFrom ? daysBetween(captureDate, utcDate(main.deliveryFrom)) : null;

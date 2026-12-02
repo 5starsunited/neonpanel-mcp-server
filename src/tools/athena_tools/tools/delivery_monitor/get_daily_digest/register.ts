@@ -1,22 +1,30 @@
 import { z } from 'zod';
 import type { ToolRegistry } from '../../../../types';
 import {
-  activeRegions,
   allowedCompanyIds,
   companyIdsSql,
   dateLiteral,
+  inList,
   isoDateSchema,
   loadRegionRows,
+  marketplaceSchema,
   notAuthorized,
   query,
+  regionsInUse,
+  trackedMarketplaces,
 } from '../_common';
+import { marketFor } from '../_markets';
 
 const LIST_CAP = 50;
 
 export const inputSchema = z
   .object({
     company_ids: z.array(z.coerce.number().int().min(1)).min(1),
-    as_of: isoDateSchema.optional().describe('Capture date to report on. Default: the latest capture date per company.'),
+    as_of: isoDateSchema.optional().describe('Capture date to report on. Default: the latest capture date per company and marketplace.'),
+    marketplace: z
+      .array(marketplaceSchema)
+      .optional()
+      .describe('Country codes (US, UK, DE, JP, ...) or marketplace ids. Default: every marketplace the company tracks.'),
     since: isoDateSchema.optional().describe('Compare against the state on this date. Default: the capture date before as_of.'),
     min_severity: z.number().int().min(0).max(100).default(0).optional(),
     only_changes: z.boolean().default(true).optional().describe('false also lists every red region, not only new / recovered / persistent.'),
@@ -24,14 +32,17 @@ export const inputSchema = z
   .strict();
 
 /**
- * One row per (company, asin, region) with its state at as_of and at since.
+ * One row per (company, marketplace, asin, region) with its state at as_of and at since.
+ * as_of defaults to the latest capture date per company and marketplace (marketplaces sit in
+ * different time zones: Tokyo captures tomorrow's date while the US is still on today).
  * `since` defaults to the latest capture date before as_of, per company/asin/region.
  */
-export function buildDigestSql(companyIds: number[], asOf?: string, since?: string): string {
+export function buildDigestSql(companyIds: number[], asOf?: string, since?: string, marketplaceIds?: string[]): string {
   const ids = companyIdsSql(companyIds);
+  const mk = inList('marketplace_id', marketplaceIds);
   const asOfSql = asOf
-    ? `SELECT company_id, ${dateLiteral(asOf)} AS d FROM analytics.dm_daily_signals WHERE company_id IN (${ids}) GROUP BY company_id`
-    : `SELECT company_id, max(capture_date) AS d FROM analytics.dm_daily_signals WHERE company_id IN (${ids}) AND capture_date >= today() - 14 GROUP BY company_id`;
+    ? `SELECT company_id, marketplace_id, ${dateLiteral(asOf)} AS d FROM analytics.dm_daily_signals WHERE company_id IN (${ids}) AND ${mk} GROUP BY company_id, marketplace_id`
+    : `SELECT company_id, marketplace_id, max(capture_date) AS d FROM analytics.dm_daily_signals WHERE company_id IN (${ids}) AND ${mk} AND capture_date >= today() - 14 GROUP BY company_id, marketplace_id`;
   const thenCond = since ? `capture_date <= ${dateLiteral(since)}` : 'capture_date < as_of_d';
   return `-- delivery_monitor_get_daily_digest
 WITH
@@ -39,7 +50,7 @@ as_of AS (${asOfSql}),
 hist AS (
   SELECT s.*, a.d AS as_of_d
   FROM analytics.dm_daily_signals AS s FINAL
-  INNER JOIN as_of AS a ON a.company_id = s.company_id
+  INNER JOIN as_of AS a ON a.company_id = s.company_id AND a.marketplace_id = s.marketplace_id
   WHERE s.company_id IN (${ids}) AND s.capture_date <= a.d AND s.capture_date >= a.d - 30
 ),
 state AS (
@@ -108,6 +119,7 @@ export function shapeDigest(
   for (const r of rows) byCompany.set(Number(r.company_id), [...(byCompany.get(Number(r.company_id)) ?? []), r]);
 
   const entry = (r: Row) => ({
+    marketplace: marketFor(String(r.marketplace_id ?? ''))?.country ?? r.marketplace_id ?? null,
     asin: r.asin,
     title: r.title ?? null,
     region_code: r.region_code,
@@ -128,7 +140,12 @@ export function shapeDigest(
 
   return Array.from(byCompany.entries()).map(([companyId, list]) => {
     const captured = list.filter((r) => r.captured_now === true || Number(r.captured_now) === 1);
-    const asOf = String(list[0]?.as_of_date ?? '');
+    const asOfByMarket: Record<string, string> = {};
+    for (const r of list) {
+      const label = String(marketFor(String(r.marketplace_id ?? ''))?.country ?? r.marketplace_id ?? '');
+      asOfByMarket[label] = String(r.as_of_date ?? '');
+    }
+    const asOf = Object.values(asOfByMarket).sort().pop() ?? '';
     const capturedRegions = new Set(captured.map((r) => String(r.region_code)));
     const missingRegions = (options.expectedRegions.get(companyId) ?? []).filter((c) => !capturedRegions.has(c));
     const counts = { red: 0, yellow: 0, green: 0, grey: 0 } as Record<string, number>;
@@ -139,6 +156,7 @@ export function shapeDigest(
     return {
       company_id: companyId,
       as_of: asOf,
+      as_of_by_marketplace: asOfByMarket,
       data_complete: missingRegions.length === 0,
       headline: {
         region_rows: captured.length,
@@ -154,7 +172,7 @@ export function shapeDigest(
         unknown_captures: unknown,
         note:
           missingRegions.length > 0
-            ? `Regions not yet captured for ${asOf}: ${missingRegions.join(', ')}. Signals are ready ~90 minutes after each region's capture time.`
+            ? `Regions not yet captured on their latest date: ${missingRegions.join(', ')}. Signals are ready ~90 minutes after each region's local capture time.`
             : unknown > 0
               ? `${unknown} capture(s) failed (UNKNOWN, grey) and are excluded from red.`
               : null,
@@ -170,8 +188,9 @@ export function registerDeliveryMonitorGetDailyDigestTool(registry: ToolRegistry
       'What changed in the Amazon Delivery Monitor, ready to post as a notification (built for Claude scheduled tasks). ' +
       'Per company: headline counts by signal and change vs the previous capture, then three lists — new_red (turned red), persistent_red (red 3+ days) and recovered (red -> yellow/green) — ' +
       'each with ASIN, title, region, tier, delivery message and severity (capped at 50 items, with totals). ' +
+      'Covers every Amazon marketplace the company tracks; each item names its marketplace, and as_of_by_marketplace gives each marketplace\'s latest capture date (regions capture at 10:00 local). ' +
       'data_complete=false and data_quality.regions_not_captured say which regions are still missing when a digest runs early. ' +
-      'Typical schedule: daily 15:00 US Eastern (all three default regions are ready by then).',
+      'Typical schedule: one digest per marketplace group, e.g. marketplace=[US] daily 15:00 US Eastern, marketplace=[UK,DE,FR,IT,ES] daily 12:00 UTC, marketplace=[JP,AU] daily 03:00 UTC.',
     isConsequential: false,
     inputSchema,
     outputSchema: { type: 'object', additionalProperties: true },
@@ -179,11 +198,19 @@ export function registerDeliveryMonitorGetDailyDigestTool(registry: ToolRegistry
       const parsed = inputSchema.parse(args);
       const companyIds = await allowedCompanyIds(parsed.company_ids, context);
       if (companyIds.length === 0) return notAuthorized({ companies: [] });
-      const [rows, regionRows] = await Promise.all([
-        query(buildDigestSql(companyIds, parsed.as_of, parsed.since)),
+      const [rows, regionRows, tracked] = await Promise.all([
+        query(buildDigestSql(companyIds, parsed.as_of, parsed.since, parsed.marketplace)),
         loadRegionRows(companyIds),
+        trackedMarketplaces(companyIds),
       ]);
-      const expected = new Map(companyIds.map((id) => [id, activeRegions(regionRows, id).map((r) => r.region_code)]));
+      const expected = new Map(
+        companyIds.map((id) => {
+          const markets = new Set(
+            Array.from(tracked.get(id) ?? []).filter((m) => !parsed.marketplace?.length || parsed.marketplace.includes(m)),
+          );
+          return [id, regionsInUse(regionRows, id, markets).map((r) => r.region_code)];
+        }),
+      );
       const companies = shapeDigest(rows, {
         minSeverity: parsed.min_severity ?? 0,
         onlyChanges: parsed.only_changes !== false,

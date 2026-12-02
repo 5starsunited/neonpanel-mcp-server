@@ -17,10 +17,11 @@ import { resolveWindow } from '../src/tools/athena_tools/tools/delivery_monitor/
 
 const golden = JSON.parse(
   fs.readFileSync(path.join(__dirname, 'fixtures/delivery_monitor_golden_messages.json'), 'utf8'),
-).cases as Array<{ message: string; capture_date: string; tier: string; fastest?: number; standard?: number; cutoffs?: Record<string, number> }>;
+).cases as Array<{ message: string; capture_date: string; tier: string; fastest?: number; standard?: number; cutoffs?: Record<string, number>; language?: string }>;
 
-function resultWith(message: string, seller = 'Acme Store') {
+function resultWith(message: string, seller = 'Acme Store', language?: string) {
   return {
+    ...(language ? { language_code: language } : {}),
     datetime: '2026-12-01 18:05:12 +00:00',
     check_url: 'https://www.amazon.com/dp/X',
     items: [
@@ -55,7 +56,9 @@ test('registers the eleven delivery_monitor tools within the connector name limi
 
 test('TypeScript parser matches the shared golden set (same file as the Python worker)', () => {
   for (const c of golden) {
-    const r = classify(resultWith(c.message), c.capture_date, { cutoffs: { ...DEFAULT_CUTOFFS, ...(c.cutoffs ?? {}) } });
+    const r = classify(resultWith(c.message, 'Acme Store', c.language), c.capture_date, {
+      cutoffs: { ...DEFAULT_CUTOFFS, ...(c.cutoffs ?? {}) },
+    });
     assert.equal(r.tier, c.tier, c.message);
     if (c.fastest !== undefined) assert.equal(r.days_to_delivery_fastest, c.fastest, c.message);
     if (c.standard !== undefined) assert.equal(r.days_to_delivery_standard, c.standard, c.message);
@@ -232,4 +235,109 @@ test('ad-hoc history query is scoped to the company, ASINs, window and region ZI
   assert.match(sql, /zip IN \('10001'\)/);
   assert.doesNotMatch(buildAdhocSql([106], ['B0B61478T9'], '2026-11-01', '2026-12-02'), /zip IN/);
   assert.ok(inputSchema.parse({ company_ids: [106], asin: ['B0B61478T9'], include_adhoc: true }).include_adhoc);
+});
+
+test('marketplace catalog and word lists match the Python worker copy', async () => {
+  const { DELIVERY_MARKETS } = await import('../src/tools/athena_tools/tools/delivery_monitor/_markets');
+  const shared = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/delivery_monitor_markets.json'), 'utf8'));
+  delete shared._note;
+  assert.deepEqual(DELIVERY_MARKETS, shared);
+});
+
+test('language comes from the result, then the posted language, then English', () => {
+  const msg = 'GRATIS Lieferung Donnerstag, 3. Dezember';
+  assert.equal(classify(resultWith(msg, 'Acme Store', 'de_DE'), '2026-12-01').days_to_delivery_fastest, 2);
+  assert.equal(classify(resultWith(msg), '2026-12-01', { language: 'de_DE' }).days_to_delivery_fastest, 2);
+  // English text on a German task still parses (English is always tried second).
+  assert.equal(classify(resultWith('FREE delivery Tomorrow'), '2026-12-01', { language: 'de_DE' }).tier, 'ONE_DAY');
+  assert.equal(classify(resultWith('現在在庫切れです。', 'Acme Store', 'ja_JP'), '2026-12-01').tier, 'OUT_OF_STOCK');
+});
+
+test('marketplace input accepts country codes, UK, ids and domains; rejects unsupported', async () => {
+  const { resolveMarket } = await import('../src/tools/athena_tools/tools/delivery_monitor/_markets');
+  const { marketplaceSchema } = await import('../src/tools/athena_tools/tools/delivery_monitor/_common');
+  assert.equal(resolveMarket('US')?.marketplace_id, 'ATVPDKIKX0DER');
+  assert.equal(resolveMarket('uk')?.marketplace_id, 'A1F83G8C2ARO7P');
+  assert.equal(resolveMarket('GB')?.se_domain, 'amazon.co.uk');
+  assert.equal(resolveMarket('a1pa6795ukmfr9')?.country, 'DE');
+  assert.equal(resolveMarket('https://www.amazon.co.jp/dp/X')?.country, 'JP');
+  assert.equal(resolveMarket('ZZ'), null);
+  assert.equal(marketplaceSchema.parse('de'), 'A1PA6795UKMFR9');
+  assert.throws(() => marketplaceSchema.parse('Narnia'), /Unsupported marketplace/);
+  // write_tracked_asins resolves the marketplace in the schema.
+  const parsed = writeTrackedInput.parse({ company_id: 1, reason: 'uk launch', writes: [{ marketplace: 'UK', asin: 'B0B61478T9' }] });
+  assert.equal(parsed.writes![0].marketplace, 'A1F83G8C2ARO7P');
+  assert.throws(() => writeTrackedInput.parse({ company_id: 1, reason: 'mars', writes: [{ marketplace: 'MARS', asin: 'B0B61478T9' }] }));
+});
+
+test('regions: marketplace target, per-marketplace cost and regions in use', async () => {
+  const c = await import('../src/tools/athena_tools/tools/delivery_monitor/_common');
+  const base = { company_id: 0, location_code: 0, location_coordinate: '', language_code: '', capture_time: '10:00', is_active: 1, speed: 'standard' as const };
+  const rows = [
+    { ...base, region_code: 'EAST', marketplace_id: 'ATVPDKIKX0DER', zip: '10001', timezone: 'America/New_York', location_code: 1001 },
+    { ...base, region_code: 'UK_LONDON', marketplace_id: 'A1F83G8C2ARO7P', zip: 'SW1A', timezone: 'Europe/London', location_coordinate: '51.5,-0.14,200' },
+    { ...base, region_code: 'DE_BERLIN', marketplace_id: 'A1PA6795UKMFR9', zip: '10115', timezone: 'Europe/Berlin', language_code: 'en_GB' },
+  ];
+  assert.deepEqual(c.regionTarget(rows[0]), { marketplace: 'US', se_domain: 'amazon.com', language_code: 'en_US', location: { location_code: 1001 } });
+  assert.deepEqual(c.regionTarget(rows[1]).location, { location_coordinate: '51.5,-0.14,200' });
+  assert.equal(c.regionTarget(rows[1]).language_code, 'en_GB');
+  assert.equal(c.regionTarget(rows[2]).language_code, 'en_GB'); // region override
+  assert.equal(c.regionTarget(rows[2]).location, null); // not resolved yet
+  assert.deepEqual(c.regionsInUse(rows, 5, new Set(['A1F83G8C2ARO7P'])).map((r) => r.region_code), ['UK_LONDON']);
+  // 100 US ASINs x 1 US region + 10 UK ASINs x 1 UK region; DE has no ASINs and costs nothing.
+  const counts = new Map([['ATVPDKIKX0DER', 100], ['A1F83G8C2ARO7P', 10]]);
+  assert.equal(c.projectedMonthlyCostByMarket(counts, rows), Math.round(110 * 0.0015 * 30.4 * 100) / 100);
+});
+
+test('write_regions builds non-US regions and keeps US ZIPs strict', async () => {
+  const { buildRegionRow, inputSchema } = await import('../src/tools/athena_tools/tools/delivery_monitor/write_regions/register');
+  const parsed = inputSchema.parse({
+    company_id: 1,
+    reason: 'add berlin',
+    writes: [{ region_code: 'de_berlin2', marketplace: 'DE', zip: '10117', timezone: 'Europe/Berlin', capture_time: '09:00' }],
+  });
+  const built = buildRegionRow(parsed.writes![0], undefined, 1);
+  assert.ok('row' in built);
+  assert.equal(built.row.marketplace_id, 'A1PA6795UKMFR9');
+  assert.equal(built.row.location_code, 0);
+  const uk = inputSchema.parse({
+    company_id: 1,
+    reason: 'dubai by coordinate',
+    writes: [{ region_code: 'AE_DXB', marketplace: 'AE', zip: 'DUBAI', location_coordinate: '25.2048,55.2708,200', timezone: 'Asia/Dubai', capture_time: '10:00' }],
+  });
+  const ae = buildRegionRow(uk.writes![0], undefined, 1);
+  assert.ok('row' in ae && ae.row.location_coordinate === '25.2048,55.2708,200');
+  // US keeps the 5-digit rule; a new region without marketplace is US.
+  const usBad = inputSchema.parse({ company_id: 1, reason: 'bad zip', writes: [{ region_code: 'X1', zip: 'SW1A', timezone: 'America/New_York', capture_time: '10:00' }] });
+  assert.match(String((buildRegionRow(usBad.writes![0], undefined, 1) as { error: string }).error), /5-digit ZIP/);
+  // Moving an existing region to another marketplace resets its location_code.
+  const existing = { company_id: 0, region_code: 'EAST', marketplace_id: 'ATVPDKIKX0DER', zip: '10001', location_code: 1001, location_coordinate: '', language_code: '', timezone: 'America/New_York', capture_time: '10:00', is_active: 1, speed: 'standard' as const };
+  const same = buildRegionRow({ region_code: 'EAST', speed: 'priority' }, existing, 1);
+  assert.ok('row' in same && same.row.location_code === 1001 && same.row.speed === 'priority');
+  assert.throws(() => inputSchema.parse({ company_id: 1, reason: 'bad coord', writes: [{ region_code: 'X2', location_coordinate: 'london' }] }));
+});
+
+test('list_signals and digest work per marketplace', async () => {
+  const sql = buildListSignalsSql(listSignalsInput.parse({ company_ids: [5], marketplace: ['UK', 'de'] }), [5]).filtered;
+  assert.match(sql, /marketplace_id IN \('A1F83G8C2ARO7P', 'A1PA6795UKMFR9'\)/);
+  assert.match(sql, /\(r\.company_id, r\.marketplace_id, r\.capture_date\) IN \(SELECT company_id, marketplace_id, d FROM latest_date\)/);
+  assert.match(sql, /PARTITION BY company_id, marketplace_id/);
+  const { buildDigestSql } = await import('../src/tools/athena_tools/tools/delivery_monitor/get_daily_digest/register');
+  const digest = buildDigestSql([5], undefined, undefined, ['A1VC38T7YXB528']);
+  assert.match(digest, /GROUP BY company_id, marketplace_id/);
+  assert.match(digest, /a\.marketplace_id = s\.marketplace_id/);
+  assert.match(digest, /marketplace_id IN \('A1VC38T7YXB528'\)/);
+  const rows = [
+    { company_id: 1, marketplace_id: 'ATVPDKIKX0DER', as_of_date: '2026-12-01', captured_now: 1, asin: 'A1', region_code: 'EAST', signal_now: 'green', tier_now: 'ONE_DAY', digest_bucket: 'other' },
+    { company_id: 1, marketplace_id: 'A1VC38T7YXB528', as_of_date: '2026-12-02', captured_now: 1, asin: 'A1', region_code: 'JP_TOKYO', signal_now: 'red', tier_now: 'SLOW', signal_then: 'green', days_in_signal: 1, severity_score: 55, digest_bucket: 'new_red' },
+  ];
+  const [d] = shapeDigest(rows, { minSeverity: 0, onlyChanges: true, expectedRegions: new Map([[1, ['EAST', 'JP_TOKYO']]]) });
+  assert.deepEqual(d.as_of_by_marketplace, { US: '2026-12-01', JP: '2026-12-02' });
+  assert.equal(d.data_complete, true);
+  assert.equal(d.new_red.items[0].marketplace, 'JP');
+});
+
+test('run_check accepts a marketplace for untracked ASINs', async () => {
+  const { inputSchema } = await import('../src/tools/athena_tools/tools/delivery_monitor/run_check/register');
+  assert.equal(inputSchema.parse({ company_id: 1, asin: ['B0B61478T9'], marketplace: 'FR' }).marketplace, 'A13V1IB3VIYZZH');
 });

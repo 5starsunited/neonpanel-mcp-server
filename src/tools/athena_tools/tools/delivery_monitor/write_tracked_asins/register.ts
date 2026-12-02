@@ -1,20 +1,22 @@
 import { z } from 'zod';
 import type { ToolRegistry } from '../../../../types';
-import { resolveMarketplaceIds } from '../../brand_analytics/_clickhouse';
 import {
   activeRegions,
   allowedCompanyIds,
   asinSchema,
   companyIdsSql,
+  inMarketplace,
   insert,
   loadRegionRows,
   loadSettings,
+  marketplaceSchema,
   nextCaptureDate,
   nowVersion,
-  projectedMonthlyCost,
+  projectedMonthlyCostByMarket,
   query,
   regionCodeSchema,
 } from '../_common';
+import { US_MARKETPLACE_ID, marketFor, supportedMarketsText } from '../_markets';
 
 const STATE_TABLE = 'analytics.dm_tracked_asins';
 const STATE_COLUMNS = [
@@ -25,14 +27,21 @@ const STATE_COLUMNS = [
 
 const writeItemSchema = z
   .object({
-    marketplace: z.string().min(1).max(20).describe('Country code (US) or Amazon marketplace id. US only in v1.'),
+    marketplace: marketplaceSchema.describe(
+      `Country code or Amazon marketplace id. Supported: ${supportedMarketsText()} (UK = GB). The ASIN is captured only in that marketplace's regions, on its Amazon site.`,
+    ),
     asin: asinSchema,
     parent_asin: z.string().max(20).nullable().optional(),
     product_family: z.string().max(200).nullable().optional(),
     brand: z.string().max(200).nullable().optional(),
     priority: z.number().int().min(1).max(5).nullable().optional().describe('1 = most important; used to sort lists and digests.'),
     expected_seller: z.string().max(200).nullable().optional().describe('Our seller name; a buy box held by anyone else is NO_BUYBOX (Red).'),
-    region_codes: z.array(regionCodeSchema).max(20).nullable().optional().describe('Null/empty = every active region.'),
+    region_codes: z
+      .array(regionCodeSchema)
+      .max(20)
+      .nullable()
+      .optional()
+      .describe("Null/empty = every active region of the ASIN's marketplace. Listed codes must be regions of that marketplace."),
     tags: z.array(z.string().min(1).max(100)).max(20).nullable().optional(),
     notes: z.string().max(500).nullable().optional(),
   })
@@ -83,7 +92,8 @@ export function registerDeliveryMonitorWriteTrackedAsinsTool(registry: ToolRegis
   registry.register({
     name: 'delivery_monitor_write_tracked_asins',
     description:
-      'Adds, updates, deactivates or resets the ASINs a company tracks in the Amazon Delivery Monitor. Consequential: tracked ASINs are captured daily at a cost (~$0.0015 per ASIN per region per day). ' +
+      'Adds, updates, deactivates or resets the ASINs a company tracks in the Amazon Delivery Monitor, in any supported Amazon marketplace (US, CA, MX, BR, UK, IE, DE, FR, IT, ES, NL, BE, PL, SE, TR, AE, SA, EG, IN, JP, AU, SG). ' +
+      "Each ASIN is captured daily in the regions of its own marketplace on that marketplace's Amazon site. Consequential: ~$0.0015 per ASIN per region per day. " +
       "action='write' upserts on (company, marketplace, asin) and re-activates deactivated rows; omitted fields keep their stored value. " +
       "action='deactivate' soft-deletes the given ASINs; action='reset' deactivates all of the company's ASINs. " +
       'dry_run defaults to true and returns the diff (added / updated / deactivated) and the projected monthly cost; set dry_run=false to persist. ' +
@@ -106,27 +116,41 @@ export function registerDeliveryMonitorWriteTrackedAsinsTool(registry: ToolRegis
         return { dry_run: dryRun, action, error: `writes array is required for action=${action}.` };
       }
 
-      const marketplaceIds = await resolveMarketplaceIds(writes.map((w) => w.marketplace));
-      const unresolved = Array.from(
-        new Set(writes.map((w) => w.marketplace.trim()).filter((m) => !marketplaceIds.has(m.toLowerCase()))),
-      );
-      if (unresolved.length > 0) return { dry_run: dryRun, action, error: `Unknown marketplace(s): ${unresolved.join(', ')}.` };
-
       const current = (await query(
         `SELECT * FROM analytics.dm_tracked_asins FINAL WHERE company_id = ${companyIdsSql([companyId])}`,
       )) as Existing[];
       const key = (m: string, a: string) => `${m}|${a}`;
       const byKey = new Map(current.map((r) => [key(String(r.marketplace_id), String(r.asin)), r]));
+      const countByMarket = (rows: Existing[]) => {
+        const m = new Map<string, number>();
+        for (const r of rows) {
+          if (Number(r.is_active) !== 1) continue;
+          const id = String(r.marketplace_id || US_MARKETPLACE_ID);
+          m.set(id, (m.get(id) ?? 0) + 1);
+        }
+        return m;
+      };
       const activeBefore = current.filter((r) => Number(r.is_active) === 1).length;
 
       const regionRows = await loadRegionRows([companyId]);
       const regions = activeRegions(regionRows, companyId);
-      const knownCodes = new Set(regions.map((r) => r.region_code));
-      const badRegions = Array.from(
-        new Set(writes.flatMap((w) => w.region_codes ?? []).filter((c) => !knownCodes.has(c))),
-      );
-      if (action === 'write' && badRegions.length > 0) {
-        return { dry_run: dryRun, action, error: `Unknown or inactive region_code(s): ${badRegions.join(', ')}.`, active_regions: Array.from(knownCodes) };
+      if (action === 'write') {
+        for (const w of writes) {
+          const own = new Set(inMarketplace(regions, w.marketplace).map((r) => r.region_code));
+          const label = marketFor(w.marketplace)?.country ?? w.marketplace;
+          if (own.size === 0) {
+            return { dry_run: dryRun, action, error: `No active region for marketplace ${label}; add one with delivery_monitor_write_regions first.` };
+          }
+          const bad = (w.region_codes ?? []).filter((c) => !own.has(c));
+          if (bad.length > 0) {
+            return {
+              dry_run: dryRun,
+              action,
+              error: `Region code(s) ${bad.join(', ')} are not active regions of marketplace ${label} (ASIN ${w.asin}).`,
+              active_regions: Array.from(own),
+            };
+          }
+        }
       }
 
       const version = nowVersion();
@@ -144,9 +168,9 @@ export function registerDeliveryMonitorWriteTrackedAsinsTool(registry: ToolRegis
       } else {
         const seen = new Set<string>();
         for (const w of writes) {
-          const marketplaceId = marketplaceIds.get(w.marketplace.trim().toLowerCase()) ?? '';
+          const marketplaceId = w.marketplace;
           const k = key(marketplaceId, w.asin);
-          if (seen.has(k)) return { dry_run: dryRun, action, error: `Duplicate ASIN in writes: ${w.asin}.` };
+          if (seen.has(k)) return { dry_run: dryRun, action, error: `Duplicate ASIN in writes: ${w.asin} (${marketFor(marketplaceId)?.country}).` };
           seen.add(k);
           const existing = byKey.get(k);
           if (action === 'deactivate') {
@@ -161,8 +185,14 @@ export function registerDeliveryMonitorWriteTrackedAsinsTool(registry: ToolRegis
       }
 
       const activeAfter = activeBefore + added.length - deactivated.length;
+      const after = new Map(byKey);
+      for (const r of rows) after.set(key(String(r.marketplace_id), String(r.asin)), r as Existing);
+      const byMarketBefore = countByMarket(current);
+      const byMarketAfter = countByMarket(Array.from(after.values()));
+      const touched = Array.from(new Set(rows.map((r) => String(r.marketplace_id || US_MARKETPLACE_ID))));
       const settings = await loadSettings(companyId);
       const now = new Date();
+      const costAfter = projectedMonthlyCostByMarket(byMarketAfter, regions);
       const result = {
         dry_run: dryRun,
         action,
@@ -172,11 +202,18 @@ export function registerDeliveryMonitorWriteTrackedAsinsTool(registry: ToolRegis
         active_before: activeBefore,
         active_after: activeAfter,
         max_tracked_asins: settings.max_tracked_asins,
-        active_regions: regions.map((r) => r.region_code),
-        projected_monthly_cost_usd: projectedMonthlyCost(activeAfter, regions),
+        active_by_marketplace: Object.fromEntries(
+          Array.from(byMarketAfter.entries()).map(([id, n]) => [marketFor(id)?.country ?? id, n]),
+        ),
+        active_regions: Object.fromEntries(
+          touched.map((id) => [marketFor(id)?.country ?? id, inMarketplace(regions, id).map((r) => r.region_code)]),
+        ),
+        projected_monthly_cost_usd: costAfter,
         projected_monthly_cost_change_usd:
-          projectedMonthlyCost(activeAfter, regions) - projectedMonthlyCost(activeBefore, regions),
-        first_capture_dates: Object.fromEntries(regions.map((r) => [r.region_code, nextCaptureDate(r, now)])),
+          Math.round((costAfter - projectedMonthlyCostByMarket(byMarketBefore, regions)) * 100) / 100,
+        first_capture_dates: Object.fromEntries(
+          touched.flatMap((id) => inMarketplace(regions, id)).map((r) => [r.region_code, nextCaptureDate(r, now)]),
+        ),
       };
       if (activeAfter > settings.max_tracked_asins) {
         return { ...result, error: `Active tracked ASINs would be ${activeAfter}, above the company maximum of ${settings.max_tracked_asins}.` };

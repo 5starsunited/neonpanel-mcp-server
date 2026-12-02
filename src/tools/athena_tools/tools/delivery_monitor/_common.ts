@@ -1,8 +1,9 @@
 /**
  * Shared helpers for the delivery_monitor_* tools.
  *
- * Data contract: clickhouse_etl migrations 0109_delivery_monitor and 0110_delivery_monitor_speed, and the
- * etl/delivery_monitor worker. State tables are SharedReplacingMergeTree(version):
+ * Data contract: clickhouse_etl migrations 0109_delivery_monitor to 0112_delivery_monitor_marketplaces, and the
+ * etl/delivery_monitor worker. Every region belongs to one Amazon marketplace (_markets.ts) and captures only
+ * the ASINs a company tracks in that marketplace. State tables are SharedReplacingMergeTree(version):
  * writes append a newer version, reads use FINAL. System defaults live under
  * company_id = 0 (regions, thresholds, settings) and company rows override them.
  */
@@ -12,6 +13,7 @@ import { neonPanelRequest } from '../../../../clients/neonpanel-api';
 import { logger } from '../../../../logging/logger';
 import type { ToolExecutionContext } from '../../../types';
 import { nowVersion, sqlStringLiteral } from '../brand_analytics/_clickhouse';
+import { US_MARKETPLACE_ID, marketFor, resolveMarket, supportedMarketsText } from './_markets';
 
 export { nowVersion, sqlStringLiteral };
 
@@ -57,6 +59,27 @@ export const regionCodeSchema = z
   .transform((s) => s.trim().toUpperCase())
   .refine((s) => /^[A-Z][A-Z0-9_]{1,19}$/.test(s), { message: 'region_code must be 2-20 chars: A-Z, 0-9, _.' });
 export const isoDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD.');
+/** Country code (US, UK/GB, DE, JP, ...), Amazon marketplace id or domain -> marketplace id. */
+export const marketplaceSchema = z
+  .string()
+  .min(2)
+  .max(40)
+  .transform((v, ctx) => {
+    const m = resolveMarket(v);
+    if (!m) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Unsupported marketplace '${v}'. Supported: ${supportedMarketsText()}.` });
+      return z.NEVER;
+    }
+    return m.marketplace_id;
+  });
+
+/** Adds marketplace (country code) next to marketplace_id on result rows. */
+export function withMarketplaceLabel<T extends Record<string, unknown>>(rows: T[]): T[] {
+  for (const r of rows) {
+    if (r.marketplace_id !== undefined) (r as Record<string, unknown>).marketplace = marketFor(String(r.marketplace_id))?.country ?? r.marketplace_id;
+  }
+  return rows;
+}
 
 /** Writes need marketing or inventory access; same groups gate reads. */
 const PERMISSIONS = [
@@ -143,8 +166,15 @@ export function num(value: unknown): number | null {
 export type RegionRow = {
   company_id: number;
   region_code: string;
+  /** Amazon marketplace id; rows written before 0112 are US. */
+  marketplace_id: string;
+  /** Postal code (ZIP in the US); a label only when location_coordinate is set. */
   zip: string;
   location_code: number;
+  /** 'lat,lng,radius'; tasks are posted by coordinate when set and location_code is 0. */
+  location_coordinate: string;
+  /** '' = the marketplace default language. */
+  language_code: string;
   timezone: string;
   capture_time: string;
   is_active: number;
@@ -152,25 +182,50 @@ export type RegionRow = {
 };
 
 export const REGION_COLUMNS = [
-  'company_id', 'region_code', 'zip', 'location_code', 'timezone', 'capture_time', 'is_active', 'speed',
-  'updated_at', 'updated_by', 'reason', 'version',
+  'company_id', 'region_code', 'marketplace_id', 'zip', 'location_code', 'location_coordinate', 'language_code',
+  'timezone', 'capture_time', 'is_active', 'speed', 'updated_at', 'updated_by', 'reason', 'version',
 ];
 
 export async function loadRegionRows(companyIds: readonly number[]): Promise<RegionRow[]> {
   const rows = await query(
-    `SELECT company_id, region_code, zip, location_code, timezone, capture_time, is_active, speed\n` +
+    `SELECT company_id, region_code, marketplace_id, zip, location_code, location_coordinate, language_code,\n` +
+      `  timezone, capture_time, is_active, speed\n` +
       `FROM analytics.dm_regions FINAL\nWHERE company_id IN (0, ${companyIdsSql(companyIds)})`,
   );
   return rows.map((r) => ({
     company_id: Number(r.company_id),
     region_code: String(r.region_code),
+    marketplace_id: String(r.marketplace_id || US_MARKETPLACE_ID),
     zip: String(r.zip),
     location_code: Number(r.location_code ?? 0),
+    location_coordinate: String(r.location_coordinate ?? ''),
+    language_code: String(r.language_code ?? ''),
     timezone: String(r.timezone),
     capture_time: String(r.capture_time),
     is_active: Number(r.is_active ?? 1),
     speed: r.speed === 'priority' ? 'priority' : 'standard',
   }));
+}
+
+/** What a region posts to DataForSEO: site, language and location. */
+export function regionTarget(r: Pick<RegionRow, 'marketplace_id' | 'language_code' | 'location_code' | 'location_coordinate'>) {
+  const market = marketFor(r.marketplace_id);
+  return {
+    marketplace: market?.country ?? r.marketplace_id,
+    se_domain: market?.se_domain ?? '',
+    language_code: r.language_code || market?.language_code || 'en_US',
+    location:
+      r.location_code > 0
+        ? { location_code: r.location_code }
+        : r.location_coordinate
+          ? { location_coordinate: r.location_coordinate }
+          : null,
+  };
+}
+
+export function inMarketplace<T extends Pick<RegionRow, 'marketplace_id'>>(regions: readonly T[], marketplaceId: string): T[] {
+  const id = marketplaceId || US_MARKETPLACE_ID;
+  return regions.filter((r) => (r.marketplace_id || US_MARKETPLACE_ID) === id);
 }
 
 /** Defaults overlaid by the company's own rows, keyed by region_code. Includes inactive rows. */
@@ -270,6 +325,18 @@ export function projectedMonthlyCost(activeAsins: number, regions: ReadonlyArray
   return Math.round(activeAsins * perDay * DAYS_PER_MONTH * 100) / 100;
 }
 
+/** Same, per marketplace: ASINs tracked in a marketplace are captured only in that marketplace's regions. */
+export function projectedMonthlyCostByMarket(
+  activeByMarketplace: ReadonlyMap<string, number>,
+  regions: ReadonlyArray<{ speed?: string; marketplace_id?: string }>,
+): number {
+  let total = 0;
+  for (const [marketplaceId, count] of activeByMarketplace) {
+    total += projectedMonthlyCost(count, inMarketplace(regions.map((r) => ({ ...r, marketplace_id: r.marketplace_id ?? '' })), marketplaceId));
+  }
+  return Math.round(total * 100) / 100;
+}
+
 /** Month-to-date spend: scheduled share in dm_daily_signals plus ad-hoc checks. */
 export async function monthToDateSpend(companyIds: readonly number[]): Promise<Map<number, number>> {
   const ids = companyIdsSql(companyIds);
@@ -285,11 +352,29 @@ export async function monthToDateSpend(companyIds: readonly number[]): Promise<M
   return new Map(rows.map((r) => [Number(r.company_id), Number(r.spend ?? 0)]));
 }
 
-export async function activeTrackedCount(companyId: number): Promise<number> {
+/** Marketplace ids each company tracks active ASINs in. */
+export async function trackedMarketplaces(companyIds: readonly number[]): Promise<Map<number, Set<string>>> {
   const rows = await query(
-    `SELECT count() AS n FROM analytics.dm_tracked_asins FINAL WHERE company_id = ${companyIdsSql([companyId])} AND is_active = 1`,
+    `SELECT DISTINCT company_id, marketplace_id FROM analytics.dm_tracked_asins FINAL\n` +
+      `WHERE company_id IN (${companyIdsSql(companyIds)}) AND is_active = 1`,
   );
-  return Number(rows[0]?.n ?? 0);
+  const out = new Map<number, Set<string>>(companyIds.map((id) => [id, new Set<string>()]));
+  for (const r of rows) out.get(Number(r.company_id))?.add(String(r.marketplace_id || US_MARKETPLACE_ID));
+  return out;
+}
+
+/** Active regions a company actually captures: those of marketplaces where it tracks ASINs. */
+export function regionsInUse(rows: readonly RegionRow[], companyId: number, marketplaces: ReadonlySet<string>) {
+  return activeRegions(rows, companyId).filter((r) => marketplaces.has(r.marketplace_id || US_MARKETPLACE_ID));
+}
+
+/** Active tracked ASINs per marketplace id. */
+export async function activeTrackedCounts(companyId: number): Promise<Map<string, number>> {
+  const rows = await query(
+    `SELECT marketplace_id, count() AS n FROM analytics.dm_tracked_asins FINAL\n` +
+      `WHERE company_id = ${companyIdsSql([companyId])} AND is_active = 1 GROUP BY marketplace_id`,
+  );
+  return new Map(rows.map((r) => [String(r.marketplace_id || US_MARKETPLACE_ID), Number(r.n ?? 0)]));
 }
 
 /** Marketplace country codes resolve through etl.ba_marketplaces (shared with Brand Analytics). */

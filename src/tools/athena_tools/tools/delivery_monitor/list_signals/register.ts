@@ -11,10 +11,12 @@ import {
   dateLiteral,
   inList,
   isoDateSchema,
+  marketplaceSchema,
   notAuthorized,
   query,
   regionCodeSchema,
   sqlStringLiteral,
+  withMarketplaceLabel,
 } from '../_common';
 
 export const inputSchema = z
@@ -22,11 +24,12 @@ export const inputSchema = z
     company_ids: z.array(z.coerce.number().int().min(1)).min(1),
     view: z.enum(['asin', 'region']).default('asin').optional()
       .describe("asin (default): one rollup row per ASIN with a regions[] breakdown. region: one row per ASIN x region."),
-    date: isoDateSchema.optional().describe('Region-local capture date. Default: latest complete capture date per company.'),
+    date: isoDateSchema.optional().describe('Region-local capture date. Default: latest complete capture date per company and marketplace.'),
     date_from: isoDateSchema.optional(),
     date_to: isoDateSchema.optional(),
     signal: z.array(z.enum(SIGNALS)).optional().describe('region view: the region signal. asin view: overall_signal (worst region).'),
     tier: z.array(z.enum(TIERS)).optional(),
+    marketplace: z.array(marketplaceSchema).optional().describe('Country codes (US, UK, DE, JP, ...) or marketplace ids. Default: every marketplace.'),
     region_code: z.array(regionCodeSchema).optional(),
     pattern: z.array(z.enum(PATTERNS)).optional(),
     signal_changed: z.boolean().optional().describe('Only rows whose signal changed since the previous capture.'),
@@ -56,23 +59,27 @@ function dateFilterSql(p: ListSignalsInput, alias: string): string {
       p.date_to ? `${alias}.capture_date <= ${dateLiteral(p.date_to)}` : '1',
     ].join(' AND ');
   }
-  return `(${alias}.company_id, ${alias}.capture_date) IN (SELECT company_id, d FROM latest_date)`;
+  return `(${alias}.company_id, ${alias}.marketplace_id, ${alias}.capture_date) IN (SELECT company_id, marketplace_id, d FROM latest_date)`;
 }
 
-/** Latest capture date per company on which every region seen in the last 7 days was captured. */
+/**
+ * Latest capture date per company and marketplace on which every region seen in the last 7 days
+ * was captured. Per marketplace because marketplaces sit in different time zones.
+ */
 function latestDateCte(ids: string): string {
   return `latest_date AS (
-  SELECT company_id, maxIf(capture_date, n >= full_n) AS d
+  SELECT company_id, marketplace_id, maxIf(capture_date, n >= full_n) AS d
   FROM (
-    SELECT company_id, capture_date, n, max(n) OVER (PARTITION BY company_id) AS full_n
+    SELECT company_id, marketplace_id, capture_date, n,
+      max(n) OVER (PARTITION BY company_id, marketplace_id) AS full_n
     FROM (
-      SELECT company_id, capture_date, uniqExact(region_code) AS n
+      SELECT company_id, marketplace_id, capture_date, uniqExact(region_code) AS n
       FROM analytics.dm_daily_signals FINAL
       WHERE company_id IN (${ids}) AND capture_date >= today() - 7
-      GROUP BY company_id, capture_date
+      GROUP BY company_id, marketplace_id, capture_date
     )
   )
-  GROUP BY company_id
+  GROUP BY company_id, marketplace_id
 )`;
 }
 
@@ -90,6 +97,7 @@ function regionFilters(p: ListSignalsInput, alias: string, includeSignal: boolea
 
 function attributeFilters(p: ListSignalsInput, alias: string, trackedAlias: string): string[] {
   const f = [
+    inList(`${alias}.marketplace_id`, p.marketplace),
     inList(`${alias}.asin`, p.asin),
     inList(`${alias}.brand`, p.brand),
     inList(`${alias}.parent_asin`, p.parent_asin),
@@ -140,7 +148,7 @@ export function buildListSignalsSql(p: ListSignalsInput, companyIds: number[]): 
     ].filter((x) => x !== '1');
     const filtered = `WITH ${ctes.join(',\n')}
 SELECT
-  s.company_id AS company_id, s.capture_date AS capture_date, s.asin AS asin, ti.title AS title,
+  s.company_id AS company_id, s.capture_date AS capture_date, s.marketplace_id AS marketplace_id, s.asin AS asin, ti.title AS title,
   s.parent_asin AS parent_asin, s.brand AS brand, s.product_family AS product_family, nullIf(s.priority, 0) AS priority,
   s.region_code AS region_code, s.zip AS zip, s.tier AS tier, s.tier_rank AS tier_rank, s.signal AS signal,
   s.days_to_delivery_fastest AS days_to_delivery_fastest, s.days_to_delivery_standard AS days_to_delivery_standard,
@@ -172,12 +180,12 @@ WHERE ${where.length ? where.join('\n  AND ') : '1'}`;
     p.min_severity !== undefined ? `r.severity_score >= ${p.min_severity}` : '1',
     ...attributeFilters(p, 'r', 't'),
     regionWhere.length
-      ? `(r.company_id, r.asin, r.capture_date) IN (SELECT x.company_id, x.asin, x.capture_date FROM sig AS x WHERE ${regionWhere.join(' AND ')})`
+      ? `(r.company_id, r.marketplace_id, r.asin, r.capture_date) IN (SELECT x.company_id, x.marketplace_id, x.asin, x.capture_date FROM sig AS x WHERE ${regionWhere.join(' AND ')})`
       : '1',
   ].filter((x) => x !== '1');
   const filtered = `WITH ${ctes.join(',\n')}
 SELECT
-  r.company_id AS company_id, r.capture_date AS capture_date, r.asin AS asin, ti.title AS title,
+  r.company_id AS company_id, r.capture_date AS capture_date, r.marketplace_id AS marketplace_id, r.asin AS asin, ti.title AS title,
   r.parent_asin AS parent_asin, r.brand AS brand, r.product_family AS product_family, nullIf(r.priority, 0) AS priority,
   r.overall_signal AS overall_signal, r.overall_signal AS signal, r.pattern AS pattern, r.severity_score AS severity_score,
   r.worst_tier AS worst_tier, r.worst_tier_rank AS tier_rank,
@@ -187,15 +195,15 @@ SELECT
   d.regions AS regions
 FROM roll AS r
 LEFT JOIN (
-  SELECT company_id, asin, capture_date,
+  SELECT company_id, marketplace_id, asin, capture_date,
     groupArray(CAST(tuple(region_code, tier, signal, days_to_delivery_fastest, days_in_current_signal, trend,
       buybox_seller, is_expected_seller, delivery_message, captured_at, check_url)
       AS Tuple(region_code String, tier String, signal String, days_to_delivery_fastest Nullable(Int16),
         days_in_current_signal UInt16, trend String, buybox_seller String, is_expected_seller Nullable(UInt8),
         delivery_message String, captured_at Nullable(DateTime64(3, 'UTC')), check_url String))) AS regions
   FROM sig
-  GROUP BY company_id, asin, capture_date
-) AS d ON d.company_id = r.company_id AND d.asin = r.asin AND d.capture_date = r.capture_date
+  GROUP BY company_id, marketplace_id, asin, capture_date
+) AS d ON d.company_id = r.company_id AND d.marketplace_id = r.marketplace_id AND d.asin = r.asin AND d.capture_date = r.capture_date
 ${TRACKED_JOIN(ids, 't.company_id = r.company_id AND t.marketplace_id = r.marketplace_id AND t.asin = r.asin')}
 ${TITLE_JOIN(ids, 'ti.company_id = r.company_id AND ti.marketplace_id = r.marketplace_id AND ti.asin = r.asin')}
 WHERE ${where.length ? where.join('\n  AND ') : '1'}`;
@@ -212,7 +220,9 @@ export function registerDeliveryMonitorListSignalsTool(registry: ToolRegistry) {
   registry.register({
     name: 'delivery_monitor_list_signals',
     description:
-      'Main Amazon Delivery Monitor query: the Red / Yellow / Green delivery signal per tracked ASIN, captured daily per region (default EAST 10001, CENTRAL 60601, WEST 90210 at 10:00 local). ' +
+      'Main Amazon Delivery Monitor query: the Red / Yellow / Green delivery signal per tracked ASIN, captured daily per region of the ASIN\'s own Amazon marketplace ' +
+      '(US defaults EAST 10001, CENTRAL 60601, WEST 90210; other marketplaces one or two metros each, e.g. UK_LONDON, DE_BERLIN, JP_TOKYO; all at 10:00 local). ' +
+      'Filter with marketplace=[UK] etc.; rows carry marketplace and marketplace_id, and the overall signal and pattern are computed within one marketplace. ' +
       "view='asin' (default) returns one rollup row per ASIN (overall_signal = worst region, pattern NATIONWIDE_FAST | REGIONAL_GAP | NATIONWIDE_SLOW | STOCKOUT | MIXED, severity_score 0-100) with a regions[] breakdown; " +
       "view='region' returns one row per ASIN x region. Tiers: SAME_DAY, ONE_DAY, TWO_DAY, STANDARD, SLOW, BACKORDER, NO_BUYBOX, OUT_OF_STOCK, UNKNOWN (grey, failed capture). " +
       'Every row carries delivery_message, captured_at and check_url (what Amazon showed). Response counts_by_signal gives e.g. 12 red / 30 yellow / 258 green. ' +
@@ -244,7 +254,7 @@ export function registerDeliveryMonitorListSignalsTool(registry: ToolRegistry) {
         total_matching: total,
         returned: items.length,
         truncated: total > items.length,
-        items,
+        items: withMarketplaceLabel(items),
       };
     },
   });
