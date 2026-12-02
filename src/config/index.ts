@@ -73,6 +73,12 @@ const RawConfigSchema = z.object({
   CLICKHOUSE_USER: z.string().default('bi_service'),
   CLICKHOUSE_PASSWORD: z.string().optional(),
   CLICKHOUSE_DATABASE: z.string().default('staging'),
+
+  // DataForSEO (optional; only delivery_monitor_run_check posts tasks from the MCP).
+  // Injected from Secrets Manager delivery-monitor/dataforseo (keys login, password).
+  DATAFORSEO_LOGIN: z.string().optional(),
+  DATAFORSEO_PASSWORD: z.string().optional(),
+  DATAFORSEO_BASE_URL: z.string().default('https://api.dataforseo.com'),
 });
 
 export type AppConfig = ReturnType<typeof buildConfig>;
@@ -143,6 +149,11 @@ function buildConfig() {
       user: parsed.CLICKHOUSE_USER,
       password: parsed.CLICKHOUSE_PASSWORD,
       database: parsed.CLICKHOUSE_DATABASE,
+    },
+    dataforseo: {
+      login: parsed.DATAFORSEO_LOGIN,
+      password: parsed.DATAFORSEO_PASSWORD,
+      baseUrl: parsed.DATAFORSEO_BASE_URL,
     },
   } as const;
 }

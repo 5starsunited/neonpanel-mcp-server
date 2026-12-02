@@ -1,0 +1,24 @@
+{
+  "_note": "Delivery-message golden set. The first two entries are the real messages from the 2026-12-01 DataForSEO test (ASIN B0B61478T9). The rest are SYNTHETIC, written in Amazon's message formats; replace them with real captured messages during the pilot until the set holds at least 50 real ones (spec acceptance: >= 97% parse rate). capture_date is region-local. The same file is copied to neonpanel-mcp-server/tests/fixtures/delivery_monitor_golden_messages.json for the TypeScript parser used by delivery_monitor_run_check.",
+  "cases": [
+    {"source": "real", "capture_date": "2026-12-01", "message": "FREE delivery Wednesday, December 9 on orders shipped by Amazon over $35", "tier": "SLOW", "fastest": 8},
+    {"source": "real", "capture_date": "2026-12-01", "message": "FREE delivery Sunday, December 6. Or Prime members get FREE Same-Day delivery Today 5 PM - 8 PM", "tier": "SAME_DAY", "fastest": 0, "standard": 5},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "FREE delivery Tomorrow, December 2", "tier": "ONE_DAY", "fastest": 1},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "FREE delivery Thursday, December 3. Order within 5 hrs 12 mins", "tier": "TWO_DAY", "fastest": 2},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "FREE delivery Friday, December 4", "tier": "STANDARD", "fastest": 3},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "FREE delivery Sunday, December 6", "tier": "STANDARD", "fastest": 5},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "FREE delivery Monday, December 7", "tier": "SLOW", "fastest": 6},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "FREE delivery Dec 10 - 14", "tier": "SLOW", "fastest": 9},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "$5.99 delivery Thursday, December 3. Or fastest delivery Tomorrow, December 2. Order within 3 hrs", "tier": "ONE_DAY", "fastest": 1, "standard": 2},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "FREE Overnight delivery 4 AM - 8 AM", "tier": "SAME_DAY", "fastest": 0},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "Prime members get FREE delivery Tomorrow", "tier": "ONE_DAY", "fastest": 1},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "FREE delivery Wednesday. Or fastest delivery Today 2 PM - 6 PM", "tier": "SAME_DAY", "fastest": 0, "standard": 1},
+    {"source": "synthetic", "capture_date": "2026-12-30", "message": "FREE delivery Saturday, January 2", "tier": "TWO_DAY", "fastest": 3, "cutoffs": {"two_day_max_days": 3}},
+    {"source": "synthetic", "capture_date": "2026-12-30", "message": "FREE delivery Jan 5 - 8", "tier": "STANDARD", "fastest": 6, "cutoffs": {"standard_max_days": 6}},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "Usually ships within 2 to 3 days", "tier": "BACKORDER"},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "Temporarily out of stock. We are working hard to be back in stock.", "tier": "BACKORDER"},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "Available to ship in 1-2 days", "tier": "BACKORDER"},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "Currently unavailable. We don't know when or if this item will be back in stock.", "tier": "OUT_OF_STOCK"},
+    {"source": "synthetic", "capture_date": "2026-12-01", "message": "", "tier": "UNKNOWN"}
+  ]
+}
