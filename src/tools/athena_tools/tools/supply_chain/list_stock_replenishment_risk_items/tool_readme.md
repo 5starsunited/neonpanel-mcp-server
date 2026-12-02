@@ -40,7 +40,7 @@ The tool analyzes two independent risk factors:
 - **Integrated with PO Placement Tool**: Recommendations link directly to purchase order execution workflow
 
 ### Enterprise Inventory Scope
-- Default filter: Revenue class A+B items (80% of sales value)
+- Default filter: Revenue class A+B items (each item >= 3% of company marketplace revenue, with default thresholds)
 - Supports filtering by: brand, product family, ASIN, SKU, marketplace, revenue class
 - Scoped authorization: Results limited to user's permitted companies
 - Partition-aware queries: Automatic data pruning for performance
@@ -96,7 +96,7 @@ Supply buffer risk: ok (exclude critical/moderate)
 - **Inventory Planning Snapshot**: Latest FBA stock, warehoused units, sales history (30d/7d/3d windows)
 - **FBA Inbound Shipments JSON**: Shipment details with p50/p80/p95 arrival likelihood in days
 - **Warehouse Stock Tables**: Non-FBA inventory availability and lead times
-- **Revenue Classification**: Precalculated ABCD segments based on 30-day sales
+- **Revenue Classification**: Precalculated ABCD class: each item's own share of 30-day marketplace revenue (defaults A >= 10%, B >= 3%, C >= 0.5%, else D; configurable per company)
 
 ### Analysis Pipeline
 
@@ -104,7 +104,11 @@ Supply buffer risk: ok (exclude critical/moderate)
 2. **Inventory Aggregation**: Combine FBA stock (available + fc_transfer + fc_processing) + warehouse stock
 3. **Inbound Parsing**: Extract shipment counts, quantities, and arrival confidence levels
 4. **Velocity Weighting**: Apply user-configured weights to 30d/7d/3d windows
-5. **Days-of-Supply Calculation**: Compute three scenarios (p50/p80/p95) accounting for inbound arrivals
+5. **Days-of-Supply Calculation**: Compute three scenarios (p50/p80/p95) accounting for inbound arrivals.
+   Days until arrival = lane lead time (p50/p80/p95_days in fba_shipments_json) minus days since the shipment was shipped,
+   taken for the first shipment to arrive (inbound_pXX_days). days_of_supply_pXX is negative (days of stockout) when FBA
+   stock runs out before that arrival, otherwise (FBA stock + all inbound units) / weighted velocity. With nothing inbound
+   it is FBA stock / weighted velocity (also returned as fba_days_of_supply). No sales gives 999.
 6. **Risk Classification**: Assign stockout risk and buffer risk tiers based on calculated days-of-supply
 7. **Velocity Thresholds**: Derive critical velocity benchmarks (units/day) for each risk boundary
 8. **Warehouse Ranking**: Identify viable warehouse transfers and PO alternatives

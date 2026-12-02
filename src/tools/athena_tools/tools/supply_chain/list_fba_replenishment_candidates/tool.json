@@ -94,7 +94,7 @@
             "D"
           ]
         },
-        "description": "Filter by revenue class."
+        "description": "Revenue class from the inventory planning snapshot: each item's own share of the company's 30-day revenue in its marketplace, against the company's forecasting settings (defaults: A >= 10%, B >= 3%, C >= 0.5%, otherwise D; labels A - Strategic, B - Valuable, C - Visible, D - Invisible). Same class as the other supply chain tools. Items the snapshot has not classified are excluded when this filter is set."
       },
       "time_window": {
         "type": "object",

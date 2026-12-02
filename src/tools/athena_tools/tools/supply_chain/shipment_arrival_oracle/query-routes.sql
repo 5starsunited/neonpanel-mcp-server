@@ -13,6 +13,10 @@ shipments AS (
       ELSE 'REGULAR'
     END AS shipment_type,
     afis.destination_fulfillment_center_id AS destination_fulfillment_center,
+    -- The snapshot's shipment_status is generic ("FBA INBOUND"); cancellation and closure
+    -- live on the shipment document and the Amazon inbound shipment.
+    ishp.status AS document_status_code,
+    afis.amazon_status AS amazon_status,
     CASE
       WHEN afis.destination_fulfillment_center_id IS NULL THEN NULL
       ELSE COALESCE(fcr.fc_region, 'Unknown')
@@ -40,10 +44,16 @@ SELECT
   COUNT(CASE WHEN s.arrived_at IS NULL THEN 1 END) AS in_transit_count,
   COUNT(CASE WHEN s.arrived_at IS NOT NULL THEN 1 END) AS completed_count,
 
-  -- Transit time statistics (days)
-  AVG(DATE_DIFF('day', CAST(s.date_shipped AS DATE), COALESCE(CAST(s.arrived_at AS DATE), CURRENT_DATE))) AS avg_days_in_transit,
-  APPROX_PERCENTILE(DATE_DIFF('day', CAST(s.date_shipped AS DATE), COALESCE(CAST(s.arrived_at AS DATE), CURRENT_DATE)), 0.5) AS median_days_in_transit,
-  MAX(DATE_DIFF('day', CAST(s.date_shipped AS DATE), COALESCE(CAST(s.arrived_at AS DATE), CURRENT_DATE))) AS max_days_in_transit,
+  -- Transit time statistics (days): shipped -> arrived for received shipments only.
+  -- Open shipments are reported separately as their age, so unclosed shipments don't
+  -- inflate the lane's transit time.
+  AVG(CASE WHEN {{received_sample}} THEN DATE_DIFF('day', CAST(s.date_shipped AS DATE), CAST(s.arrived_at AS DATE)) END) AS avg_days_in_transit,
+  APPROX_PERCENTILE(CASE WHEN {{received_sample}} THEN DATE_DIFF('day', CAST(s.date_shipped AS DATE), CAST(s.arrived_at AS DATE)) END, 0.5) AS median_days_in_transit,
+  APPROX_PERCENTILE(CASE WHEN {{received_sample}} THEN DATE_DIFF('day', CAST(s.date_shipped AS DATE), CAST(s.arrived_at AS DATE)) END, 0.8) AS p80_days_in_transit,
+  APPROX_PERCENTILE(CASE WHEN {{received_sample}} THEN DATE_DIFF('day', CAST(s.date_shipped AS DATE), CAST(s.arrived_at AS DATE)) END, 0.95) AS p95_days_in_transit,
+  MAX(CASE WHEN {{received_sample}} THEN DATE_DIFF('day', CAST(s.date_shipped AS DATE), CAST(s.arrived_at AS DATE)) END) AS max_days_in_transit,
+  COUNT(CASE WHEN {{received_sample}} THEN 1 END) AS transit_sample_size,
+  MAX(CASE WHEN s.arrived_at IS NULL THEN DATE_DIFF('day', CAST(s.date_shipped AS DATE), CURRENT_DATE) END) AS oldest_in_transit_days,
 
   -- Delay statistics
   AVG(CASE
@@ -84,6 +94,7 @@ WHERE {{shipment_type_filter}}
   AND {{destination_fc_filter}}
   AND {{shipped_after_filter}}
   AND {{shipped_before_filter}}
+  AND {{sku_filter}}
 
 GROUP BY
   s.original_warehouse_name,

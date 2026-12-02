@@ -21,7 +21,7 @@ type CompaniesWithPermissionResponse = {
   }>;
 };
 
-const inputSchema = z
+export const inputSchema = z
   .object({
     company_id: z.coerce.number().int().min(1),
     shipment_type: z.array(z.enum(['REGULAR', 'FBA INBOUND', 'AWD INBOUND'])).optional(),
@@ -35,12 +35,13 @@ const inputSchema = z
     destination_fulfillment_center: z.array(z.string()).optional(),
     include_received: z.boolean().default(false).optional(),
     include_terminal_status: z.boolean().default(false).optional(),
-    signal: z.array(z.enum(['Ghost Shipment', 'Delayed', 'On Track', 'Early Arrival'])).optional(),
+    signal: z.array(z.enum(['Ghost Shipment', 'Delayed', 'Overdue', 'On Track', 'Early Arrival'])).optional(),
     shipped_after: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     shipped_before: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     eta_before: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     search: z.string().optional(),
     ref_number: z.string().optional(),
+    sku: z.array(z.string()).optional(),
     sort_field: z
       .enum(['delay_days', 'days_in_transit', 'tracked_eta', 'p80_eta', 'date_shipped', 'shipment_name', 'urgency_score'])
       .default('delay_days')
@@ -52,10 +53,218 @@ const inputSchema = z
   })
   .strict();
 
-type Input = z.infer<typeof inputSchema>;
+export type Input = z.infer<typeof inputSchema>;
+
+function isTrue(value: unknown): boolean {
+  return value === true || value === 'true';
+}
+
+function escapeLike(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+}
 
 function toSqlStringList(items: string[]): string {
   return items.map((s) => `'${s.replace(/'/g, "''")}'`).join(', ');
+}
+
+export const LANE_HISTORY_DAYS = 365;
+export const LANE_MIN_SAMPLES = 5;
+
+export function buildTemplateData(input: Input, fcRegionCte: string): Record<string, string | number> {
+  // Build template data - ALWAYS define all variables with defaults (1=1 for no filter)
+  const filters = input;
+  const isRouteMode = input.aggregate_by_route === true;
+
+  const splitByRegion = input.split_routes_by_destination_region === true;
+
+  const templateData: Record<string, string | number> = {
+    company_id: input.company_id,
+    fc_region_cte: fcRegionCte,
+    // Lane history used for ETAs when the snapshot has none
+    lane_history_days: LANE_HISTORY_DAYS,
+    lane_min_samples: LANE_MIN_SAMPLES,
+    received_sample: 's.arrived_at IS NOT NULL AND s.total_items_received > 0',
+    destination_region_filter: '1=1',
+    destination_fc_filter: '1=1',
+    route_region_select: splitByRegion ? 's.destination_region' : 'CAST(NULL AS VARCHAR)',
+    shipment_type_filter: '1=1',
+    // Terminal = closed/cancelled/deleted/error on the snapshot, the shipment document
+    // (status 8 Closed, 9 Cancelled, 10 Deleted, 11 Error) or the Amazon inbound shipment.
+    shipment_status_filter:
+      "(s.shipment_status NOT IN ('CLOSED', 'CANCELLED', 'DELETED', 'ERROR', 'ABANDONED')" +
+      ' AND COALESCE(s.document_status_code, -1) NOT IN (8, 9, 10, 11)' +
+      " AND UPPER(COALESCE(s.amazon_status, '')) NOT IN ('CLOSED', 'CANCELLED', 'DELETED', 'ERROR'))",
+    destination_warehouse_filter: '1=1',
+    original_warehouse_filter: '1=1',
+    origin_country_filter: '1=1',
+    destination_country_filter: '1=1',
+    delay_threshold_filter: '1=1',
+    min_days_in_transit_filter: '1=1',
+    exclude_received_filter: '1=1',
+    // New filter defaults
+    signal_filter: '1=1',
+    shipped_after_filter: '1=1',
+    shipped_before_filter: '1=1',
+    eta_before_filter: '1=1',
+    // Search filter defaults
+    search_filter: '1=1',
+    sku_filter: '1=1',
+  };
+
+  // Shipment type filter (logistics model: REGULAR, FBA INBOUND, AWD INBOUND)
+  if (filters.shipment_type && filters.shipment_type.length > 0) {
+    templateData.shipment_type_filter = `s.shipment_type IN (${toSqlStringList(filters.shipment_type)})`;
+  }
+
+  // Shipment status filter: by default excludes CLOSED, CANCELLED, DELETED, ERROR
+  // Disabled when: searching (search/ref_number) or include_terminal_status=true
+  if (filters.include_terminal_status || filters.search || filters.ref_number) {
+    templateData.shipment_status_filter = '1=1';
+  } else if (isRouteMode) {
+    // Lane statistics need closed (received) shipments; only drop ones that never travelled.
+    templateData.shipment_status_filter =
+      "(COALESCE(s.document_status_code, -1) NOT IN (9, 10, 11)" +
+      " AND UPPER(COALESCE(s.amazon_status, '')) NOT IN ('CANCELLED', 'DELETED', 'ERROR'))";
+  }
+
+  // Warehouse filters (partial match)
+  if (filters.destination_warehouse_name) {
+    const escaped = filters.destination_warehouse_name.replace(/'/g, "''");
+    templateData.destination_warehouse_filter = `LOWER(s.destination_warehouse_name) LIKE LOWER('%${escaped}%')`;
+  }
+
+  if (filters.original_warehouse_name) {
+    const escaped = filters.original_warehouse_name.replace(/'/g, "''");
+    templateData.original_warehouse_filter = `LOWER(s.original_warehouse_name) LIKE LOWER('%${escaped}%')`;
+  }
+
+  // Country filters
+  if (filters.origin_country_code && filters.origin_country_code.length > 0) {
+    templateData.origin_country_filter = `s.origin_country_code IN (${toSqlStringList(filters.origin_country_code)})`;
+  }
+
+  if (filters.destination_country_code && filters.destination_country_code.length > 0) {
+    templateData.destination_country_filter = `s.destination_country_code IN (${toSqlStringList(filters.destination_country_code)})`;
+  }
+
+  // Amazon destination region / fulfillment center filters (FBA inbound shipments only)
+  if (filters.destination_region && filters.destination_region.length > 0) {
+    templateData.destination_region_filter = `s.destination_region IN (${toSqlStringList(filters.destination_region)})`;
+  }
+
+  if (filters.destination_fulfillment_center && filters.destination_fulfillment_center.length > 0) {
+    const fcs = filters.destination_fulfillment_center.map((fc) => fc.trim().toUpperCase()).filter(Boolean);
+    if (fcs.length > 0) {
+      templateData.destination_fc_filter = `UPPER(s.destination_fulfillment_center) IN (${toSqlStringList(fcs)})`;
+    }
+  }
+
+  // Delay threshold filter
+  if (filters.delay_threshold_days !== undefined) {
+    templateData.delay_threshold_filter = `s.delay_days >= ${filters.delay_threshold_days}`;
+  }
+
+  // Min days in transit filter
+  if (filters.min_days_in_transit !== undefined) {
+    templateData.min_days_in_transit_filter = `s.days_in_transit >= ${filters.min_days_in_transit}`;
+  }
+
+  // Exclude received shipments by default (in-transit only)
+  if (!filters.include_received) {
+    templateData.exclude_received_filter = 's.arrived_at IS NULL';
+  }
+
+  // Signal filter (NEW)
+  if (filters.signal && filters.signal.length > 0) {
+    // Build OR conditions for each signal type
+    const signalConditions = filters.signal.map((sig) => {
+      switch (sig) {
+        case 'Ghost Shipment':
+          return "(s.arrived_at IS NOT NULL AND (s.total_items_received IS NULL OR s.total_items_received = 0))";
+        case 'Delayed':
+          return '(s.delay_days > 0)';
+        case 'Overdue':
+          return '(s.is_overdue = TRUE)';
+        case 'On Track':
+          return '(s.arrived_at IS NULL AND (s.delay_days IS NULL OR s.delay_days <= 0))';
+        case 'Early Arrival':
+          return "(s.arrived_at IS NOT NULL AND s.p50_eta IS NOT NULL AND CAST(s.arrived_at AS DATE) < s.p50_eta)";
+        default:
+          return '1=1';
+      }
+    });
+    templateData.signal_filter = `(${signalConditions.join(' OR ')})`;
+  }
+
+  // Search: anywhere in shipment_name, or the start of ref_number. A substring match on refs
+  // made short name codes match unrelated refs (e.g. "SC" matched FBA19SCZXD5C).
+  if (filters.search) {
+    const escaped = escapeLike(filters.search.replace(/'/g, "''"));
+    templateData.search_filter = `(LOWER(s.shipment_name) LIKE LOWER('%${escaped}%') ESCAPE '\\' OR LOWER(s.ref_number) LIKE LOWER('${escaped}%') ESCAPE '\\')`;
+  } else if (filters.ref_number) {
+    // Exact match for ref_number if specified directly
+    const escaped = filters.ref_number.replace(/'/g, "''");
+    templateData.search_filter = `s.ref_number = '${escaped}'`;
+  }
+
+  // SKU filter: shipments carrying any of these seller SKUs (on either side of the move)
+  const skus = (filters.sku ?? []).map((v) => v.trim()).filter(Boolean);
+  if (skus.length > 0) {
+    templateData.sku_filter = `s.shipment_id IN (
+      SELECT isi.shipment_id
+      FROM neonpanel_iceberg.inventory_shipment_items isi
+      JOIN neonpanel_iceberg.inventory_items ii
+        ON ii.id = isi.original_inventory_id OR ii.id = isi.destination_inventory_id
+      JOIN neonpanel_iceberg.app_products ap ON ap.id = ii.product_id
+      WHERE ap.sku IN (${toSqlStringList(skus)})
+    )`;
+  }
+
+  // Date range filters (NEW)
+  if (filters.shipped_after) {
+    templateData.shipped_after_filter = `CAST(s.date_shipped AS DATE) >= DATE '${filters.shipped_after}'`;
+  }
+
+  if (filters.shipped_before) {
+    templateData.shipped_before_filter = `CAST(s.date_shipped AS DATE) <= DATE '${filters.shipped_before}'`;
+  }
+
+  if (filters.eta_before) {
+    templateData.eta_before_filter = `(COALESCE(s.tracked_eta, s.p80_eta) <= DATE '${filters.eta_before}')`;
+  }
+
+  // Sort clause
+  const sortField = input.sort_field || 'delay_days';
+  const sortDirection = input.sort_direction || 'desc';
+
+  // Map sort fields to SQL columns (different for route mode)
+  const sortColumnMap: Record<string, string> = isRouteMode
+    ? {
+        delay_days: 'avg_delay_days',
+        days_in_transit: 'avg_days_in_transit',
+        tracked_eta: 'latest_p80_eta',
+        p80_eta: 'latest_p80_eta',
+        date_shipped: 'total_shipments',
+        shipment_name: 'origin_warehouse',
+        urgency_score: 'delayed_count',
+      }
+    : {
+        delay_days: 's.delay_days',
+        days_in_transit: 's.days_in_transit',
+        tracked_eta: 's.tracked_eta',
+        p80_eta: 's.p80_eta',
+        date_shipped: 's.date_shipped',
+        shipment_name: 's.shipment_name',
+        urgency_score: 'urgency_score',
+      };
+
+  const sortColumn = sortColumnMap[sortField] || (isRouteMode ? 'avg_delay_days' : 'delay_days');
+  templateData.sort_clause = `${sortColumn} ${sortDirection.toUpperCase()} NULLS LAST`;
+
+  // Limit
+  templateData.limit = input.limit || 50;
+
+  return templateData;
 }
 
 export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
@@ -124,10 +333,6 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
         };
       }
 
-      // Build template data - ALWAYS define all variables with defaults (1=1 for no filter)
-      const filters = input;
-      const isRouteMode = input.aggregate_by_route === true;
-      
       // Amazon FC -> US region map (ClickHouse). The tool still answers without it;
       // regions then come back as 'Unknown' and a warning explains why.
       const warnings: string[] = [];
@@ -138,163 +343,9 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
         logger.warn({ err }, '[shipment_arrival_oracle] FC region map unavailable');
         warnings.push('Amazon fulfillment center region lookup is unavailable; destination_region is reported as Unknown.');
       }
+      const templateData = buildTemplateData(input, fcRegionCteSql(fcRegionMap));
+      const isRouteMode = input.aggregate_by_route === true;
       const splitByRegion = input.split_routes_by_destination_region === true;
-
-      const templateData: Record<string, string | number> = {
-        company_id: companyId,
-        fc_region_cte: fcRegionCteSql(fcRegionMap),
-        destination_region_filter: '1=1',
-        destination_fc_filter: '1=1',
-        route_region_select: splitByRegion ? 's.destination_region' : 'CAST(NULL AS VARCHAR)',
-        shipment_type_filter: '1=1',
-        shipment_status_filter: "s.shipment_status NOT IN ('CLOSED', 'CANCELLED', 'DELETED', 'ERROR', 'ABANDONED')",
-        destination_warehouse_filter: '1=1',
-        original_warehouse_filter: '1=1',
-        origin_country_filter: '1=1',
-        destination_country_filter: '1=1',
-        delay_threshold_filter: '1=1',
-        min_days_in_transit_filter: '1=1',
-        exclude_received_filter: '1=1',
-        // New filter defaults
-        signal_filter: '1=1',
-        shipped_after_filter: '1=1',
-        shipped_before_filter: '1=1',
-        eta_before_filter: '1=1',
-        // Search filter defaults
-        search_filter: '1=1',
-      };
-
-      // Shipment type filter (logistics model: REGULAR, FBA INBOUND, AWD INBOUND)
-      if (filters.shipment_type && filters.shipment_type.length > 0) {
-        templateData.shipment_type_filter = `s.shipment_type IN (${toSqlStringList(filters.shipment_type)})`;
-      }
-
-      // Shipment status filter: by default excludes CLOSED, CANCELLED, DELETED, ERROR
-      // Disabled when: searching (search/ref_number) or include_terminal_status=true
-      if (filters.include_terminal_status || filters.search || filters.ref_number) {
-        templateData.shipment_status_filter = '1=1';
-      }
-
-      // Warehouse filters (partial match)
-      if (filters.destination_warehouse_name) {
-        const escaped = filters.destination_warehouse_name.replace(/'/g, "''");
-        templateData.destination_warehouse_filter = `LOWER(s.destination_warehouse_name) LIKE LOWER('%${escaped}%')`;
-      }
-
-      if (filters.original_warehouse_name) {
-        const escaped = filters.original_warehouse_name.replace(/'/g, "''");
-        templateData.original_warehouse_filter = `LOWER(s.original_warehouse_name) LIKE LOWER('%${escaped}%')`;
-      }
-
-      // Country filters
-      if (filters.origin_country_code && filters.origin_country_code.length > 0) {
-        templateData.origin_country_filter = `s.origin_country_code IN (${toSqlStringList(filters.origin_country_code)})`;
-      }
-
-      if (filters.destination_country_code && filters.destination_country_code.length > 0) {
-        templateData.destination_country_filter = `s.destination_country_code IN (${toSqlStringList(filters.destination_country_code)})`;
-      }
-
-      // Amazon destination region / fulfillment center filters (FBA inbound shipments only)
-      if (filters.destination_region && filters.destination_region.length > 0) {
-        templateData.destination_region_filter = `s.destination_region IN (${toSqlStringList(filters.destination_region)})`;
-      }
-
-      if (filters.destination_fulfillment_center && filters.destination_fulfillment_center.length > 0) {
-        const fcs = filters.destination_fulfillment_center.map((fc) => fc.trim().toUpperCase()).filter(Boolean);
-        if (fcs.length > 0) {
-          templateData.destination_fc_filter = `UPPER(s.destination_fulfillment_center) IN (${toSqlStringList(fcs)})`;
-        }
-      }
-
-      // Delay threshold filter
-      if (filters.delay_threshold_days !== undefined) {
-        templateData.delay_threshold_filter = `(CASE WHEN s.tracked_eta IS NOT NULL AND s.p80_eta IS NOT NULL THEN DATE_DIFF('day', s.p80_eta, s.tracked_eta) ELSE NULL END >= ${filters.delay_threshold_days})`;
-      }
-
-      // Min days in transit filter
-      if (filters.min_days_in_transit !== undefined) {
-        templateData.min_days_in_transit_filter = `DATE_DIFF('day', CAST(s.date_shipped AS DATE), CURRENT_DATE) >= ${filters.min_days_in_transit}`;
-      }
-
-      // Exclude received shipments by default (in-transit only)
-      if (!filters.include_received) {
-        templateData.exclude_received_filter = 's.arrived_at IS NULL';
-      }
-
-      // Signal filter (NEW)
-      if (filters.signal && filters.signal.length > 0) {
-        // Build OR conditions for each signal type
-        const signalConditions = filters.signal.map((sig) => {
-          switch (sig) {
-            case 'Ghost Shipment':
-              return "(s.arrived_at IS NOT NULL AND (s.total_items_received IS NULL OR s.total_items_received = 0))";
-            case 'Delayed':
-              return "(s.tracked_eta IS NOT NULL AND s.p80_eta IS NOT NULL AND DATE_DIFF('day', s.p80_eta, s.tracked_eta) > 0)";
-            case 'On Track':
-              return "(s.arrived_at IS NULL AND (s.tracked_eta IS NULL OR s.p80_eta IS NULL OR DATE_DIFF('day', s.p80_eta, s.tracked_eta) <= 0))";
-            case 'Early Arrival':
-              return "(s.arrived_at IS NOT NULL AND s.p50_eta IS NOT NULL AND CAST(s.arrived_at AS DATE) < s.p50_eta)";
-            default:
-              return '1=1';
-          }
-        });
-        templateData.signal_filter = `(${signalConditions.join(' OR ')})`;
-      }
-
-      // Search filter (NEW) - searches shipment_name and ref_number
-      if (filters.search) {
-        const escaped = filters.search.replace(/'/g, "''");
-        templateData.search_filter = `(LOWER(s.shipment_name) LIKE LOWER('%${escaped}%') OR LOWER(s.ref_number) LIKE LOWER('%${escaped}%'))`;
-      } else if (filters.ref_number) {
-        // Exact match for ref_number if specified directly
-        const escaped = filters.ref_number.replace(/'/g, "''");
-        templateData.search_filter = `s.ref_number = '${escaped}'`;
-      }
-
-      // Date range filters (NEW)
-      if (filters.shipped_after) {
-        templateData.shipped_after_filter = `CAST(s.date_shipped AS DATE) >= DATE '${filters.shipped_after}'`;
-      }
-
-      if (filters.shipped_before) {
-        templateData.shipped_before_filter = `CAST(s.date_shipped AS DATE) <= DATE '${filters.shipped_before}'`;
-      }
-
-      if (filters.eta_before) {
-        templateData.eta_before_filter = `(s.tracked_eta IS NOT NULL AND s.tracked_eta <= DATE '${filters.eta_before}')`;
-      }
-
-      // Sort clause
-      const sortField = input.sort_field || 'delay_days';
-      const sortDirection = input.sort_direction || 'desc';
-      
-      // Map sort fields to SQL columns (different for route mode)
-      const sortColumnMap: Record<string, string> = isRouteMode
-        ? {
-            delay_days: 'avg_delay_days',
-            days_in_transit: 'avg_days_in_transit',
-            tracked_eta: 'latest_p80_eta',
-            p80_eta: 'latest_p80_eta',
-            date_shipped: 'total_shipments',
-            shipment_name: 'origin_warehouse',
-            urgency_score: 'delayed_count',
-          }
-        : {
-            delay_days: 'delay_days',
-            days_in_transit: 'days_in_transit',
-            tracked_eta: 's.tracked_eta',
-            p80_eta: 's.p80_eta',
-            date_shipped: 's.date_shipped',
-            shipment_name: 's.shipment_name',
-            urgency_score: 'urgency_score',
-          };
-
-      const sortColumn = sortColumnMap[sortField] || (isRouteMode ? 'avg_delay_days' : 'delay_days');
-      templateData.sort_clause = `${sortColumn} ${sortDirection.toUpperCase()} NULLS LAST`;
-
-      // Limit
-      templateData.limit = input.limit || 50;
 
       // Choose query based on mode
       const selectedQueryPath = isRouteMode ? routesQueryPath : queryPath;
@@ -337,8 +388,14 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
             transit_time_days: {
               avg: row.avg_days_in_transit ? Number(row.avg_days_in_transit).toFixed(1) : null,
               median: row.median_days_in_transit ? Number(row.median_days_in_transit) : null,
+              p80: row.p80_days_in_transit != null && row.p80_days_in_transit !== '' ? Number(row.p80_days_in_transit) : null,
+              p95: row.p95_days_in_transit != null && row.p95_days_in_transit !== '' ? Number(row.p95_days_in_transit) : null,
               max: row.max_days_in_transit ? Number(row.max_days_in_transit) : null,
+              sample_size: Number(row.transit_sample_size) || 0,
+              basis: 'shipped to arrived, received shipments only',
             },
+            oldest_in_transit_days:
+              row.oldest_in_transit_days != null && row.oldest_in_transit_days !== '' ? Number(row.oldest_in_transit_days) : null,
             performance: {
               avg_delay_days: row.avg_delay_days ? Number(row.avg_delay_days).toFixed(1) : null,
               reliability_pct: row.reliability_pct ? Number(row.reliability_pct).toFixed(1) : null,
@@ -361,7 +418,12 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
       );
       const delayedShipments = rows.filter((r: any) => r.delay_days && Number(r.delay_days) > 0);
       const severelyDelayed = rows.filter((r: any) => r.delay_days && Number(r.delay_days) > 7);
-      const stuckInTransit = rows.filter((r: any) => r.days_in_transit && Number(r.days_in_transit) > 45);
+      // Open shipments past their P95 date, or open > 45 days when the lane has no history
+      const stuckInTransit = rows.filter(
+        (r: any) =>
+          !r.arrived_at &&
+          (isTrue(r.is_overdue) || (!r.p95_eta && r.days_in_transit && Number(r.days_in_transit) > 45)),
+      );
 
       // Group by destination for summary
       const byDestination: Record<string, number> = {};
@@ -401,6 +463,7 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
           ref_number: row.ref_number,
           shipment_type: row.shipment_type,
           shipment_status: row.shipment_status,
+          amazon_status: row.amazon_status ?? null,
           route: {
             origin: row.original_warehouse_name,
             origin_country: row.origin_country_code,
@@ -421,8 +484,19 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
             p80_eta: row.p80_eta,
             p95_eta: row.p95_eta,
             delay_days: row.delay_days,
-            has_historical_data: row.has_historical_data === true || row.has_historical_data === 'true',
+            has_historical_data: isTrue(row.has_historical_data),
+            eta_source: row.eta_source || null,
+            lane_history:
+              row.lane_sample_size != null && row.lane_sample_size !== ''
+                ? {
+                    sample_size: Number(row.lane_sample_size),
+                    p50_days: Number(row.lane_p50_days),
+                    p80_days: Number(row.lane_p80_days),
+                    p95_days: Number(row.lane_p95_days),
+                  }
+                : null,
           },
+          is_overdue: isTrue(row.is_overdue),
           urgency_score: row.urgency_score ? Number(row.urgency_score) : 0,
           status: {
             signals: row.signals,
