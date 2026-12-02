@@ -56,8 +56,18 @@ test('route SQL measures transit on received shipments only', () => {
 test('cancelled shipments are excluded; route mode keeps closed ones for lane stats', () => {
   const shipments = render('query.sql', { company_id: 106 });
   assert.match(shipments, /COALESCE\(s\.document_status_code, -1\) NOT IN \(8, 9, 10, 11\)/);
-  assert.match(shipments, /UPPER\(COALESCE\(amazon_status, ''\)\) NOT IN \('CANCELLED', 'DELETED', 'ERROR'\)/);
+  assert.match(shipments, /UPPER\(COALESCE\(amazon_status, ''\)\) NOT IN \('CANCELLED', 'DELETED', 'ERROR', 'ABANDONED'\)/);
+  assert.match(shipments, /UPPER\(COALESCE\(s\.amazon_status, ''\)\) NOT IN \('CLOSED', 'CANCELLED', 'DELETED', 'ERROR', 'ABANDONED'\)/);
   const routes = render('query-routes.sql', { company_id: 106, aggregate_by_route: true });
   assert.match(routes, /NOT IN \(9, 10, 11\)/);
   assert.doesNotMatch(routes, /NOT IN \(8, 9, 10, 11\)/);
+});
+
+test('terminal shipments found through search are never delayed, overdue or urgent', () => {
+  const sql = render('query.sql', { company_id: 106, search: 'FBA18BD74ZMN' });
+  assert.match(sql, /AS is_terminal/);
+  assert.match(sql, /WHEN s\.is_terminal THEN NULL\n\s+WHEN s\.tracked_eta/);
+  assert.match(sql, /WHEN s\.is_terminal THEN FALSE/);
+  // terminal check comes before the ghost-shipment rule
+  assert.ok(sql.indexOf('WHEN s.is_terminal THEN 0') < sql.indexOf('THEN 100'));
 });

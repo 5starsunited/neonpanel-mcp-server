@@ -96,19 +96,46 @@ inventory_base AS (
 
 -- Inbound arrival per scenario. Each fba_shipments_json entry carries the lane lead time
 -- (p50/p80/p95_days, counted from the ship date), so the days still to wait are
--- lead time - days since shipped. Entries with no lead time or ship date are left out.
+-- lead time - days since shipped. Timing is the units-weighted median of those waits:
+-- the day by which half the inbound units should have arrived. Entries already older than
+-- their worst-case (p95) lead time are overdue: they stay in inbound_units but are left out
+-- of timing, so a few stale leftovers cannot pull the arrival to 0 days. Entries with no
+-- lead time or ship date are left out of timing too.
+-- Entry tuple: (days since shipped, p50, p80, p95 lead days, qty). Missing p50/p95 fall back to p80.
 inbound_arrivals AS (
   SELECT
     ib.*,
-    arrayFilter(x -> JSONExtractString(x, 'shipped') != 'N/A', ib.inbound_entries) AS dated_entries,
-    arrayMap(x -> dateDiff('day', toDateOrNull(JSONExtractString(x, 'shipped')), today()), dated_entries) AS days_since_shipped,
-    arrayFilter(d -> d IS NOT NULL, arrayMap((x, age) -> if(toFloat64OrZero(JSONExtractString(x, 'p50_days')) > 0 AND age IS NOT NULL,
-      greatest(0.0, toFloat64OrZero(JSONExtractString(x, 'p50_days')) - age), NULL), dated_entries, days_since_shipped)) AS remaining_p50,
-    arrayFilter(d -> d IS NOT NULL, arrayMap((x, age) -> if(toFloat64OrZero(JSONExtractString(x, 'p80_days')) > 0 AND age IS NOT NULL,
-      greatest(0.0, toFloat64OrZero(JSONExtractString(x, 'p80_days')) - age), NULL), dated_entries, days_since_shipped)) AS remaining_p80,
-    arrayFilter(d -> d IS NOT NULL, arrayMap((x, age) -> if(toFloat64OrZero(JSONExtractString(x, 'p95_days')) > 0 AND age IS NOT NULL,
-      greatest(0.0, toFloat64OrZero(JSONExtractString(x, 'p95_days')) - age), NULL), dated_entries, days_since_shipped)) AS remaining_p95
+    arrayFilter(t -> t.1 > -100000 AND t.3 > 0, arrayMap(x -> tuple(
+        ifNull(dateDiff('day', toDateOrNull(JSONExtractString(x, 'shipped')), today()), -100000),
+        toFloat64OrZero(JSONExtractString(x, 'p50_days')),
+        toFloat64OrZero(JSONExtractString(x, 'p80_days')),
+        toFloat64OrZero(JSONExtractString(x, 'p95_days')),
+        toFloat64(toInt64OrZero(JSONExtractString(x, 'qty')))), ib.inbound_entries)) AS timed_entries,
+    arrayFilter(t -> t.1 <= greatest(t.3, t.4), timed_entries) AS fresh_entries,
+    arraySum(arrayMap(t -> t.5, arrayFilter(t -> t.1 > greatest(t.3, t.4), timed_entries))) AS inbound_overdue_units,
+    -- (days still to wait, qty), soonest first, per scenario
+    arraySort(t -> t.1, arrayMap(t -> tuple(greatest(0.0, if(t.2 > 0, t.2, t.3) - t.1), t.5), fresh_entries)) AS waits_p50,
+    arraySort(t -> t.1, arrayMap(t -> tuple(greatest(0.0, t.3 - t.1), t.5), fresh_entries)) AS waits_p80,
+    arraySort(t -> t.1, arrayMap(t -> tuple(greatest(0.0, if(t.4 > 0, t.4, t.3) - t.1), t.5), fresh_entries)) AS waits_p95,
+    arraySum(arrayMap(t -> t.5, fresh_entries)) AS fresh_units
   FROM inventory_base AS ib
+),
+
+inbound_timing AS (
+  SELECT
+    ia.*,
+    -- Units-weighted median wait: first entry where cumulative units reach half the total.
+    -- No fresh entries but overdue ones -> 0 (due any day). Nothing timed -> NULL.
+    multiIf(notEmpty(ia.waits_p50),
+              ia.waits_p50[greatest(1, arrayFirstIndex(c -> c * 2 >= ia.fresh_units, arrayCumSum(arrayMap(t -> t.2, ia.waits_p50))))].1,
+            notEmpty(ia.timed_entries), 0.0, NULL) AS median_wait_p50,
+    multiIf(notEmpty(ia.waits_p80),
+              ia.waits_p80[greatest(1, arrayFirstIndex(c -> c * 2 >= ia.fresh_units, arrayCumSum(arrayMap(t -> t.2, ia.waits_p80))))].1,
+            notEmpty(ia.timed_entries), 0.0, NULL) AS median_wait_p80,
+    multiIf(notEmpty(ia.waits_p95),
+              ia.waits_p95[greatest(1, arrayFirstIndex(c -> c * 2 >= ia.fresh_units, arrayCumSum(arrayMap(t -> t.2, ia.waits_p95))))].1,
+            notEmpty(ia.timed_entries), 0.0, NULL) AS median_wait_p95
+  FROM inbound_arrivals AS ia
 ),
 
 velocity_calculations AS (
@@ -118,16 +145,16 @@ velocity_calculations AS (
 
     toFloat64(arraySum(arrayMap(x -> toInt64OrZero(JSONExtractString(x, 'qty')), ia.inbound_entries))) AS inbound_units,
     length(arrayDistinct(arrayMap(x -> JSONExtractString(x, 'ref'), ia.inbound_entries))) AS inbound_shipment_count,
-    -- Days until the first inbound shipment arrives (first relief), less the optional buffer.
+    -- Days until half the timed inbound units arrive, less the optional buffer.
     -- NULL when nothing inbound has a usable estimate.
-    if(empty(ia.remaining_p50), NULL, greatest(0.0, arrayMin(ia.remaining_p50) - p.p80_arrival_buffer_days)) AS inbound_p50_days,
-    if(empty(ia.remaining_p80), NULL, greatest(0.0, arrayMin(ia.remaining_p80) - p.p80_arrival_buffer_days)) AS inbound_p80_days,
-    if(empty(ia.remaining_p95), NULL, greatest(0.0, arrayMin(ia.remaining_p95) - p.p80_arrival_buffer_days)) AS inbound_p95_days,
+    if(ia.median_wait_p50 IS NULL, NULL, greatest(0.0, ia.median_wait_p50 - p.p80_arrival_buffer_days)) AS inbound_p50_days,
+    if(ia.median_wait_p80 IS NULL, NULL, greatest(0.0, ia.median_wait_p80 - p.p80_arrival_buffer_days)) AS inbound_p80_days,
+    if(ia.median_wait_p95 IS NULL, NULL, greatest(0.0, ia.median_wait_p95 - p.p80_arrival_buffer_days)) AS inbound_p95_days,
 
     p.weight_30d * ia.sales_velocity_30d + p.weight_7d * ia.sales_velocity_7d + p.weight_3d * ia.sales_velocity_3d
       AS weighted_velocity,
     if(p.include_warehouse_stock, ia.current_fba_stock + ia.warehouse_stock, ia.current_fba_stock) AS total_available_stock
-  FROM inbound_arrivals AS ia
+  FROM inbound_timing AS ia
   CROSS JOIN params AS p
 ),
 
@@ -209,6 +236,7 @@ SELECT
   r.inbound_p80_days AS inbound_p80_days,
   r.inbound_p95_days AS inbound_p95_days,
   r.inbound_shipment_count AS inbound_shipment_count,
+  r.inbound_overdue_units AS inbound_overdue_units,
 
   r.days_of_supply_p50 AS days_of_supply_p50,
   r.days_of_supply_p80 AS days_of_supply_p80,
@@ -241,7 +269,8 @@ SELECT
 FROM risk_classification AS r
 CROSS JOIN params AS p
 -- Risk tier filters (stockout_risk_filter and supply_buffer_risk_filter use OR logic)
-WHERE (empty(p.stockout_risk_filter) OR has(p.stockout_risk_filter, r.stockout_risk_tier))
-   OR (empty(p.supply_buffer_risk_filter) OR has(p.supply_buffer_risk_filter, r.supply_buffer_risk_tier))
+WHERE (empty(p.stockout_risk_filter) AND empty(p.supply_buffer_risk_filter))
+   OR has(p.stockout_risk_filter, r.stockout_risk_tier)
+   OR has(p.supply_buffer_risk_filter, r.supply_buffer_risk_tier)
 ORDER BY {{order_by_clause}}
 LIMIT {{limit_top_n}}

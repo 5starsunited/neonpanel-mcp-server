@@ -52,7 +52,7 @@ lane_samples AS (
     AND CAST(date_shipped AS DATE) >= DATE_ADD('day', -{{lane_history_days}}, CURRENT_DATE)
     AND shipment_status NOT IN ('CANCELLED', 'DELETED', 'ERROR', 'ABANDONED')
     AND COALESCE(document_status_code, -1) NOT IN (9, 10, 11)
-    AND UPPER(COALESCE(amazon_status, '')) NOT IN ('CANCELLED', 'DELETED', 'ERROR')
+    AND UPPER(COALESCE(amazon_status, '')) NOT IN ('CANCELLED', 'DELETED', 'ERROR', 'ABANDONED')
     AND DATE_DIFF('day', CAST(date_shipped AS DATE), CAST(arrived_at AS DATE)) > 0
 ),
 
@@ -138,6 +138,11 @@ enriched AS (
     e.lane_p50_days,
     e.lane_p80_days,
     e.lane_p95_days,
+    -- Terminal shipments (closed / cancelled / abandoned) still show up through search or
+    -- include_terminal_status, but are never late, overdue or urgent.
+    (COALESCE(e.document_status_code, -1) IN (8, 9, 10, 11)
+      OR UPPER(COALESCE(e.amazon_status, '')) IN ('CLOSED', 'CANCELLED', 'DELETED', 'ERROR', 'ABANDONED')
+      OR e.shipment_status IN ('CLOSED', 'CANCELLED', 'DELETED', 'ERROR', 'ABANDONED')) AS is_terminal,
     COALESCE(e.p50_eta, DATE_ADD('day', e.lane_p50_days, e.shipped_date)) AS p50_eta,
     COALESCE(e.p80_eta, DATE_ADD('day', e.lane_p80_days, e.shipped_date)) AS p80_eta,
     COALESCE(e.p95_eta, DATE_ADD('day', e.lane_p95_days, e.shipped_date)) AS p95_eta
@@ -150,6 +155,7 @@ scored AS (
     -- Delay: days beyond P80. Carrier ETA when there is one; otherwise an in-transit
     -- shipment already past its P80 date is late by (today - P80).
     CASE
+      WHEN s.is_terminal THEN NULL
       WHEN s.tracked_eta IS NOT NULL AND s.p80_eta IS NOT NULL
       THEN DATE_DIFF('day', s.p80_eta, s.tracked_eta)
       WHEN s.arrived_at IS NULL AND s.p80_eta IS NOT NULL AND CURRENT_DATE > s.p80_eta
@@ -158,7 +164,9 @@ scored AS (
     END AS delay_days,
     -- Overdue: still open past the P95 date. Usually arrived but never received/closed.
     CASE
-      WHEN s.arrived_at IS NULL AND s.p95_eta IS NOT NULL AND CURRENT_DATE > s.p95_eta THEN TRUE
+      WHEN s.is_terminal THEN FALSE
+      WHEN s.arrived_at IS NULL AND s.p95_eta IS NOT NULL AND CURRENT_DATE > s.p95_eta
+      THEN TRUE
       ELSE FALSE
     END AS is_overdue
   FROM enriched s
@@ -200,9 +208,11 @@ SELECT
 
   s.delay_days,
   s.is_overdue,
+  s.is_terminal,
 
   -- Urgency score: combines delay severity and time in transit (max 100)
   CASE
+    WHEN s.is_terminal THEN 0  -- closed / cancelled / abandoned: nothing to chase
     WHEN s.arrived_at IS NOT NULL AND (s.total_items_received IS NULL OR s.total_items_received = 0) THEN 100  -- Ghost shipment = highest urgency
     WHEN s.arrived_at IS NOT NULL THEN 0  -- received: nothing to chase
     ELSE LEAST(100, GREATEST(0,

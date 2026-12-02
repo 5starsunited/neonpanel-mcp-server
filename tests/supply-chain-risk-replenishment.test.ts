@@ -54,11 +54,25 @@ test('FBA replenishment takes revenue class from the snapshot and reports in-tra
   assert.match(sql, /t\.fba_inbound_units AS fba_inbound/);
 });
 
+test('FBA replenishment: on hand excludes Amazon inbound; priority follows recommended units', () => {
+  const sql = read('list_fba_replenishment_candidates', 'query.sql');
+  assert.match(sql, /toInt64\(t\.fba_on_hand_units\) AS fba_on_hand/);
+  assert.match(sql, /toInt64\(t\.total_fba_available_units\) AS fba_inventory_position/);
+  assert.match(sql, /\* t\.sales_velocity - t\.total_fba_available_units > 0 THEN 'critical'/);
+  assert.match(sql, /ELSE 'low'\n\s+END AS priority/);
+  const register = read('list_fba_replenishment_candidates', 'register.ts');
+  assert.match(register, /if \(hasTargets\) \{[^}]*planning_base = 'all';/);
+});
+
 test('stock risk days of supply count inbound arriving after days already in transit', () => {
   const sql = read('list_stock_replenishment_risk_items', 'query.sql');
   // p50_days in fba_shipments_json is the lane lead time from the ship date, not days left.
   assert.match(sql, /dateDiff\('day', toDateOrNull\(JSONExtractString\(x, 'shipped'\)\), today\(\)\)/);
-  assert.match(sql, /arrayMin\(ia\.remaining_p80\)/);
+  // units-weighted median wait over entries not yet past their p95 lead time
+  assert.doesNotMatch(sql, /arrayMin\(/);
+  assert.match(sql, /arrayFilter\(t -> t\.1 <= greatest\(t\.3, t\.4\), timed_entries\) AS fresh_entries/);
+  assert.match(sql, /arrayCumSum\(arrayMap\(t -> t\.2, ia\.waits_p80\)\)/);
+  assert.match(sql, /AS inbound_overdue_units/);
   assert.match(sql, /\(v\.current_fba_stock \+ v\.inbound_units\) \/ v\.weighted_velocity\) AS days_of_supply_p80/);
 });
 
@@ -70,4 +84,9 @@ test('arrival oracle: sku filter and prefix-only ref search', async () => {
   assert.match(String(data.search_filter), /LOWER\(s\.ref_number\) LIKE LOWER\('SC%'\)/);
   assert.match(String(data.sku_filter), /ap\.sku IN \('5SU-MFC-SEAT''X'\)/);
   assert.equal(buildTemplateData(inputSchema.parse({ company_id: 106 }), '').sku_filter, '1=1');
+});
+
+test('stock risk tier filters apply on their own (one empty filter no longer passes every row)', () => {
+  const sql = read('list_stock_replenishment_risk_items', 'query.sql');
+  assert.match(sql, /WHERE \(empty\(p\.stockout_risk_filter\) AND empty\(p\.supply_buffer_risk_filter\)\)/);
 });

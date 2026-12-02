@@ -137,6 +137,11 @@ snapshot_rows AS (
     coalesce(toFloat64(pil.avg_units_7d), 0.0) AS avg_units_7d,
     coalesce(toFloat64(pil.avg_units_3d), 0.0) AS avg_units_3d,
     coalesce(toFloat64(pil.units_sold_last_30_days), 0.0) AS units_sold_last_30_days,
+    -- On hand at FBA (same as the stock risk tool's current_fba_stock) plus Amazon's own
+    -- inbound count. Coverage uses both (inventory position); fba_on_hand reports on hand only.
+    coalesce(toFloat64(pil.available), 0.0) + coalesce(toFloat64(pil.fc_transfer), 0.0)
+      + coalesce(toFloat64(pil.fc_processing), 0.0) AS fba_on_hand_units,
+    coalesce(toFloat64(pil.inbound), 0.0) AS fba_amazon_inbound_units,
     coalesce(toFloat64(pil.inbound), 0.0) + coalesce(toFloat64(pil.available), 0.0)
       + coalesce(toFloat64(pil.fc_transfer), 0.0) + coalesce(toFloat64(pil.fc_processing), 0.0)
       AS total_fba_available_units,
@@ -230,6 +235,8 @@ t_velocity AS (
     windowed.current_units_per_day AS current_units_per_day,
     windowed.plan_monthly_units AS plan_monthly_units,
     ifNotFinite(toFloat64(windowed.total_fba_available_units), 0.0) AS total_fba_available_units,
+    windowed.fba_on_hand_units AS fba_on_hand_units,
+    windowed.fba_amazon_inbound_units AS fba_amazon_inbound_units,
     windowed.target_coverage_days AS target_coverage_days,
     windowed.selected_sales_velocity AS selected_sales_velocity,
     windowed.planned_arrival_month_index AS planned_arrival_month_index,
@@ -287,18 +294,23 @@ SELECT
     toInt64OrNull(toString(round(t.total_fba_available_units / nullIf(t.sales_velocity, 0.0))))
       - toInt64(t.target_coverage_days))), NULL)
     AS shipment_due_date,
-  toInt64(t.total_fba_available_units) AS fba_on_hand,
+  toInt64(t.fba_on_hand_units) AS fba_on_hand,
+  toInt64(t.fba_amazon_inbound_units) AS fba_amazon_inbound,
+  toInt64(t.total_fba_available_units) AS fba_inventory_position,
   t.fba_inbound_units AS fba_inbound,
   if(t.sales_velocity > 0, greatest(toInt64(0), toInt64(ceil(
     toFloat64(t.target_coverage_days) * t.sales_velocity - t.total_fba_available_units))), toInt64(0))
     AS recommended_ship_units,
   toInt64(t.recommended_by_amazon_replenishment_quantity)
     AS recommended_by_amazon_replenishment_quantity,
+  -- critical: below target coverage now (units to ship); high: falls below it within
+  -- stockout_threshold_days; low: covered beyond that, or not selling.
   CASE
     WHEN t.sales_velocity <= 0 THEN 'low'
+    WHEN toFloat64(t.target_coverage_days) * t.sales_velocity - t.total_fba_available_units > 0 THEN 'critical'
     WHEN toInt64OrNull(toString(round(t.total_fba_available_units / nullIf(t.sales_velocity, 0.0))))
-      - toInt64(t.target_coverage_days) <= toInt64({{stockout_threshold_days}}) THEN 'critical'
-    ELSE 'high'
+      - toInt64(t.target_coverage_days) <= toInt64({{stockout_threshold_days}}) THEN 'high'
+    ELSE 'low'
   END AS priority,
   'Based on buffer coverage: days_of_supply vs lead time, safety stock, and shipment cadence.' AS reason
 FROM t_classed AS t

@@ -186,7 +186,8 @@ Supply buffer risk: ok (exclude critical/moderate)
 
 **Inbound Supply**
 - `inbound_units`: Total units in active FBA shipments
-- `inbound_p50_days`, `inbound_p80_days`, `inbound_p95_days`: Arrival likelihood (days)
+- `inbound_p50_days`, `inbound_p80_days`, `inbound_p95_days`: Days until half of the timed inbound units arrive (units-weighted median of lead time minus days since shipped). Shipments past their p95 lead time are left out of timing; 0 when only those remain
+- `inbound_overdue_units`: Units on shipments past their p95 lead time (still counted in `inbound_units`)
 - `inbound_shipment_count`: Number of in-flight shipments
 
 **Days-of-Supply Scenarios**
