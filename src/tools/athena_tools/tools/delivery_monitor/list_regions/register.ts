@@ -13,7 +13,7 @@ export function registerDeliveryMonitorListRegionsTool(registry: ToolRegistry) {
   registry.register({
     name: 'delivery_monitor_list_regions',
     description:
-      'Lists the regions the Amazon Delivery Monitor captures for each company: region_code, ZIP, DataForSEO location_code, IANA timezone and local capture_time. ' +
+      "Lists the regions the Amazon Delivery Monitor captures for each company: region_code, ZIP, DataForSEO location_code, IANA timezone, local capture_time and speed ('standard' = results within ~45 min, $0.0015 per ASIN; 'priority' = within ~1 min, $0.003). " +
       "source='default' rows are the system defaults (EAST 10001, CENTRAL 60601, WEST 90210 at 10:00 local); source='company' rows are the company's overrides. " +
       'Also returns each region\'s local time now and its next capture date.',
     isConsequential: false,
@@ -38,6 +38,7 @@ export function registerDeliveryMonitorListRegionsTool(registry: ToolRegistry) {
               timezone: r.timezone,
               capture_time: r.capture_time,
               is_active: r.is_active === 1,
+              speed: r.speed,
               source: r.source,
               local_date_now: local.date,
               local_time_now: `${String(Math.floor(local.minutes / 60)).padStart(2, '0')}:${String(local.minutes % 60).padStart(2, '0')}`,

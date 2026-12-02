@@ -30,7 +30,7 @@ const writeItemSchema = z
     parent_asin: z.string().max(20).nullable().optional(),
     product_family: z.string().max(200).nullable().optional(),
     brand: z.string().max(200).nullable().optional(),
-    priority: z.number().int().min(1).max(5).nullable().optional().describe('1 = most important. Over budget, only 1-2 are captured.'),
+    priority: z.number().int().min(1).max(5).nullable().optional().describe('1 = most important; used to sort lists and digests.'),
     expected_seller: z.string().max(200).nullable().optional().describe('Our seller name; a buy box held by anyone else is NO_BUYBOX (Red).'),
     region_codes: z.array(regionCodeSchema).max(20).nullable().optional().describe('Null/empty = every active region.'),
     tags: z.array(z.string().min(1).max(100)).max(20).nullable().optional(),
@@ -173,9 +173,9 @@ export function registerDeliveryMonitorWriteTrackedAsinsTool(registry: ToolRegis
         active_after: activeAfter,
         max_tracked_asins: settings.max_tracked_asins,
         active_regions: regions.map((r) => r.region_code),
-        projected_monthly_cost_usd: projectedMonthlyCost(activeAfter, regions.length),
+        projected_monthly_cost_usd: projectedMonthlyCost(activeAfter, regions),
         projected_monthly_cost_change_usd:
-          projectedMonthlyCost(activeAfter, regions.length) - projectedMonthlyCost(activeBefore, regions.length),
+          projectedMonthlyCost(activeAfter, regions) - projectedMonthlyCost(activeBefore, regions),
         first_capture_dates: Object.fromEntries(regions.map((r) => [r.region_code, nextCaptureDate(r, now)])),
       };
       if (activeAfter > settings.max_tracked_asins) {

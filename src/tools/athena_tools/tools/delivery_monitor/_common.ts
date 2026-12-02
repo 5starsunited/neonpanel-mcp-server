@@ -1,7 +1,7 @@
 /**
  * Shared helpers for the delivery_monitor_* tools.
  *
- * Data contract: clickhouse_etl migration 0109_delivery_monitor and the
+ * Data contract: clickhouse_etl migrations 0109_delivery_monitor and 0110_delivery_monitor_speed, and the
  * etl/delivery_monitor worker. State tables are SharedReplacingMergeTree(version):
  * writes append a newer version, reads use FINAL. System defaults live under
  * company_id = 0 (regions, thresholds, settings) and company rows override them.
@@ -15,8 +15,18 @@ import { nowVersion, sqlStringLiteral } from '../brand_analytics/_clickhouse';
 
 export { nowVersion, sqlStringLiteral };
 
-export const TASK_COST_USD = 0.0015;
-export const BUDGET_HEADROOM = 1.2;
+/**
+ * DataForSEO Amazon sellers price per task (pricing page, 2026-12). The charge actually
+ * recorded is the `cost` DataForSEO returns for each task.
+ *   standard: task_post priority 1, up to ~45 min
+ *   priority: task_post priority 2, up to ~1 min
+ *   live:     one synchronous request per task, up to ~1 min (ad-hoc checks only)
+ */
+export const SPEED_COST_USD = { standard: 0.0015, priority: 0.003, live: 0.0033 } as const;
+export type Speed = keyof typeof SPEED_COST_USD;
+export const SCHEDULE_SPEEDS = ['standard', 'priority'] as const;
+export type ScheduleSpeed = (typeof SCHEDULE_SPEEDS)[number];
+export const TASK_COST_USD = SPEED_COST_USD.standard;
 export const DEFAULT_MAX_TRACKED_ASINS = 1000;
 export const DAYS_PER_MONTH = 30.4;
 
@@ -138,16 +148,17 @@ export type RegionRow = {
   timezone: string;
   capture_time: string;
   is_active: number;
+  speed: ScheduleSpeed;
 };
 
 export const REGION_COLUMNS = [
-  'company_id', 'region_code', 'zip', 'location_code', 'timezone', 'capture_time', 'is_active',
+  'company_id', 'region_code', 'zip', 'location_code', 'timezone', 'capture_time', 'is_active', 'speed',
   'updated_at', 'updated_by', 'reason', 'version',
 ];
 
 export async function loadRegionRows(companyIds: readonly number[]): Promise<RegionRow[]> {
   const rows = await query(
-    `SELECT company_id, region_code, zip, location_code, timezone, capture_time, is_active\n` +
+    `SELECT company_id, region_code, zip, location_code, timezone, capture_time, is_active, speed\n` +
       `FROM analytics.dm_regions FINAL\nWHERE company_id IN (0, ${companyIdsSql(companyIds)})`,
   );
   return rows.map((r) => ({
@@ -158,6 +169,7 @@ export async function loadRegionRows(companyIds: readonly number[]): Promise<Reg
     timezone: String(r.timezone),
     capture_time: String(r.capture_time),
     is_active: Number(r.is_active ?? 1),
+    speed: r.speed === 'priority' ? 'priority' : 'standard',
   }));
 }
 
@@ -238,28 +250,24 @@ export function effectiveThresholds(rows: readonly ThresholdRow[], companyId: nu
   return Array.from(byKey.values()).sort((a, b) => a.threshold_key.localeCompare(b.threshold_key));
 }
 
-export type CompanySettings = { max_tracked_asins: number; monthly_budget_usd: number | null; budget_source: 'company' | 'derived' };
+export type CompanySettings = { max_tracked_asins: number };
 
 export async function loadSettings(companyId: number): Promise<CompanySettings> {
   const rows = await query(
-    `SELECT company_id, max_tracked_asins, monthly_budget_usd\nFROM analytics.dm_company_settings FINAL\n` +
+    `SELECT company_id, max_tracked_asins\nFROM analytics.dm_company_settings FINAL\n` +
       `WHERE is_active = 1 AND company_id IN (0, ${companyIdsSql([companyId])})\nORDER BY company_id`,
   );
   let max = DEFAULT_MAX_TRACKED_ASINS;
-  let budget: number | null = null;
   for (const r of rows) {
     max = Number(r.max_tracked_asins ?? DEFAULT_MAX_TRACKED_ASINS) || DEFAULT_MAX_TRACKED_ASINS;
-    budget = num(r.monthly_budget_usd);
   }
-  return { max_tracked_asins: max, monthly_budget_usd: budget, budget_source: budget === null ? 'derived' : 'company' };
+  return { max_tracked_asins: max };
 }
 
-export function derivedMonthlyBudget(activeAsins: number, regionCount: number): number {
-  return activeAsins * Math.max(regionCount, 1) * 31 * TASK_COST_USD * BUDGET_HEADROOM;
-}
-
-export function projectedMonthlyCost(activeAsins: number, regionCount: number): number {
-  return Math.round(activeAsins * regionCount * DAYS_PER_MONTH * TASK_COST_USD * 100) / 100;
+/** Scheduled cost per month: every active ASIN once a day in every active region, at that region's speed. */
+export function projectedMonthlyCost(activeAsins: number, regions: ReadonlyArray<{ speed?: string }>): number {
+  const perDay = regions.reduce((sum, r) => sum + (r.speed === 'priority' ? SPEED_COST_USD.priority : SPEED_COST_USD.standard), 0);
+  return Math.round(activeAsins * perDay * DAYS_PER_MONTH * 100) / 100;
 }
 
 /** Month-to-date spend: scheduled share in dm_daily_signals plus ad-hoc checks. */
