@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { runAthenaQuery } from '../../../../../clients/athena';
+import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import { config } from '../../../../../config';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
@@ -9,6 +10,7 @@ import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { FC_REGIONS, fcRegionCteSql, loadFcRegionMap, type FcRegionEntry } from '../_fc_region';
 import { logger } from '../../../../../logging/logger';
+import { sqlStringLiteral } from '../../brand_analytics/_clickhouse';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{
@@ -70,7 +72,32 @@ function toSqlStringList(items: string[]): string {
 export const LANE_HISTORY_DAYS = 365;
 export const LANE_MIN_SAMPLES = 5;
 
-export function buildTemplateData(input: Input, fcRegionCte: string): Record<string, string | number> {
+/**
+ * Seller SKU -> inventory ids, from ClickHouse etl.sku_dimensions (fed by the app.* CDC
+ * tables). The Iceberg app_products copy cannot be used: its join from inventory_items
+ * returns no SKU for current items (seen 2026-12-02, company 106), so a SKU filter over it
+ * matched nothing.
+ */
+export function buildSkuInventoryIdsSql(companyId: number, skus: string[]): string {
+  return `SELECT DISTINCT toInt64(inventory_id) AS inventory_id
+FROM etl.sku_dimensions
+WHERE company_id = ${Math.trunc(companyId)} AND sku IN (${skus.map(sqlStringLiteral).join(', ')})`;
+}
+
+async function resolveSkuInventoryIds(companyId: number, skus: string[]): Promise<number[]> {
+  const result = await runClickHouseQuery({ query: buildSkuInventoryIdsSql(companyId, skus), timeoutMs: 30_000 });
+  return result.rows.map((r) => Number(r.inventory_id)).filter((n) => Number.isInteger(n) && n > 0);
+}
+
+/**
+ * skuInventoryIds: inventory ids resolved from input.sku. undefined = the lookup was not
+ * available, so the SKU filter falls back to the Iceberg product join.
+ */
+export function buildTemplateData(
+  input: Input,
+  fcRegionCte: string,
+  skuInventoryIds?: number[],
+): Record<string, string | number> {
   // Build template data - ALWAYS define all variables with defaults (1=1 for no filter)
   const filters = input;
   const isRouteMode = input.aggregate_by_route === true;
@@ -209,7 +236,14 @@ export function buildTemplateData(input: Input, fcRegionCte: string): Record<str
 
   // SKU filter: shipments carrying any of these seller SKUs (on either side of the move)
   const skus = (filters.sku ?? []).map((v) => v.trim()).filter(Boolean);
-  if (skus.length > 0) {
+  if (skus.length > 0 && skuInventoryIds) {
+    const ids = skuInventoryIds.length > 0 ? skuInventoryIds.join(', ') : 'NULL';
+    templateData.sku_filter = `s.shipment_id IN (
+      SELECT isi.shipment_id
+      FROM neonpanel_iceberg.inventory_shipment_items isi
+      WHERE isi.original_inventory_id IN (${ids}) OR isi.destination_inventory_id IN (${ids})
+    )`;
+  } else if (skus.length > 0) {
     templateData.sku_filter = `s.shipment_id IN (
       SELECT isi.shipment_id
       FROM neonpanel_iceberg.inventory_shipment_items isi
@@ -343,7 +377,21 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
         logger.warn({ err }, '[shipment_arrival_oracle] FC region map unavailable');
         warnings.push('Amazon fulfillment center region lookup is unavailable; destination_region is reported as Unknown.');
       }
-      const templateData = buildTemplateData(input, fcRegionCteSql(fcRegionMap));
+      // SKU filter: resolve seller SKUs to inventory ids first (see buildSkuInventoryIdsSql).
+      const skus = (input.sku ?? []).map((v) => v.trim()).filter(Boolean);
+      let skuInventoryIds: number[] | undefined;
+      if (skus.length > 0) {
+        try {
+          skuInventoryIds = await resolveSkuInventoryIds(companyId, skus);
+          if (skuInventoryIds.length === 0) {
+            warnings.push(`None of the SKUs (${skus.join(', ')}) is a NeonPanel inventory item of company ${companyId}.`);
+          }
+        } catch (err) {
+          logger.warn({ err }, '[shipment_arrival_oracle] SKU lookup unavailable');
+          warnings.push('SKU lookup is unavailable; the sku filter used the Iceberg product catalog and may miss shipments.');
+        }
+      }
+      const templateData = buildTemplateData(input, fcRegionCteSql(fcRegionMap), skuInventoryIds);
       const isRouteMode = input.aggregate_by_route === true;
       const splitByRegion = input.split_routes_by_destination_region === true;
 
