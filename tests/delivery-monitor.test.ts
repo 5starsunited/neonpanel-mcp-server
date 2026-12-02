@@ -193,3 +193,43 @@ test('write_regions accepts a speed and rejects unknown ones', async () => {
   assert.equal(ok.writes![0].speed, 'priority');
   assert.throws(() => inputSchema.parse({ company_id: 1, reason: 'faster east', writes: [{ region_code: 'EAST', speed: 'live' }] }));
 });
+
+test('raw delivery messages are kept verbatim next to the parsed one', async () => {
+  const { extractOffers } = await import('../src/tools/athena_tools/tools/delivery_monitor/_parser');
+  const { offerRowsFor } = await import('../src/tools/athena_tools/tools/delivery_monitor/run_check/register');
+  const result = {
+    items: [
+      {
+        type: 'amazon_seller_main_item',
+        seller_name: 'Acme Store',
+        price: { current: 19.99, currency: 'USD' },
+        delivery_info: { delivery_message: '  FREE delivery Wednesday, December 9 ', fastest_delivery_message: 'Or fastest delivery Tomorrow' },
+      },
+      { type: 'amazon_seller_item', seller_name: 'Other', delivery_info: { delivery_message: null } },
+    ],
+  };
+  const [main, other] = extractOffers(result);
+  assert.equal(main.delivery_message, 'FREE delivery Wednesday, December 9 Or fastest delivery Tomorrow');
+  assert.equal(main.delivery_message_raw, '  FREE delivery Wednesday, December 9 ');
+  assert.equal(main.fastest_delivery_message_raw, 'Or fastest delivery Tomorrow');
+  assert.equal(main.currency, 'USD');
+  assert.deepEqual([other.delivery_message_raw, other.fastest_delivery_message_raw], ['', '']);
+  const c = classify(result, '2026-12-01');
+  assert.equal(c.delivery_message_raw, '  FREE delivery Wednesday, December 9 ');
+  const rows = offerRowsFor({ task_id: 't1', asin: 'B0B61478T9', location_code: 1001, capture_date: '2026-12-01' }, result, 'v');
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].task_id, 't1');
+  assert.equal(rows[0].is_main_offer, 1);
+  assert.equal(rows[0].inserted_at, 'v');
+});
+
+test('ad-hoc history query is scoped to the company, ASINs, window and region ZIPs', async () => {
+  const { buildAdhocSql, inputSchema } = await import('../src/tools/athena_tools/tools/delivery_monitor/get_asin_history/register');
+  const sql = buildAdhocSql([106], ['B0B61478T9'], '2026-11-01', '2026-12-02', ['10001']);
+  assert.match(sql, /is_adhoc = 1/);
+  assert.match(sql, /requested_by_company_id IN \(106\)/);
+  assert.match(sql, /asin IN \('B0B61478T9'\)/);
+  assert.match(sql, /zip IN \('10001'\)/);
+  assert.doesNotMatch(buildAdhocSql([106], ['B0B61478T9'], '2026-11-01', '2026-12-02'), /zip IN/);
+  assert.ok(inputSchema.parse({ company_ids: [106], asin: ['B0B61478T9'], include_adhoc: true }).include_adhoc);
+});

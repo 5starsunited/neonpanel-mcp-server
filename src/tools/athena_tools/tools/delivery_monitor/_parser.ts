@@ -28,6 +28,9 @@ export type Classification = {
   days_to_delivery_fastest: number | null;
   days_to_delivery_standard: number | null;
   delivery_message: string;
+  /** Buy-box offer's delivery_message / fastest_delivery_message exactly as DataForSEO returned them. */
+  delivery_message_raw: string;
+  fastest_delivery_message_raw: string;
   buybox_seller: string;
   is_expected_seller: boolean | null;
   buybox_price: number | null;
@@ -159,6 +162,56 @@ function messageOf(info: Json): string {
   return parts.join(' ');
 }
 
+function rawText(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+/** One dm_offers row per seller offer (same fields as the Python worker's extract_offers). */
+export type OfferRow = {
+  offer_rank: number;
+  is_main_offer: number;
+  seller_name: string;
+  condition: string;
+  price: number | null;
+  currency: string;
+  delivery_date: string | null;
+  fastest_date_from: string | null;
+  fastest_date_to: string | null;
+  delivery_message: string;
+  delivery_message_raw: string;
+  fastest_delivery_message_raw: string;
+  delivery_price: number | null;
+  is_prime_eligible: number;
+};
+
+export function extractOffers(result: Json | null | undefined): OfferRow[] {
+  if (!result) return [];
+  const out: OfferRow[] = [];
+  (result.items ?? []).forEach((item: Json, i: number) => {
+    const type = String(item?.type ?? '');
+    if (!type.startsWith('amazon_seller')) return;
+    const info: Json = item.delivery_info ?? {};
+    const message = messageOf(info);
+    out.push({
+      offer_rank: Number(item.rank_absolute ?? item.rank_group ?? i + 1),
+      is_main_offer: type === 'amazon_seller_main_item' ? 1 : 0,
+      seller_name: String(item.seller_name ?? ''),
+      condition: String(item.condition ?? ''),
+      price: numOf(item.price),
+      currency: item.price && typeof item.price === 'object' ? String(item.price.currency ?? '') : '',
+      delivery_date: dateOnly(info.delivery_date_from),
+      fastest_date_from: typeof info.fastest_delivery_date_from === 'string' ? info.fastest_delivery_date_from : null,
+      fastest_date_to: typeof info.fastest_delivery_date_to === 'string' ? info.fastest_delivery_date_to : null,
+      delivery_message: message,
+      delivery_message_raw: rawText(info.delivery_message),
+      fastest_delivery_message_raw: rawText(info.fastest_delivery_message),
+      delivery_price: numOf(info.delivery_price),
+      is_prime_eligible: /\bprime\b/i.test(message) || info.fastest_delivery_date_from ? 1 : 0,
+    });
+  });
+  return out;
+}
+
 export function classify(
   result: Json | null | undefined,
   captureDate: string,
@@ -174,6 +227,8 @@ export function classify(
     condition: String(i.condition ?? ''),
     price: numOf(i.price),
     message: messageOf(i.delivery_info ?? {}),
+    messageRaw: rawText(i.delivery_info?.delivery_message),
+    fastestRaw: rawText(i.delivery_info?.fastest_delivery_message),
     deliveryFrom: dateOnly(i.delivery_info?.delivery_date_from),
     fastestFrom: dateOnly(i.delivery_info?.fastest_delivery_date_from),
   }));
@@ -191,6 +246,8 @@ export function classify(
     days_to_delivery_fastest: fast,
     days_to_delivery_standard: std,
     delivery_message: main?.message ?? '',
+    delivery_message_raw: main?.messageRaw ?? '',
+    fastest_delivery_message_raw: main?.fastestRaw ?? '',
     buybox_seller: main?.seller ?? '',
     is_expected_seller: isExpected,
     buybox_price: main?.price ?? null,

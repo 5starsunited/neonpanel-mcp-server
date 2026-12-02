@@ -5,13 +5,18 @@ import {
   asinSchema,
   companyIdsSql,
   dateLiteral,
+  effectiveRegions,
   inList,
   isoDateSchema,
+  loadRegionRows,
+  loadThresholdRows,
   notAuthorized,
   query,
   regionCodeSchema,
   sqlStringLiteral,
 } from '../_common';
+import { classify, signalFor } from '../_parser';
+import { thresholdsFor } from '../run_check/register';
 
 const MAX_DAYS = 90;
 
@@ -23,6 +28,11 @@ export const inputSchema = z
     date_to: isoDateSchema.optional().describe('Default: today.'),
     region_code: z.array(regionCodeSchema).optional(),
     include_offers: z.boolean().default(false).optional().describe('Adds every offer Amazon listed (seller, condition, price, message).'),
+    include_adhoc: z
+      .boolean()
+      .default(false)
+      .optional()
+      .describe('Adds adhoc_checks: every on-demand delivery_monitor_run_check in the window, kept separate from the daily items.'),
   })
   .strict();
 
@@ -38,7 +48,8 @@ export function buildHistorySql(companyIds: number[], asins: string[], from: str
   return `-- delivery_monitor_get_asin_history
 SELECT
   company_id, asin, region_code, zip, capture_date, captured_at, tier, tier_rank, signal,
-  days_to_delivery_fastest, days_to_delivery_standard, delivery_message, delivery_price,
+  days_to_delivery_fastest, days_to_delivery_standard, delivery_message,
+  delivery_message_raw, fastest_delivery_message_raw, delivery_price,
   buybox_seller, is_expected_seller, buybox_price, offer_count, used_offer_count,
   prev_signal, signal_changed, trend, days_in_current_signal, snapshot_task_id, check_url, parse_confidence
 FROM analytics.dm_daily_signals FINAL
@@ -49,12 +60,48 @@ WHERE company_id IN (${companyIdsSql(companyIds)})
 ORDER BY company_id, asin, capture_date, region_code`;
 }
 
+export function buildAdhocSql(companyIds: number[], asins: string[], from: string, to: string, zips?: string[]) {
+  return `-- delivery_monitor_get_asin_history (ad-hoc)
+SELECT
+  run_id AS check_id, task_id, requested_by_company_id AS company_id, asin, zip, location_code, capture_date,
+  speed, status, posted_at, completed_at, captured_at, cost_usd, check_url, response_json
+FROM analytics.dm_snapshots_raw FINAL
+WHERE is_adhoc = 1
+  AND requested_by_company_id IN (${companyIdsSql(companyIds)})
+  AND asin IN (${asins.map(sqlStringLiteral).join(', ')})
+  AND capture_date BETWEEN ${dateLiteral(from)} AND ${dateLiteral(to)}
+  AND (${inList('zip', zips)})
+ORDER BY company_id, asin, posted_at`;
+}
+
+async function loadOffers(taskIds: string[], from: string, to: string) {
+  const byTask = new Map<string, Array<Record<string, unknown>>>();
+  if (taskIds.length === 0) return byTask;
+  const offers = await query(
+    `SELECT task_id, offer_rank, is_main_offer, seller_name, condition, price, currency, delivery_date,\n` +
+      `  fastest_date_from, fastest_date_to, delivery_message, delivery_message_raw, fastest_delivery_message_raw,\n` +
+      `  delivery_price, is_prime_eligible\n` +
+      `FROM analytics.dm_offers FINAL\n` +
+      `WHERE capture_date BETWEEN ${dateLiteral(from)} AND ${dateLiteral(to)}\n` +
+      `  AND task_id IN (${taskIds.map(sqlStringLiteral).join(', ')})\n` +
+      `ORDER BY task_id, offer_rank`,
+  );
+  for (const o of offers) {
+    const id = String(o.task_id);
+    const { task_id: _ignored, ...rest } = o;
+    byTask.set(id, [...(byTask.get(id) ?? []), rest]);
+  }
+  return byTask;
+}
+
 export function registerDeliveryMonitorGetAsinHistoryTool(registry: ToolRegistry) {
   registry.register({
     name: 'delivery_monitor_get_asin_history',
     description:
       'Daily Amazon Delivery Monitor timeline for up to 20 ASINs (max 90 days): one row per day x region with tier, signal, trend and the raw delivery message. ' +
-      'include_offers=true adds every offer Amazon listed that day (seller, condition, price, delivery message, Prime).',
+      'Each row has delivery_message (the text the tier is parsed from) and delivery_message_raw / fastest_delivery_message_raw (exactly as returned). ' +
+      'include_offers=true adds every offer Amazon listed that day (seller, condition, price, delivery messages, Prime). ' +
+      'include_adhoc=true adds adhoc_checks: on-demand checks from delivery_monitor_run_check (check_id, speed, time, status, tier, signal, messages, cost), kept apart from the daily rows.',
     isConsequential: false,
     inputSchema,
     outputSchema: { type: 'object', additionalProperties: true },
@@ -69,25 +116,77 @@ export function registerDeliveryMonitorGetAsinHistoryTool(registry: ToolRegistry
       const items = await query(buildHistorySql(companyIds, parsed.asin, from, to, parsed.region_code));
       if (parsed.include_offers) {
         const taskIds = Array.from(new Set(items.map((i) => String(i.snapshot_task_id ?? '')).filter(Boolean)));
-        if (taskIds.length > 0) {
-          const offers = await query(
-            `SELECT task_id, offer_rank, is_main_offer, seller_name, condition, price, currency, delivery_date,\n` +
-              `  fastest_date_from, fastest_date_to, delivery_message, delivery_price, is_prime_eligible\n` +
-              `FROM analytics.dm_offers FINAL\n` +
-              `WHERE capture_date BETWEEN ${dateLiteral(from)} AND ${dateLiteral(to)}\n` +
-              `  AND task_id IN (${taskIds.map(sqlStringLiteral).join(', ')})\n` +
-              `ORDER BY task_id, offer_rank`,
-          );
-          const byTask = new Map<string, Array<Record<string, unknown>>>();
-          for (const o of offers) {
-            const id = String(o.task_id);
-            const { task_id: _ignored, ...rest } = o;
-            byTask.set(id, [...(byTask.get(id) ?? []), rest]);
-          }
-          for (const i of items) i.offers = byTask.get(String(i.snapshot_task_id)) ?? [];
-        }
+        const byTask = await loadOffers(taskIds, from, to);
+        for (const i of items) i.offers = byTask.get(String(i.snapshot_task_id)) ?? [];
       }
-      return { date_from: from, date_to: to, items };
+      if (!parsed.include_adhoc) return { date_from: from, date_to: to, items };
+
+      const regionRows = await loadRegionRows(companyIds);
+      const regionByZip = new Map<string, string>();
+      for (const id of companyIds) for (const r of effectiveRegions(regionRows, id)) regionByZip.set(`${id}|${r.zip}`, r.region_code);
+      const zips = parsed.region_code?.length
+        ? Array.from(
+            new Set(
+              companyIds.flatMap((id) =>
+                effectiveRegions(regionRows, id).filter((r) => parsed.region_code!.includes(r.region_code)).map((r) => r.zip),
+              ),
+            ),
+          )
+        : undefined;
+      if (zips && zips.length === 0) return { date_from: from, date_to: to, items, adhoc_checks: [] };
+
+      const [snapshots, thresholdRows, sellers] = await Promise.all([
+        query(buildAdhocSql(companyIds, parsed.asin, from, to, zips)),
+        loadThresholdRows(companyIds),
+        query(
+          `SELECT company_id, asin, expected_seller FROM analytics.dm_tracked_asins FINAL\n` +
+            `WHERE company_id IN (${companyIdsSql(companyIds)}) AND asin IN (${parsed.asin.map(sqlStringLiteral).join(', ')})`,
+        ),
+      ]);
+      const expected = new Map(sellers.map((r) => [`${r.company_id}|${r.asin}`, String(r.expected_seller ?? '')]));
+      const offersByTask = parsed.include_offers
+        ? await loadOffers(snapshots.filter((s) => s.status === 'ok').map((s) => String(s.task_id)), from, to)
+        : undefined;
+      const adhoc_checks = snapshots.map((s) => {
+        const companyId = Number(s.company_id);
+        const t = thresholdsFor(thresholdRows, companyId);
+        const result = s.response_json ? JSON.parse(String(s.response_json)) : null;
+        const finished = s.status !== 'posted';
+        const c = classify(result, String(s.capture_date), {
+          cutoffs: t.cutoffs,
+          expectedSeller: expected.get(`${companyId}|${s.asin}`) ?? '',
+          taskOk: s.status === 'ok',
+        });
+        return {
+          check_id: s.check_id,
+          company_id: companyId,
+          asin: s.asin,
+          region_code: regionByZip.get(`${companyId}|${s.zip}`) ?? null,
+          zip: s.zip,
+          capture_date: s.capture_date,
+          posted_at: s.posted_at,
+          completed_at: s.completed_at,
+          captured_at: s.captured_at,
+          speed: s.speed,
+          status: s.status,
+          cost_usd: Number(s.cost_usd ?? 0),
+          tier: finished ? c.tier : null,
+          signal: finished ? signalFor(c.tier, t.tierSignals) : null,
+          days_to_delivery_fastest: c.days_to_delivery_fastest,
+          days_to_delivery_standard: c.days_to_delivery_standard,
+          delivery_message: c.delivery_message,
+          delivery_message_raw: c.delivery_message_raw,
+          fastest_delivery_message_raw: c.fastest_delivery_message_raw,
+          buybox_seller: c.buybox_seller,
+          is_expected_seller: c.is_expected_seller,
+          buybox_price: c.buybox_price,
+          offer_count: c.offer_count,
+          check_url: s.check_url,
+          task_id: s.task_id,
+          ...(offersByTask ? { offers: offersByTask.get(String(s.task_id)) ?? [] } : {}),
+        };
+      });
+      return { date_from: from, date_to: to, items, adhoc_checks };
     },
   });
 }

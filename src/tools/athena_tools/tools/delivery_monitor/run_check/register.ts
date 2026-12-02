@@ -20,7 +20,7 @@ import {
   regionCodeSchema,
   sqlStringLiteral,
 } from '../_common';
-import { DEFAULT_CUTOFFS, classify, signalFor, type Cutoffs } from '../_parser';
+import { DEFAULT_CUTOFFS, classify, extractOffers, signalFor, type Cutoffs } from '../_parser';
 
 const MAX_ASINS = 50;
 /** Live is one synchronous request per ASIN x region; keep a call well inside the MCP timeout. */
@@ -30,6 +30,24 @@ const SNAPSHOT_COLUMNS = [
   'attempt', 'status', 'status_code', 'status_message', 'posted_at', 'completed_at', 'captured_at', 'cost_usd',
   'speed', 'check_url', 'response_json', 'version',
 ];
+const OFFER_COLUMNS = [
+  'task_id', 'asin', 'location_code', 'capture_date', 'offer_rank', 'is_main_offer', 'seller_name', 'condition',
+  'price', 'currency', 'delivery_date', 'fastest_date_from', 'fastest_date_to', 'delivery_message',
+  'delivery_message_raw', 'fastest_delivery_message_raw', 'delivery_price', 'is_prime_eligible', 'inserted_at',
+];
+
+/** dm_offers rows for one completed snapshot, so ad-hoc checks keep per-seller detail like scheduled ones. */
+export function offerRowsFor(snapshot: Record<string, unknown>, result: unknown, insertedAt: string) {
+  return extractOffers(result as Record<string, any>).map((o) => ({
+    task_id: snapshot.task_id,
+    asin: snapshot.asin,
+    location_code: snapshot.location_code,
+    capture_date: snapshot.capture_date,
+    ...o,
+    inserted_at: insertedAt,
+  }));
+}
+
 const SPEED_NOTE: Record<Speed, string> = {
   standard: 'standard queue: results within ~45 minutes',
   priority: 'priority queue: results within ~1 minute',
@@ -77,7 +95,7 @@ async function dataforseo(method: 'GET' | 'POST', path: string, body?: unknown):
   return payload;
 }
 
-function thresholdsFor(rows: Awaited<ReturnType<typeof loadThresholdRows>>, companyId: number) {
+export function thresholdsFor(rows: Awaited<ReturnType<typeof loadThresholdRows>>, companyId: number) {
   const effective = effectiveThresholds(rows, companyId);
   const cutoffs: Cutoffs = { ...DEFAULT_CUTOFFS };
   const tierSignals: Partial<Record<Tier, string>> = {};
@@ -273,6 +291,7 @@ async function collect(
   const expectedSeller = new Map(sellers.map((s) => [String(s.asin), String(s.expected_seller ?? '')]));
   const regionByZip = new Map(regions.map((r) => [r.zip, r.region_code]));
   const updates: Record<string, unknown>[] = [];
+  const offers: Record<string, unknown>[] = [];
   const items = [];
 
   for (const s of snapshots) {
@@ -299,6 +318,9 @@ async function collect(
         response_json: result ? JSON.stringify(result) : '',
         version,
       });
+      if (result) offers.push(...offerRowsFor(s, result, version));
+    } else if (justWritten && status === 'ok' && result) {
+      offers.push(...offerRowsFor(s, result, String(s.version)));
     }
     const c = classify(result, String(s.capture_date), {
       cutoffs: thresholds.cutoffs,
@@ -315,6 +337,8 @@ async function collect(
       days_to_delivery_fastest: c.days_to_delivery_fastest,
       days_to_delivery_standard: c.days_to_delivery_standard,
       delivery_message: c.delivery_message,
+      delivery_message_raw: c.delivery_message_raw,
+      fastest_delivery_message_raw: c.fastest_delivery_message_raw,
       buybox_seller: c.buybox_seller,
       is_expected_seller: c.is_expected_seller,
       buybox_price: c.buybox_price,
@@ -324,6 +348,7 @@ async function collect(
     });
   }
   await insert('analytics.dm_snapshots_raw', SNAPSHOT_COLUMNS, updates);
+  await insert('analytics.dm_offers', OFFER_COLUMNS, offers);
   const pending = items.filter((i) => i.status === 'pending').length;
   return {
     check_id: checkId,
