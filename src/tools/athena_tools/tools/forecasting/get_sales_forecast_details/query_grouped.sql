@@ -162,29 +162,33 @@ t_group_actual_periods AS (
   INNER JOIN actual_item_periods AS ap
     ON ap.company_id = t.company_id AND ap.inventory_id = t.inventory_id AND ap.currency = t.currency
   GROUP BY {{group_by_clause_base}}, t.currency, ap.forecast_period
+),
+output_rows AS (
+  SELECT g.*, 'forecast' AS series_type, pe.period,
+    toInt64(round(pe.units_sold, 0)) AS units_sold, round(pe.sales_amount, 2) AS sales_amount,
+    if(pe.units_sold > 0, round(pe.sales_amount / pe.units_sold, 3), CAST(NULL, 'Nullable(Float64)')) AS unit_price
+  FROM t_grouped_limited AS g
+  INNER JOIN t_group_plan_periods AS pe ON {{group_plan_join_condition}}
+  CROSS JOIN params AS p WHERE p.include_plan_series
+  UNION ALL
+  SELECT g.*, 'actual' AS series_type, ae.period,
+    toInt64(round(ae.units_sold, 0)) AS units_sold, round(ae.sales_amount, 2) AS sales_amount,
+    if(ae.units_sold > 0, round(ae.sales_amount / ae.units_sold, 3), CAST(NULL, 'Nullable(Float64)')) AS unit_price
+  FROM t_grouped_limited AS g
+  INNER JOIN t_group_actual_periods AS ae ON {{group_actuals_join_condition}}
+  CROSS JOIN params AS p WHERE p.include_actuals
+  UNION ALL
+  SELECT g.*, CAST(NULL, 'Nullable(String)') AS series_type, CAST(NULL, 'Nullable(String)') AS period,
+    CAST(NULL, 'Nullable(Int64)') AS units_sold, CAST(NULL, 'Nullable(Float64)') AS sales_amount,
+    CAST(NULL, 'Nullable(Float64)') AS unit_price
+  FROM t_grouped_limited AS g CROSS JOIN params AS p
+  WHERE NOT p.include_plan_series AND NOT p.include_actuals
+),
+latest_rows AS (
+  SELECT * FROM output_rows
+  ORDER BY period DESC, company_id, company_name, series_type, currency
+  LIMIT {{limit_top_n}}
 )
-SELECT * FROM (
-SELECT g.*, 'forecast' AS series_type, pe.period,
-  toInt64(round(pe.units_sold, 0)) AS units_sold, round(pe.sales_amount, 2) AS sales_amount,
-  if(pe.units_sold > 0, round(pe.sales_amount / pe.units_sold, 3), CAST(NULL, 'Nullable(Float64)')) AS unit_price
-FROM t_grouped_limited AS g
-INNER JOIN t_group_plan_periods AS pe ON {{group_plan_join_condition}}
-CROSS JOIN params AS p WHERE p.include_plan_series
-UNION ALL
-SELECT g.*, 'actual' AS series_type, ae.period,
-  toInt64(round(ae.units_sold, 0)) AS units_sold, round(ae.sales_amount, 2) AS sales_amount,
-  if(ae.units_sold > 0, round(ae.sales_amount / ae.units_sold, 3), CAST(NULL, 'Nullable(Float64)')) AS unit_price
-FROM t_grouped_limited AS g
-INNER JOIN t_group_actual_periods AS ae ON {{group_actuals_join_condition}}
-CROSS JOIN params AS p WHERE p.include_actuals
-UNION ALL
-SELECT g.*, CAST(NULL, 'Nullable(String)') AS series_type, CAST(NULL, 'Nullable(String)') AS period,
-  CAST(NULL, 'Nullable(Int64)') AS units_sold, CAST(NULL, 'Nullable(Float64)') AS sales_amount,
-  CAST(NULL, 'Nullable(Float64)') AS unit_price
-FROM t_grouped_limited AS g CROSS JOIN params AS p
-WHERE NOT p.include_plan_series AND NOT p.include_actuals
-ORDER BY period DESC, company_id, company_name, series_type, currency
-LIMIT {{limit_top_n}}
-) AS latest_rows
+SELECT * FROM latest_rows
 ORDER BY latest_rows.period ASC, latest_rows.company_id, latest_rows.company_name,
   latest_rows.series_type, latest_rows.currency

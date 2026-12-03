@@ -180,25 +180,30 @@ base_rows AS (
   SELECT * FROM forecast_latest_rows
   UNION ALL
   SELECT * FROM actual_latest_rows
+),
+output_rows AS (
+  SELECT
+    {{group_select_base}},
+    b.series_type,
+    b.scenario_name,
+    b.run_updated_at,
+    b.period,
+    b.currency AS currency,
+    toInt64(round(sum(coalesce(toFloat64(b.units_sold), 0.0)), 0)) AS units_sold,
+    round(sum(coalesce(toFloat64(b.sales_amount), 0.0)), 2) AS sales_amount,
+    if(sum(coalesce(toFloat64(b.units_sold), 0.0)) > 0,
+      round(sum(coalesce(toFloat64(b.sales_amount), 0.0)) / sum(coalesce(toFloat64(b.units_sold), 0.0)), 3),
+      CAST(NULL, 'Nullable(Float64)')) AS unit_price,
+    uniqExact(b.inventory_id) AS inventory_count,
+    uniqExact(b.sku) AS sku_count
+  FROM base_rows AS b
+  GROUP BY {{group_by_clause_base}}, b.series_type, b.scenario_name, b.run_updated_at, b.period, b.currency
+),
+latest_rows AS (
+  SELECT * FROM output_rows
+  ORDER BY period DESC, scenario_name ASC, series_type ASC, run_updated_at DESC
+  LIMIT {{limit_top_n}}
 )
-SELECT
-  {{group_select_base}},
-  b.series_type,
-  b.scenario_name,
-  b.run_updated_at,
-  b.period,
-  b.currency AS currency,
-  toInt64(round(sum(coalesce(toFloat64(b.units_sold), 0.0)), 0)) AS units_sold,
-  round(sum(coalesce(toFloat64(b.sales_amount), 0.0)), 2) AS sales_amount,
-  if(sum(coalesce(toFloat64(b.units_sold), 0.0)) > 0,
-    round(sum(coalesce(toFloat64(b.sales_amount), 0.0)) / sum(coalesce(toFloat64(b.units_sold), 0.0)), 3),
-    CAST(NULL, 'Nullable(Float64)')) AS unit_price,
-  uniqExact(b.inventory_id) AS inventory_count,
-  uniqExact(b.sku) AS sku_count
-FROM base_rows AS b
-GROUP BY {{group_by_clause_base}}, b.series_type, b.scenario_name, b.run_updated_at, b.period, b.currency
-ORDER BY period DESC, scenario_name ASC, series_type ASC, run_updated_at DESC
-LIMIT {{limit_top_n}}
-) AS latest_rows
+SELECT * FROM latest_rows
 ORDER BY latest_rows.period ASC, latest_rows.scenario_name ASC, latest_rows.series_type ASC,
   latest_rows.run_updated_at DESC
