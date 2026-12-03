@@ -1,6 +1,6 @@
 {
   "name": "forecasting_compare_sales_forecast_scenarios",
-  "description": "Deep-dive forecasting comparison for multiple items. Supports selectors by inventory_ids, sku+country_code, parent_asin, or product_family (pick one) for detail mode. Aggregated mode can also run company-wide with only company_id + group_by. Compares forecast outputs across scenarios and/or forecast runs, with actuals overlay (include_actuals=true by default). Read-only; no side effects.\n\nLatest forecast evaluation:\n- The 'actual' scenario/dataset is always excluded when selecting forecast runs\n- Actuals are overlaid separately (same periods) when include_actuals=true, enabling actual-vs-forecast comparison\n\nAggregation:\n- query.aggregation.group_by: optional array of dimensions to aggregate by\n- Supported: company, brand, product_family, parent_asin, asin\n- company_id is always included for authorization\n- When aggregated, numeric fields (units_sold, sales_amount) are summed per (group, period, scenario)\n- If group_by is provided without an item selector, all authorized company items are included\n- If group_by is omitted, returns per-item detail rows and requires one item selector\n\nCompany selection:\n- Use query.filters.company_id (preferred) or query.filters.company (numeric string)\n\nActual-vs-forecast comparison:\n- Set include_actuals=true (default) and optionally filter scenario_names to compare specific forecasts against actuals\n- Output rows have series_type='actual' or 'forecast' to distinguish them",
+  "description": "Deep-dive forecasting comparison for multiple items. Supports selectors by inventory_ids, sku+country_code, parent_asin, or product_family (pick one) for detail mode. Aggregated mode can also run company-wide with only company_id + group_by. Compares forecast outputs across scenarios and/or forecast runs, with actuals overlay (include_actuals=true by default). Read-only; no side effects.\n\nLatest forecast evaluation:\n- The 'actual' scenario/dataset is always excluded when selecting forecast runs\n- Actuals are overlaid separately (same periods) when include_actuals=true, enabling actual-vs-forecast comparison\n\nAggregation:\n- query.aggregation.group_by: optional array of dimensions to aggregate by\n- Supported: company, brand, product_family, parent_asin, asin\n- company_id is always included for authorization\n  - When aggregated, numeric fields (units_sold, sales_amount) are summed per (group, period, scenario, currency); rows never combine different currencies\n- If group_by is provided without an item selector, all authorized company items are included\n- If group_by is omitted, returns per-item detail rows and requires one item selector\n\nCompany selection:\n- Use query.filters.company_id (preferred) or query.filters.company (numeric string)\n\nActual-vs-forecast comparison:\n- Set include_actuals=true (default) and optionally filter scenario_names to compare specific forecasts against actuals\n- Output rows have series_type='actual' or 'forecast' to distinguish them",
   "isConsequential": false,
   "inputSchema": {
     "type": "object",
@@ -83,7 +83,7 @@
               "group_by": {
                 "type": "array",
                 "items": { "type": "string", "enum": ["company", "brand", "product_family", "parent_asin", "asin"] },
-                "description": "Dimensions to group by. Returns one row per (group, period, scenario, series_type). company_id is always included. Example: [\"brand\",\"product_family\"]."
+                "description": "Dimensions to group by. Returns one row per (group, period, scenario, series_type, currency). company_id is always included. Example: [\"brand\",\"product_family\"]."
               }
             },
             "additionalProperties": false
@@ -94,7 +94,7 @@
             "minimum": 1,
             "maximum": 500,
             "default": 200,
-            "description": "Max rows returned (each row = one period x scenario x run). If limit exceeded, most recent periods are prioritized."
+            "description": "Max rows returned (each row = one period x scenario x run x currency). If limit is exceeded, the most recent periods are retained and returned in chronological order."
           }
         },
         "required": ["filters"],
@@ -190,7 +190,7 @@
     "properties": {
       "rows": {
         "type": "array",
-        "description": "Flat result rows. Each row has series_type (actual/forecast), scenario_name, period, units_sold, sales_amount, etc. In aggregated mode, rows also include inventory_count and sku_count.",
+        "description": "Flat result rows. Each row has series_type (actual/forecast), scenario_name, period, units_sold, sales_amount, and currency. In aggregated mode, rows also include inventory_count and sku_count.",
         "items": {
           "type": "object",
           "additionalProperties": true

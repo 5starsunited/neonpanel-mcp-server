@@ -98,6 +98,7 @@ LIMIT 10`;
 // ---------------------------------------------------------------------------
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const scenarioIdentifierPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
 const inputSchema = z
   .object({
@@ -106,7 +107,10 @@ const inputSchema = z
       .string()
       .regex(/^\d{4}-\d{2}$/, 'calc_period must be YYYY-MM'),
     scenario_uuids: z
-      .array(z.string().regex(uuidPattern, 'Each scenario_uuid must be a valid UUID'))
+      .array(z.string().trim().regex(
+        scenarioIdentifierPattern,
+        'Each scenario identifier must contain 1-64 letters, numbers, underscores, or hyphens.',
+      ))
       .min(1)
       .max(10)
       .optional(),

@@ -94,6 +94,66 @@ test('forecast detail SQL keeps ClickHouse CTE aliases and grouped horizon local
   assert.doesNotMatch(groupedSql, /fp\.period_rank <= p\.horizon_months/);
 });
 
+test('forecast details use current country fields from the item snapshot', () => {
+  for (const sqlFile of ['query.sql', 'query_grouped.sql']) {
+    const sql = readForecastingAsset('get_sales_forecast_details', sqlFile);
+
+    assert.doesNotMatch(sql, /dim\.country\b/);
+    assert.match(sql, /dim\.market_country_code/);
+    assert.match(sql, /pil\.country AS country/);
+  }
+});
+
+test('forecast comparisons keep totals separate by currency and prioritize recent periods', () => {
+  const detailSql = readForecastingAsset('get_sales_forecast_details', 'query.sql');
+  for (const sqlFile of ['query.sql', 'query_grouped.sql']) {
+    const sql = readForecastingAsset('compare_sales_forecast_scenarios', sqlFile);
+
+    assert.match(sql, /currency AS currency/);
+    assert.match(sql, /ORDER BY (?:rows\.)?period DESC[\s\S]*LIMIT \{\{limit_top_n\}\}[\s\S]*ORDER BY latest_rows\.period ASC/);
+  }
+
+  const groupedDetails = readForecastingAsset('get_sales_forecast_details', 'query_grouped.sql');
+  const groupedDetailsRegister = readForecastingAsset('get_sales_forecast_details', 'register.ts');
+  assert.match(detailSql, /GROUP BY rows\.company_id, rows\.inventory_id, rows\.forecast_period, rows\.currency/);
+  assert.match(detailSql, /GROUP BY periods\.company_id, periods\.inventory_id, periods\.currency/);
+  assert.match(detailSql, /fp\.currency = ic\.currency/);
+  assert.match(detailSql, /ap\.currency = ic\.currency/);
+  assert.match(groupedDetails, /GROUP BY \{\{group_by_clause_base\}\}, t\.currency, fp\.forecast_period/);
+  assert.match(groupedDetails, /GROUP BY \{\{group_by_clause_base\}\}, t\.currency, ap\.forecast_period/);
+  assert.match(groupedDetails, /t\.currency AS currency/);
+  assert.match(groupedDetailsRegister, /pe\.currency = g\.currency/);
+  assert.match(groupedDetailsRegister, /ae\.currency = g\.currency/);
+  assert.match(groupedDetails, /LIMIT \{\{limit_top_n\}\}[\s\S]*ORDER BY latest_rows\.period ASC/);
+});
+
+test('forecast run overrides accept UUIDs and slug identifiers', () => {
+  const register = readForecastingAsset('run_sales_forecast_job', 'register.ts');
+  const spec = JSON.parse(readForecastingAsset('run_sales_forecast_job', 'tool.json'));
+
+  assert.match(register, /scenarioIdentifierPattern/);
+  assert.match(spec.inputSchema.properties.scenario_uuids.items.pattern, /A-Za-z0-9/);
+});
+
+test('forecast writes count only inventory-validated rows', () => {
+  const register = readForecastingAsset('write_sales_forecast', 'register.ts');
+  const spec = JSON.parse(readForecastingAsset('write_sales_forecast', 'tool.json'));
+
+  assert.match(register, /const accepted = items\.length - invalidRows\.length/);
+  assert.match(register, /accepted: 0/);
+  assert.match(spec.inputSchema.properties.reason.description, /not currently persisted/);
+});
+
+test('forecast generation implements and reports requested methods', () => {
+  const engine = readForecastingAsset('generate_sales_forecast', 'forecast_engine.py');
+  const spec = JSON.parse(readForecastingAsset('generate_sales_forecast', 'tool.json'));
+
+  assert.match(engine, /'adgp_rwdr_plan':/);
+  assert.match(engine, /'rwlt_plan': forecast_rwlt_monthly/);
+  assert.match(engine, /result\['skipped_methods'\] = skipped_methods/);
+  assert.match(spec.inputSchema.properties.forecast_config.properties.methods.description, /alias/);
+});
+
 test('forecast comparison SQL aliases nested subqueries and deduplicates per company', () => {
   for (const sqlFile of ['query.sql', 'query_grouped.sql']) {
     const sql = readForecastingAsset('compare_sales_forecast_scenarios', sqlFile);
