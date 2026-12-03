@@ -127,6 +127,18 @@ test('forecast comparisons keep totals separate by currency and prioritize recen
   assert.match(groupedDetails, /LIMIT \{\{limit_top_n\}\}[\s\S]*ORDER BY latest_rows\.period ASC/);
 });
 
+test('grouped forecast queries define the limited rows as a CTE', () => {
+  for (const [tool, sqlFile] of [
+    ['get_sales_forecast_details', 'query_grouped.sql'],
+    ['compare_sales_forecast_scenarios', 'query_grouped.sql'],
+  ]) {
+    const sql = readForecastingAsset(tool, sqlFile);
+
+    assert.match(sql, /latest_rows AS \([\s\S]*LIMIT \{\{limit_top_n\}\}\s*\)\s*SELECT \* FROM latest_rows/);
+    assert.doesNotMatch(sql, /\)\s+AS latest_rows/);
+  }
+});
+
 test('forecast run overrides accept UUIDs and slug identifiers', () => {
   const register = readForecastingAsset('run_sales_forecast_job', 'register.ts');
   const spec = JSON.parse(readForecastingAsset('run_sales_forecast_job', 'tool.json'));
