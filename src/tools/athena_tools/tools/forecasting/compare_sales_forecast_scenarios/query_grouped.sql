@@ -187,15 +187,18 @@ SELECT
   b.scenario_name,
   b.run_updated_at,
   b.period,
+  b.currency AS currency,
   toInt64(round(sum(coalesce(toFloat64(b.units_sold), 0.0)), 0)) AS units_sold,
   round(sum(coalesce(toFloat64(b.sales_amount), 0.0)), 2) AS sales_amount,
   if(sum(coalesce(toFloat64(b.units_sold), 0.0)) > 0,
     round(sum(coalesce(toFloat64(b.sales_amount), 0.0)) / sum(coalesce(toFloat64(b.units_sold), 0.0)), 3),
     CAST(NULL, 'Nullable(Float64)')) AS unit_price,
-  min(b.currency) AS currency,
   uniqExact(b.inventory_id) AS inventory_count,
   uniqExact(b.sku) AS sku_count
 FROM base_rows AS b
-GROUP BY {{group_by_clause_base}}, b.series_type, b.scenario_name, b.run_updated_at, b.period
-ORDER BY period ASC, scenario_name ASC, series_type ASC, run_updated_at DESC
+GROUP BY {{group_by_clause_base}}, b.series_type, b.scenario_name, b.run_updated_at, b.period, b.currency
+ORDER BY period DESC, scenario_name ASC, series_type ASC, run_updated_at DESC
 LIMIT {{limit_top_n}}
+) AS latest_rows
+ORDER BY latest_rows.period ASC, latest_rows.scenario_name ASC, latest_rows.series_type ASC,
+  latest_rows.run_updated_at DESC

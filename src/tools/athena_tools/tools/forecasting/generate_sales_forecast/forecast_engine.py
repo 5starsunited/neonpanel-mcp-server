@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Sales Forecasting Engine - In-Memory Implementation
-Implements 7 forecasting methods without Spark/Glue dependencies
+Implements the forecasting methods without Spark/Glue dependencies
 """
 
 import json
@@ -323,6 +323,35 @@ def forecast_rwlt_monthly(df: pd.DataFrame, horizon: int, seasonal_indices: Dict
     return pd.DataFrame(forecasts)
 
 
+def forecast_adgp_rwdr(df: pd.DataFrame, horizon: int, seasonal_indices: Dict[int, float],
+                       start_period: str, half_life_days: float = 45) -> pd.DataFrame:
+    """Forecast from a recency-weighted daily rate, capping high outliers at p97."""
+    data = df.copy()
+    data['period_dt'] = pd.to_datetime(data['period'] + '-01')
+    days_in_month = data['period_dt'].dt.days_in_month
+    daily_rates = (data['deseason_units'] / days_in_month).clip(
+        upper=(data['deseason_units'] / days_in_month).quantile(0.97)
+    )
+    age_days = (data['period_dt'].max() - data['period_dt']).dt.days
+    weights = np.power(0.5, age_days / half_life_days)
+    daily_rate = float(np.average(daily_rates, weights=weights))
+    price = float(data.tail(3)['price'].mean())
+
+    start_dt = datetime.strptime(start_period + '-01', '%Y-%m-%d')
+    forecasts = []
+    for offset in range(horizon):
+        forecast_dt = start_dt + relativedelta(months=offset)
+        period = forecast_dt.strftime('%Y-%m')
+        days = (forecast_dt + relativedelta(months=1) - relativedelta(days=1)).day
+        units = daily_rate * days * seasonal_indices.get(forecast_dt.month, 1.0)
+        forecasts.append({
+            'forecast_period': period,
+            'units_sold': round(units, 2),
+            'sales_amount': round(units * price, 2)
+        })
+    return pd.DataFrame(forecasts)
+
+
 def generate_forecasts(input_data: Dict) -> Dict:
     """Main entry point for forecast generation."""
     try:
@@ -380,10 +409,15 @@ def generate_forecasts(input_data: Dict) -> Dict:
             ),
             'rwlt_monthly_plan': forecast_rwlt_monthly,
             'rwlt_plan': forecast_rwlt_monthly,  # Alias
+            'adgp_rwdr_plan': lambda df, h, si, sp: forecast_adgp_rwdr(
+                df, h, si, sp, config.get('rwdr_half_life_days', 45)
+            ),
         }
         
+        skipped_methods = []
         for method in methods:
             if method not in method_functions:
+                skipped_methods.append(method)
                 continue
             
             forecast_df = method_functions[method](df, horizon, seasonal_indices, start_period)
@@ -393,12 +427,19 @@ def generate_forecasts(input_data: Dict) -> Dict:
                 'forecast_periods': forecast_df.to_dict('records')
             })
         
-        return {
+        result = {
             'success': True,
             'forecasts': results,
             'metadata': metadata,
             'seasonality_indices': seasonal_indices
         }
+        if skipped_methods:
+            result['skipped_methods'] = skipped_methods
+            result['warnings'] = [
+                f"Unsupported forecasting method skipped: {method}"
+                for method in skipped_methods
+            ]
+        return result
     
     except Exception as e:
         return {

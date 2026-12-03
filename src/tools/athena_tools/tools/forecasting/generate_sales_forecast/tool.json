@@ -44,7 +44,7 @@
         "properties": {
           "methods": {
             "type": "array",
-            "description": "Forecasting methods to apply. If empty/not provided, uses rwlt_monthly_plan (default).",
+            "description": "Forecasting methods to apply. If empty/not provided, uses rwlt_monthly_plan (default). rwlt_plan is an alias for rwlt_monthly_plan; unsupported method names are reported in warnings.",
             "items": {
               "type": "string",
               "enum": [

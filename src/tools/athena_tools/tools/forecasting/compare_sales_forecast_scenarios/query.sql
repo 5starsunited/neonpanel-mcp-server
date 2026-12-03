@@ -167,11 +167,11 @@ forecast_rows AS (
     if(sum(coalesce(toFloat64(rows.units_sold), 0.0)) > 0,
       round(sum(coalesce(toFloat64(rows.sales_amount), 0.0)) / sum(coalesce(toFloat64(rows.units_sold), 0.0)), 3),
       CAST(NULL, 'Nullable(Float64)')) AS unit_price,
-    min(rows.currency) AS currency
+    rows.currency AS currency
   FROM forecast_latest_rows AS rows
   GROUP BY rows.company_id, rows.inventory_id, rows.sku, rows.marketplace_key, rows.child_asin,
     rows.parent_asin, rows.asin, rows.product_name, rows.product_family, rows.brand,
-    rows.snapshot_date, rows.series_type, rows.scenario_name, rows.run_updated_at, rows.period
+    rows.snapshot_date, rows.series_type, rows.scenario_name, rows.run_updated_at, rows.period, rows.currency
 ),
 actual_latest_rows AS (
   SELECT
@@ -206,22 +206,26 @@ actual_rows AS (
     if(sum(coalesce(toFloat64(rows.units_sold), 0.0)) > 0,
       round(sum(coalesce(toFloat64(rows.sales_amount), 0.0)) / sum(coalesce(toFloat64(rows.units_sold), 0.0)), 3),
       CAST(NULL, 'Nullable(Float64)')) AS unit_price,
-    min(rows.currency) AS currency
+    rows.currency AS currency
   FROM actual_latest_rows AS rows
   GROUP BY rows.company_id, rows.inventory_id, rows.sku, rows.marketplace_key, rows.child_asin,
     rows.parent_asin, rows.asin, rows.product_name, rows.product_family, rows.brand,
-    rows.snapshot_date, rows.series_type, rows.scenario_name, rows.run_updated_at, rows.period
+    rows.snapshot_date, rows.series_type, rows.scenario_name, rows.run_updated_at, rows.period, rows.currency
 ),
 base_rows AS (
   SELECT * FROM forecast_rows
   UNION ALL
   SELECT * FROM actual_rows
 )
+SELECT *
+FROM (
 SELECT
   rows.company_id, rows.inventory_id, rows.sku, rows.marketplace_key AS marketplace,
   rows.child_asin, rows.parent_asin, rows.asin, rows.product_name, rows.product_family,
   rows.brand, rows.snapshot_date, rows.series_type, rows.scenario_name,
   rows.run_updated_at, rows.period, rows.units_sold, rows.sales_amount, rows.unit_price, rows.currency
 FROM base_rows AS rows
-ORDER BY rows.period ASC, rows.scenario_name ASC, rows.series_type ASC, rows.run_updated_at DESC
+ORDER BY rows.period DESC, rows.scenario_name ASC, rows.series_type ASC, rows.run_updated_at DESC
 LIMIT {{limit_top_n}}
+) AS latest_rows
+ORDER BY latest_rows.period ASC, latest_rows.scenario_name ASC, latest_rows.series_type ASC, latest_rows.run_updated_at DESC

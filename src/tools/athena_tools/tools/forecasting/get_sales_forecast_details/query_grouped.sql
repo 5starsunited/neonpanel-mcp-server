@@ -55,7 +55,7 @@ item_selected_run AS (
 forecast_latest_rows AS (
   SELECT
     f.company_id AS company_id, f.inventory_id AS inventory_id, f.forecast_period AS forecast_period,
-    f.units_sold AS units_sold, f.sales_amount AS sales_amount
+    f.units_sold AS units_sold, f.sales_amount AS sales_amount, f.currency AS currency
   FROM analytics.sales_forecast AS f FINAL
   INNER JOIN item_selected_run AS r
     ON r.company_id = f.company_id AND r.inventory_id = f.inventory_id
@@ -71,18 +71,18 @@ forecast_latest_rows AS (
   ) = 1
 ),
 forecast_item_periods AS (
-  SELECT company_id, inventory_id, forecast_period,
+  SELECT company_id, inventory_id, forecast_period, currency,
     sum(coalesce(toFloat64(units_sold), 0.0)) AS units_sold,
     sum(coalesce(toFloat64(sales_amount), 0.0)) AS sales_amount,
-    row_number() OVER (PARTITION BY company_id, inventory_id ORDER BY forecast_period) AS period_rank,
+    row_number() OVER (PARTITION BY company_id, inventory_id, currency ORDER BY forecast_period) AS period_rank,
     toUInt32({{horizon_months}}) AS horizon_months
   FROM forecast_latest_rows
-  GROUP BY company_id, inventory_id, forecast_period
+  GROUP BY company_id, inventory_id, forecast_period, currency
 ),
 actual_latest_rows AS (
   SELECT
     f.company_id AS company_id, f.inventory_id AS inventory_id, f.forecast_period AS forecast_period,
-    f.units_sold AS units_sold, f.sales_amount AS sales_amount
+    f.units_sold AS units_sold, f.sales_amount AS sales_amount, f.currency AS currency
   FROM analytics.sales_forecast AS f FINAL
   CROSS JOIN params AS p
   WHERE has(p.company_ids, f.company_id) AND f.dataset = 'actual' AND p.include_actuals
@@ -95,17 +95,23 @@ actual_latest_rows AS (
   ) = 1
 ),
 actual_item_periods AS (
-  SELECT company_id, inventory_id, forecast_period,
+  SELECT company_id, inventory_id, forecast_period, currency,
     sum(coalesce(toFloat64(units_sold), 0.0)) AS units_sold,
     sum(coalesce(toFloat64(sales_amount), 0.0)) AS sales_amount
-  FROM actual_latest_rows GROUP BY company_id, inventory_id, forecast_period
+  FROM actual_latest_rows GROUP BY company_id, inventory_id, forecast_period, currency
+),
+item_currencies AS (
+  SELECT company_id, inventory_id, currency FROM forecast_item_periods
+  UNION DISTINCT
+  SELECT company_id, inventory_id, currency FROM actual_item_periods
 ),
 t_base AS (
   SELECT
     toUInt64(pil.company_id) AS company_id, coalesce(nullIf(dim.company_name, ''), pil.company_name) AS company_name,
     toUInt64(pil.inventory_id) AS inventory_id, coalesce(pil.sku, pil.merchant_sku) AS sku,
+    coalesce(ic.currency, 'UNKNOWN') AS currency,
     coalesce(nullIf(dim.market_country_code, ''), pil.country_code) AS country_code,
-    coalesce(nullIf(dim.country, ''), pil.country) AS country,
+    pil.country AS country,
     coalesce(nullIf(dim.child_asin, ''), pil.child_asin) AS child_asin,
     coalesce(nullIf(dim.parent_asin, ''), pil.parent_asin) AS parent_asin,
     coalesce(nullIf(dim.brand, ''), pil.brand) AS brand,
@@ -115,6 +121,7 @@ t_base AS (
   FROM etl.inventory_planning_snapshot AS pil
   CROSS JOIN params AS p CROSS JOIN latest_snapshot AS s
   LEFT JOIN etl.sku_dimensions AS dim ON dim.company_id = toUInt64(pil.company_id) AND dim.inventory_id = toUInt64(pil.inventory_id)
+  LEFT JOIN item_currencies AS ic ON ic.company_id = toUInt64(pil.company_id) AND ic.inventory_id = toUInt64(pil.inventory_id)
   WHERE has(p.company_ids, pil.company_id)
     AND pil.year = s.year AND pil.month = s.month AND pil.day = s.day
     AND (empty(p.skus) OR has(p.skus, coalesce(pil.sku, pil.merchant_sku)) OR has(p.skus_lower, lower(coalesce(pil.sku, pil.merchant_sku))))
@@ -126,7 +133,7 @@ t_base AS (
     AND (empty(p.revenue_abcd_classes) OR has(p.revenue_abcd_classes, pil.revenue_abcd_class))
 ),
 t_grouped AS (
-  SELECT {{group_select_base}},
+  SELECT {{group_select_base}}, t.currency AS currency,
     uniqExact(t.inventory_id) AS inventory_count, uniqExact(t.sku) AS sku_count,
     sum(coalesce(toFloat64(t.sales_last_30_days), 0.0)) AS sales_last_30_days,
     sum(coalesce(toFloat64(t.units_sold_last_30_days), 0.0)) AS units_sold_last_30_days,
@@ -134,26 +141,29 @@ t_grouped AS (
     sum(coalesce(toFloat64(t.units_30d), 0.0)) AS units_30d,
     min(t.snapshot_date) AS snapshot_date, any(p.horizon_months) AS forecast_horizon_months
   FROM t_base AS t CROSS JOIN params AS p
-  GROUP BY {{group_by_clause_base}}
+  GROUP BY {{group_by_clause_base}}, t.currency
 ),
 t_grouped_limited AS (
   SELECT * FROM t_grouped ORDER BY sales_last_30_days DESC, units_sold_last_30_days DESC LIMIT {{limit_top_n}}
 ),
 t_group_plan_periods AS (
-  SELECT {{group_select_base}}, toString(fp.forecast_period) AS period,
+  SELECT {{group_select_base}}, t.currency AS currency, toString(fp.forecast_period) AS period,
     sum(fp.units_sold) AS units_sold, sum(fp.sales_amount) AS sales_amount
   FROM t_base AS t
-  INNER JOIN forecast_item_periods AS fp ON fp.company_id = t.company_id AND fp.inventory_id = t.inventory_id
+  INNER JOIN forecast_item_periods AS fp
+    ON fp.company_id = t.company_id AND fp.inventory_id = t.inventory_id AND fp.currency = t.currency
   WHERE fp.period_rank <= fp.horizon_months
-  GROUP BY {{group_by_clause_base}}, fp.forecast_period
+  GROUP BY {{group_by_clause_base}}, t.currency, fp.forecast_period
 ),
 t_group_actual_periods AS (
-  SELECT {{group_select_base}}, toString(ap.forecast_period) AS period,
+  SELECT {{group_select_base}}, t.currency AS currency, toString(ap.forecast_period) AS period,
     sum(ap.units_sold) AS units_sold, sum(ap.sales_amount) AS sales_amount
   FROM t_base AS t
-  INNER JOIN actual_item_periods AS ap ON ap.company_id = t.company_id AND ap.inventory_id = t.inventory_id
-  GROUP BY {{group_by_clause_base}}, ap.forecast_period
+  INNER JOIN actual_item_periods AS ap
+    ON ap.company_id = t.company_id AND ap.inventory_id = t.inventory_id AND ap.currency = t.currency
+  GROUP BY {{group_by_clause_base}}, t.currency, ap.forecast_period
 )
+SELECT * FROM (
 SELECT g.*, 'forecast' AS series_type, pe.period,
   toInt64(round(pe.units_sold, 0)) AS units_sold, round(pe.sales_amount, 2) AS sales_amount,
   if(pe.units_sold > 0, round(pe.sales_amount / pe.units_sold, 3), CAST(NULL, 'Nullable(Float64)')) AS unit_price
@@ -173,4 +183,8 @@ SELECT g.*, CAST(NULL, 'Nullable(String)') AS series_type, CAST(NULL, 'Nullable(
   CAST(NULL, 'Nullable(Float64)') AS unit_price
 FROM t_grouped_limited AS g CROSS JOIN params AS p
 WHERE NOT p.include_plan_series AND NOT p.include_actuals
-ORDER BY company_id, company_name, series_type, period
+ORDER BY period DESC, company_id, company_name, series_type, currency
+LIMIT {{limit_top_n}}
+) AS latest_rows
+ORDER BY latest_rows.period ASC, latest_rows.company_id, latest_rows.company_name,
+  latest_rows.series_type, latest_rows.currency

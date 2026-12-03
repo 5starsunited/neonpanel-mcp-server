@@ -53,7 +53,7 @@
               "group_by": {
                 "type": "array",
                 "items": { "type": "string", "enum": ["company", "brand", "marketplace", "product_family", "parent_asin", "asin"] },
-                "description": "Dimensions to group by. Returns one row per unique combination. company_id is always included for authorization. Example: [\"brand\",\"marketplace\"]."
+                "description": "Dimensions to group by. Aggregated forecast/actual rows are also split by currency. company_id is always included for authorization. Example: [\"brand\",\"marketplace\"]."
               }
             },
             "additionalProperties": false

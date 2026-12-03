@@ -202,8 +202,8 @@ function buildGroupTemplateVars(dims: DimColumn[]): Record<string, string> {
     group_by_clause_base: dims.map((d) => d.baseExpr).join(', '),
     group_select_raw: dims.map((d) => d.alias).join(', '),
     group_by_clause_raw: dims.map((d) => d.alias).join(', '),
-    group_plan_join_condition: dims.map((d) => `pe.${d.alias} = g.${d.alias}`).join(' AND '),
-    group_actuals_join_condition: dims.map((d) => `ae.${d.alias} = g.${d.alias}`).join(' AND '),
+    group_plan_join_condition: [...dims.map((d) => `pe.${d.alias} = g.${d.alias}`), 'pe.currency = g.currency'].join(' AND '),
+    group_actuals_join_condition: [...dims.map((d) => `ae.${d.alias} = g.${d.alias}`), 'ae.currency = g.currency'].join(' AND '),
   };
 }
 
