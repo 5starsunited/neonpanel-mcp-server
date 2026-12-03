@@ -292,7 +292,7 @@ export function registerForecastingWriteSalesForecastTool(registry: ToolRegistry
         const details = isAppError(error) ? { code: error.code, details: error.details } : undefined;
         return {
           dry_run: true,
-          accepted: parsed.writes.length,
+          accepted: 0,
           written: 0,
           items: [],
           meta: { warnings, error: { message, ...(details ? { details } : {}) } },
@@ -319,7 +319,7 @@ export function registerForecastingWriteSalesForecastTool(registry: ToolRegistry
         };
       });
       const invalidRows = items.filter((item) => item.status === 'error');
-      const accepted = parsed.writes.length;
+      const accepted = items.length - invalidRows.length;
       if (invalidRows.length > 0) {
         warnings.push(`Refusing to write: ${invalidRows.length} row(s) failed validation.`);
         return { dry_run: true, accepted, written: 0, items, meta: { warnings } };

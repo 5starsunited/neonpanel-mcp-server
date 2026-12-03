@@ -12,7 +12,7 @@
       },
       "author": {
         "type": "object",
-        "description": "Who/what is making this change (for audit). If type='ai', name MUST be provided (ask the user for their name or team).",
+        "description": "Who/what is making this change. Only author.name (as author_name) is persisted; type and id are not. If type='ai', name MUST be provided.",
         "properties": {
           "type": {
             "type": "string",
@@ -40,7 +40,7 @@
       "reason": {
         "type": "string",
         "minLength": 10,
-        "description": "Human-readable reason for the adjustment (stored for audit). Be specific (minimum 10 characters)."
+        "description": "Human-readable reason for the adjustment. Required for request context but not currently persisted in the forecast table. Be specific (minimum 10 characters)."
       },
       "dry_run": {
         "type": "boolean",
@@ -58,7 +58,7 @@
       },
       "idempotency_key": {
         "type": "string",
-        "description": "Optional idempotency key to prevent duplicate writes on retries."
+        "description": "Accepted for compatibility only; not currently persisted or used to deduplicate writes."
       },
       "debug_sql": {
         "type": "boolean",
@@ -128,7 +128,7 @@
             },
             "note": {
               "type": "string",
-              "description": "Optional per-write note (e.g., promo, stockout, seasonality adjustment)."
+              "description": "Optional per-write note (e.g., promo, stockout, seasonality adjustment); not currently persisted."
             }
           },
           "required": [
@@ -172,7 +172,7 @@
       },
       "accepted": {
         "type": "integer",
-        "description": "Count of writes accepted for processing."
+        "description": "Count of rows that passed inventory validation. If any row fails, the whole batch is rejected and written remains 0."
       },
       "written": {
         "type": "integer",

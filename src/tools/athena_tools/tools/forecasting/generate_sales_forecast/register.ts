@@ -16,10 +16,13 @@ const inputSchema = z.object({
     horizon_months: z.number().int().min(1).max(24).optional(),
     start_period: z.string().optional(),
     seasonality_pattern: z.string().optional(),
-    availability_growth_annual: z.number().optional()
+    availability_growth_annual: z.number().optional(),
+    rwdr_half_life_days: z.number().min(7).max(180).optional()
   }).optional(),
   item_metadata: z.object({
     sku: z.string().optional(),
+    asin: z.string().optional(),
+    product_name: z.string().optional(),
     currency: z.string().optional(),
     marketplace: z.string().optional()
   }).optional()

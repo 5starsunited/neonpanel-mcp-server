@@ -81,19 +81,19 @@ forecast_item_periods AS (
   SELECT
     rows.company_id, rows.inventory_id, max(rows.run_calc_period) AS run_calc_period,
     max(rows.run_updated_at) AS run_updated_at, max(rows.dataset) AS dataset,
-    max(rows.scenario_uuid) AS selected_scenario_uuid, max(rows.currency) AS currency,
+    max(rows.scenario_uuid) AS selected_scenario_uuid, rows.currency AS currency,
     max(rows.amazon_marketplace_id) AS marketplace_id, max(rows.sku) AS sku,
     rows.forecast_period,
     sum(coalesce(toFloat64(rows.units_sold), 0.0)) AS units_sold,
     sum(coalesce(toFloat64(rows.sales_amount), 0.0)) AS sales_amount
   FROM forecast_latest_rows AS rows
-  GROUP BY rows.company_id, rows.inventory_id, rows.forecast_period
+  GROUP BY rows.company_id, rows.inventory_id, rows.forecast_period, rows.currency
 ),
 forecast_item_plan AS (
   SELECT
     periods.company_id, periods.inventory_id, max(periods.run_calc_period) AS run_calc_period,
     max(periods.run_updated_at) AS run_updated_at, max(periods.dataset) AS dataset,
-    max(periods.selected_scenario_uuid) AS scenario_uuid, max(periods.currency) AS currency,
+    max(periods.selected_scenario_uuid) AS scenario_uuid, periods.currency AS currency,
     max(periods.marketplace_id) AS marketplace_id, max(periods.sku) AS sku,
     arraySlice(
       arraySort(x -> x.1, groupArray((toString(periods.forecast_period), periods.units_sold, periods.sales_amount, coalesce(periods.currency, '')))),
@@ -101,7 +101,7 @@ forecast_item_plan AS (
     ) AS forecast_plan
   FROM forecast_item_periods AS periods
   CROSS JOIN params AS p
-  GROUP BY periods.company_id, periods.inventory_id
+  GROUP BY periods.company_id, periods.inventory_id, periods.currency
 ),
 actual_latest_rows AS (
   SELECT
@@ -119,12 +119,17 @@ actual_latest_rows AS (
   ) = 1
 ),
 actual_item_series AS (
-  SELECT company_id, inventory_id,
+  SELECT company_id, inventory_id, currency,
     arraySort(x -> x.1, groupArray((
       toString(forecast_period), coalesce(toFloat64(units_sold), 0.0), coalesce(toFloat64(sales_amount), 0.0)
     ))) AS actual_series
   FROM actual_latest_rows
-  GROUP BY company_id, inventory_id
+  GROUP BY company_id, inventory_id, currency
+),
+item_currencies AS (
+  SELECT company_id, inventory_id, currency FROM forecast_item_plan
+  UNION DISTINCT
+  SELECT company_id, inventory_id, currency FROM actual_item_series
 ),
 t_base AS (
   SELECT
@@ -133,7 +138,8 @@ t_base AS (
     coalesce(nullIf(dim.company_short_name, ''), pil.company_short_name) AS company_short_name,
     coalesce(nullIf(dim.company, ''), pil.company_uuid) AS company_uuid,
     toUInt64(pil.inventory_id) AS inventory_id, coalesce(pil.sku, pil.merchant_sku, fp.sku) AS sku,
-    coalesce(nullIf(dim.country, ''), pil.country) AS country,
+    coalesce(ic.currency, 'UNKNOWN') AS currency,
+    pil.country AS country,
     coalesce(nullIf(dim.market_country_code, ''), pil.country_code) AS country_code,
     coalesce(nullIf(dim.child_asin, ''), pil.child_asin) AS child_asin,
     coalesce(nullIf(dim.parent_asin, ''), pil.parent_asin) AS parent_asin,
@@ -155,8 +161,11 @@ t_base AS (
   FROM etl.inventory_planning_snapshot AS pil
   CROSS JOIN params AS p
   CROSS JOIN latest_snapshot AS s
-  LEFT JOIN forecast_item_plan AS fp ON fp.company_id = toUInt64(pil.company_id) AND fp.inventory_id = toUInt64(pil.inventory_id)
-  LEFT JOIN actual_item_series AS ap ON ap.company_id = toUInt64(pil.company_id) AND ap.inventory_id = toUInt64(pil.inventory_id)
+  LEFT JOIN item_currencies AS ic ON ic.company_id = toUInt64(pil.company_id) AND ic.inventory_id = toUInt64(pil.inventory_id)
+  LEFT JOIN forecast_item_plan AS fp
+    ON fp.company_id = toUInt64(pil.company_id) AND fp.inventory_id = toUInt64(pil.inventory_id) AND fp.currency = ic.currency
+  LEFT JOIN actual_item_series AS ap
+    ON ap.company_id = toUInt64(pil.company_id) AND ap.inventory_id = toUInt64(pil.inventory_id) AND ap.currency = ic.currency
   LEFT JOIN etl.sku_dimensions AS dim ON dim.company_id = toUInt64(pil.company_id) AND dim.inventory_id = toUInt64(pil.inventory_id)
   WHERE has(p.company_ids, pil.company_id)
     AND pil.year = s.year AND pil.month = s.month AND pil.day = s.day
