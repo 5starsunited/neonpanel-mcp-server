@@ -64,6 +64,13 @@ export interface ToolDefinition<TSchema extends z.ZodTypeAny = z.ZodTypeAny> {
    */
   specJson?: ToolSpecJson;
   execute: (args: z.infer<TSchema>, context: ToolExecutionContext) => Promise<unknown>;
+  /**
+   * Optional: the text content block for tools/call. By default the whole result is
+   * serialized as JSON text next to structuredContent. Tools whose results carry bulk
+   * binary data (e.g. base64 images meant for pages) return a short summary here so
+   * the bytes are not sent twice and never land in a chat transcript.
+   */
+  toText?: (result: unknown) => string;
 }
 
 export interface ToolListEntry {
