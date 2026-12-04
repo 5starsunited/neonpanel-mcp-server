@@ -11,6 +11,7 @@ import { registerSupplyChainListFbaReplenishmentCandidatesTool } from './tools/s
 import { registerSupplyChainListPoPlacementCandidatesTool } from './tools/supply_chain/list_po_placement_candidates/register';
 import { registerSupplyChainListStockReplenishmentRiskItemsTool } from './tools/supply_chain/list_stock_replenishment_risk_items/register';
 import { registerShipmentArrivalOracle } from './tools/supply_chain/shipment_arrival_oracle/register';
+import { registerSupplyChainAnalyzeFbaInventoryLedgerTool } from './tools/supply_chain/analyze_fba_inventory_ledger/register';
 import { registerSupplyChainWriteInventoryPlanningParametersTool } from './tools/supply_chain/write_inventory_planning_parameters/register';
 import { registerSupplyChainWriteCompanyPlanningDefaultsTool } from './tools/supply_chain/write_company_planning_defaults/register';
 import { registerSupplyChainListBomPlanningItemsTool } from './tools/supply_chain/list_bom_planning_items/register';
@@ -68,7 +69,6 @@ import { registerFinancialsAnalyzeAmazonStatementTool } from './tools/financials
 import { registerFinancialsAnalyzeFinancialTransactionsTool } from './tools/financials/analyze_financial_transactions/register';
 import { registerFinancialsListFinancialTransactionServicesTool } from './tools/financials/list_financial_transaction_services/register';
 import { registerFinancialsListFinancialTransactionClassMapTool } from './tools/financials/list_financial_transaction_class_map/register';
-import { registerFinancialsListFinancialTransactionTransfersTool } from './tools/financials/list_financial_transaction_transfers/register';
 import { registerFinancialsClassifyAmazonStatementTransactionsTool } from './tools/financials/classify_amazon_statement_transactions/register';
 import { registerFinancialsSaveAmazonStatementReconciliationResultTool } from './tools/financials/save_amazon_statement_reconciliation_result/register';
 import { registerFinancialsListAmazonStatementReconciliationResultsTool } from './tools/financials/list_amazon_statement_reconciliation_results/register';
@@ -79,6 +79,7 @@ import { registerShopifyListInventoryBalancesTool } from './tools/shopify/list_s
 import { registerShopifyListOrdersTool } from './tools/shopify/list_shopify_orders/register';
 import { registerAccountLookupAsinCatalogTool } from './tools/account/lookup_asin_catalog/register';
 import { registerCatalogGetProductThumbnailsTool } from './tools/catalog/get_product_thumbnails/register';
+import { registerDeliveryMonitorTools } from './tools/delivery_monitor';
 
 export function registerAthenaTools(registry: ToolRegistry) {
   // Keep this list small and explicit to control ordering in tools/list.
@@ -96,6 +97,7 @@ export function registerAthenaTools(registry: ToolRegistry) {
   registerSupplyChainListStockReplenishmentRiskItemsTool(registry);
   registerSupplyChainAnalyzeSalesVelocityTool(registry);
   registerShipmentArrivalOracle(registry);
+  registerSupplyChainAnalyzeFbaInventoryLedgerTool(registry);
   registerSupplyChainInspectInventorySkuSnapshotTool(registry);
   registerSupplyChainListProductLogisticsParametersTool(registry);
   registerSupplyChainListBomPlanningItemsTool(registry);
@@ -125,6 +127,7 @@ export function registerAthenaTools(registry: ToolRegistry) {
   registerBrandAnalyticsClusterSearchTermsTool(registry);
   registerBrandAnalyticsCreateUserIntentClusterTool(registry);
   registerBrandAnalyticsListUserIntentClustersTool(registry);
+  registerDeliveryMonitorTools(registry);
   registerCogsAnalyzeFifoCogsTool(registry);
   registerCogsListFifoTransactionsTool(registry);
   registerCogsListLostBatchesTool(registry);
@@ -146,7 +149,6 @@ export function registerAthenaTools(registry: ToolRegistry) {
   registerFinancialsAnalyzeFinancialTransactionsTool(registry);
   registerFinancialsListFinancialTransactionServicesTool(registry);
   registerFinancialsListFinancialTransactionClassMapTool(registry);
-  registerFinancialsListFinancialTransactionTransfersTool(registry);
   registerFinancialsClassifyAmazonStatementTransactionsTool(registry);
   registerFinancialsSaveAmazonStatementReconciliationResultTool(registry);
   registerFinancialsListAmazonStatementReconciliationResultsTool(registry);

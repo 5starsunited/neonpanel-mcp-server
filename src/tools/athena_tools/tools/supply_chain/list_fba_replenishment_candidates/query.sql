@@ -115,12 +115,33 @@ snapshot_rows AS (
     pil.product_name AS product_name,
     pil.recommended_replenishment_qty AS recommended_by_amazon_replenishment_quantity,
     coalesce(pil.fba_shipments_json, '[]') AS fba_shipments_json,
+    -- Units on open FBA inbound shipments (shipped minus received). The JSON sum is a
+    -- fallback for rows where the snapshot column is missing.
+    toInt64(coalesce(
+      pil.fba_quantity_in_transit,
+      arraySum(arrayMap(x -> toInt64OrZero(JSONExtractString(x, 'qty')),
+        JSONExtractArrayRaw(coalesce(pil.fba_shipments_json, '[]')))),
+      0
+    )) AS fba_inbound_units,
+    -- Revenue class comes from the snapshot (etl.sku_classification_last30_by_marketplace):
+    -- each item's own share of the company's 30-day marketplace revenue against the
+    -- company's thresholds (defaults A >= 10%, B >= 3%, C >= 0.5%, else D). The tool used
+    -- to compute its own cumulative 80/95/99% class over the filtered rows, which disagreed
+    -- with every other tool.
+    pil.revenue_abcd_class AS snapshot_revenue_abcd_class,
+    pil.revenue_abcd_class_description AS snapshot_revenue_abcd_class_description,
+    pil.pareto_abc_class AS snapshot_pareto_abc_class,
     coalesce(toFloat64(pil.sales_last_30_days), 0.0) AS revenue_30d,
     coalesce(toFloat64(pil.daily_unit_sales_target), 0.0) AS target_units_per_day,
     coalesce(toFloat64(pil.avg_units_30d), 0.0) AS avg_units_30d,
     coalesce(toFloat64(pil.avg_units_7d), 0.0) AS avg_units_7d,
     coalesce(toFloat64(pil.avg_units_3d), 0.0) AS avg_units_3d,
     coalesce(toFloat64(pil.units_sold_last_30_days), 0.0) AS units_sold_last_30_days,
+    -- On hand at FBA (same as the stock risk tool's current_fba_stock) plus Amazon's own
+    -- inbound count. Coverage uses both (inventory position); fba_on_hand reports on hand only.
+    coalesce(toFloat64(pil.available), 0.0) + coalesce(toFloat64(pil.fc_transfer), 0.0)
+      + coalesce(toFloat64(pil.fc_processing), 0.0) AS fba_on_hand_units,
+    coalesce(toFloat64(pil.inbound), 0.0) AS fba_amazon_inbound_units,
     coalesce(toFloat64(pil.inbound), 0.0) + coalesce(toFloat64(pil.available), 0.0)
       + coalesce(toFloat64(pil.fc_transfer), 0.0) + coalesce(toFloat64(pil.fc_processing), 0.0)
       AS total_fba_available_units,
@@ -205,11 +226,17 @@ t_velocity AS (
     windowed.product_name AS product_name,
     windowed.recommended_by_amazon_replenishment_quantity AS recommended_by_amazon_replenishment_quantity,
     windowed.fba_shipments_json AS fba_shipments_json,
+    windowed.fba_inbound_units AS fba_inbound_units,
+    windowed.snapshot_revenue_abcd_class AS snapshot_revenue_abcd_class,
+    windowed.snapshot_revenue_abcd_class_description AS snapshot_revenue_abcd_class_description,
+    windowed.snapshot_pareto_abc_class AS snapshot_pareto_abc_class,
     windowed.revenue_30d AS revenue_30d,
     windowed.target_units_per_day AS target_units_per_day,
     windowed.current_units_per_day AS current_units_per_day,
     windowed.plan_monthly_units AS plan_monthly_units,
     ifNotFinite(toFloat64(windowed.total_fba_available_units), 0.0) AS total_fba_available_units,
+    windowed.fba_on_hand_units AS fba_on_hand_units,
+    windowed.fba_amazon_inbound_units AS fba_amazon_inbound_units,
     windowed.target_coverage_days AS target_coverage_days,
     windowed.selected_sales_velocity AS selected_sales_velocity,
     windowed.planned_arrival_month_index AS planned_arrival_month_index,
@@ -229,45 +256,15 @@ t_velocity AS (
 t_classed AS (
   SELECT
     velocity.*,
-    CASE
-      WHEN sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code) <= 0 THEN 'D'
-      WHEN sum(velocity.revenue_30d) OVER (
-        PARTITION BY velocity.company_id, velocity.country_code ORDER BY velocity.revenue_30d DESC
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-      ) / nullIf(sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code), 0) <= 0.80 THEN 'A'
-      WHEN sum(velocity.revenue_30d) OVER (
-        PARTITION BY velocity.company_id, velocity.country_code ORDER BY velocity.revenue_30d DESC
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-      ) / nullIf(sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code), 0) <= 0.95 THEN 'B'
-      WHEN sum(velocity.revenue_30d) OVER (
-        PARTITION BY velocity.company_id, velocity.country_code ORDER BY velocity.revenue_30d DESC
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-      ) / nullIf(sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code), 0) <= 0.99 THEN 'C'
-      ELSE 'D'
-    END AS revenue_abcd_class,
-    CASE
-      WHEN sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code) <= 0 THEN 'C'
-      WHEN sum(velocity.revenue_30d) OVER (
-        PARTITION BY velocity.company_id, velocity.country_code ORDER BY velocity.revenue_30d DESC
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-      ) / nullIf(sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code), 0) <= 0.80 THEN 'A'
-      WHEN sum(velocity.revenue_30d) OVER (
-        PARTITION BY velocity.company_id, velocity.country_code ORDER BY velocity.revenue_30d DESC
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-      ) / nullIf(sum(velocity.revenue_30d) OVER (PARTITION BY velocity.company_id, velocity.country_code), 0) <= 0.95 THEN 'B'
-      ELSE 'C'
-    END AS pareto_abc_class
+    -- NULL when the snapshot has not classified the item (no Amazon restock row)
+    velocity.snapshot_revenue_abcd_class AS revenue_abcd_class,
+    velocity.snapshot_pareto_abc_class AS pareto_abc_class
   FROM t_velocity AS velocity
 )
 SELECT
   t.company_id AS company_id,
   t.revenue_abcd_class AS revenue_abcd_class,
-  CASE t.revenue_abcd_class
-    WHEN 'A' THEN 'Top 80% of 30d revenue (cumulative)'
-    WHEN 'B' THEN 'Next 15% of 30d revenue (80%-95% cumulative)'
-    WHEN 'C' THEN 'Next 4% of 30d revenue (95%-99% cumulative)'
-    ELSE 'Remaining / no revenue (bottom 1%+ or zero)'
-  END AS revenue_abcd_class_description,
+  coalesce(t.snapshot_revenue_abcd_class_description, 'Unclassified') AS revenue_abcd_class_description,
   t.pareto_abc_class AS pareto_abc_class,
   t.child_asin AS child_asin,
   t.parent_asin AS parent_asin,
@@ -297,18 +294,23 @@ SELECT
     toInt64OrNull(toString(round(t.total_fba_available_units / nullIf(t.sales_velocity, 0.0))))
       - toInt64(t.target_coverage_days))), NULL)
     AS shipment_due_date,
-  toInt64(t.total_fba_available_units) AS fba_on_hand,
-  CAST(NULL, 'Nullable(Int64)') AS fba_inbound,
+  toInt64(t.fba_on_hand_units) AS fba_on_hand,
+  toInt64(t.fba_amazon_inbound_units) AS fba_amazon_inbound,
+  toInt64(t.total_fba_available_units) AS fba_inventory_position,
+  t.fba_inbound_units AS fba_inbound,
   if(t.sales_velocity > 0, greatest(toInt64(0), toInt64(ceil(
     toFloat64(t.target_coverage_days) * t.sales_velocity - t.total_fba_available_units))), toInt64(0))
     AS recommended_ship_units,
   toInt64(t.recommended_by_amazon_replenishment_quantity)
     AS recommended_by_amazon_replenishment_quantity,
+  -- critical: below target coverage now (units to ship); high: falls below it within
+  -- stockout_threshold_days; low: covered beyond that, or not selling.
   CASE
     WHEN t.sales_velocity <= 0 THEN 'low'
+    WHEN toFloat64(t.target_coverage_days) * t.sales_velocity - t.total_fba_available_units > 0 THEN 'critical'
     WHEN toInt64OrNull(toString(round(t.total_fba_available_units / nullIf(t.sales_velocity, 0.0))))
-      - toInt64(t.target_coverage_days) <= toInt64({{stockout_threshold_days}}) THEN 'critical'
-    ELSE 'high'
+      - toInt64(t.target_coverage_days) <= toInt64({{stockout_threshold_days}}) THEN 'high'
+    ELSE 'low'
   END AS priority,
   'Based on buffer coverage: days_of_supply vs lead time, safety stock, and shipment cadence.' AS reason
 FROM t_classed AS t

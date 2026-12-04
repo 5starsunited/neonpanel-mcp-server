@@ -70,7 +70,7 @@
             "D"
           ]
         },
-        "description": "Filter by revenue class (A=top 20%, B=next 30%, C=next 30%, D=tail 20%)."
+        "description": "Revenue class from the inventory planning snapshot: each item's own share of the company's 30-day revenue in its marketplace, against the company's forecasting settings (defaults: A >= 10%, B >= 3%, C >= 0.5%, otherwise D; labels A - Strategic, B - Valuable, C - Visible, D - Invisible). Same class as the other supply chain tools. Items the snapshot has not classified are excluded when this filter is set."
       },
       "tags": {
         "type": "array",
@@ -80,7 +80,7 @@
       },
       "sort": {
         "type": "object",
-        "description": "Sort by any output field. Default: stockout_risk_tier asc.",
+        "description": "Sort by an output field: stockout_risk_tier, supply_buffer_risk_tier (by severity, high first when asc), sku, country_code, child_asin, brand, product_family, revenue_abcd_class, current_fba_stock, warehouse_stock, total_available_stock, sales_velocity_30d, sales_velocity_7d, sales_velocity_3d, weighted_velocity, inbound_units, inbound_shipment_count, inbound_overdue_units, inbound_p50_days, inbound_p80_days, inbound_p95_days, days_of_supply_p50, days_of_supply_p80, days_of_supply_p95. Default: stockout_risk_tier asc, then supply_buffer_risk_tier, then days_of_supply_p80. An unknown field falls back to the default and adds a warning.",
         "properties": {
           "field": {
             "type": "string",
@@ -316,21 +316,21 @@
                 "number",
                 "null"
               ],
-              "description": "p50 likelihood (days) for inbound shipments to arrive (after p80_arrival_buffer_days applied)."
+              "description": "p50 scenario: days until half of the timed inbound units arrive (units-weighted median of lane lead time minus days since shipped), less p80_arrival_buffer_days. Shipments already past their p95 lead time are overdue and left out of timing (see inbound_overdue_units); 0 when only overdue shipments remain. Null when nothing inbound has a lead time."
             },
             "inbound_p80_days": {
               "type": [
                 "number",
                 "null"
               ],
-              "description": "p80 likelihood (days) for inbound shipments to arrive (after p80_arrival_buffer_days applied)."
+              "description": "p80 scenario: days until half of the timed inbound units arrive (units-weighted median of lane lead time minus days since shipped), less p80_arrival_buffer_days. Shipments already past their p95 lead time are overdue and left out of timing (see inbound_overdue_units); 0 when only overdue shipments remain. Null when nothing inbound has a lead time."
             },
             "inbound_p95_days": {
               "type": [
                 "number",
                 "null"
               ],
-              "description": "p95 likelihood (days) for inbound shipments to arrive (after p80_arrival_buffer_days applied)."
+              "description": "p95 scenario: days until half of the timed inbound units arrive (units-weighted median of lane lead time minus days since shipped), less p80_arrival_buffer_days. Shipments already past their p95 lead time are overdue and left out of timing (see inbound_overdue_units); 0 when only overdue shipments remain. Null when nothing inbound has a lead time."
             },
             "inbound_shipment_count": {
               "type": [
@@ -338,6 +338,13 @@
                 "null"
               ],
               "description": "Number of active inbound shipments."
+            },
+            "inbound_overdue_units": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "Inbound units on shipments already older than their p95 lane lead time. Counted in inbound_units, left out of inbound_pXX_days timing. Check them with supply_chain_shipment_arrival_oracle (signal Overdue)."
             },
             "days_of_supply_p50": {
               "type": [

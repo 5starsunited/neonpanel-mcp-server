@@ -45,6 +45,13 @@ export class NeonpanelMcpStack extends cdk.Stack {
       'ClickhouseSecret',
       'neonpanel-mcp/clickhouse',
     );
+    // DataForSEO credentials for delivery_monitor_run_check (keys `login`, `password`).
+    // Same secret the clickhouse_etl delivery monitor worker uses.
+    const dataforseoSecret = secretsmanager.Secret.fromSecretNameV2(
+      this,
+      'DataForSeoSecret',
+      'delivery-monitor/dataforseo',
+    );
 
     // Product thumbnail cache for catalog_get_product_thumbnails. Keys are
     // thumbs/{sha1(image_url)}/{size}.jpg: a changed image URL is a new key, so nothing
@@ -101,6 +108,8 @@ export class NeonpanelMcpStack extends cdk.Stack {
         },
         secrets: {
           CLICKHOUSE_PASSWORD: ecs.Secret.fromSecretsManager(clickhouseSecret, 'password'),
+          DATAFORSEO_LOGIN: ecs.Secret.fromSecretsManager(dataforseoSecret, 'login'),
+          DATAFORSEO_PASSWORD: ecs.Secret.fromSecretsManager(dataforseoSecret, 'password'),
         },
         logDriver: ecs.LogDrivers.awsLogs({ streamPrefix: 'neonpanel-mcp', logGroup }),
       },

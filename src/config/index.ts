@@ -78,6 +78,12 @@ const RawConfigSchema = z.object({
   // still works, caching thumbnails in process memory only.
   THUMBNAIL_BUCKET: z.string().optional(),
   THUMBNAIL_MEMORY_CACHE_ITEMS: z.coerce.number().int().min(0).default(5000),
+
+  // DataForSEO (optional; only delivery_monitor_run_check posts tasks from the MCP).
+  // Injected from Secrets Manager delivery-monitor/dataforseo (keys login, password).
+  DATAFORSEO_LOGIN: z.string().optional(),
+  DATAFORSEO_PASSWORD: z.string().optional(),
+  DATAFORSEO_BASE_URL: z.string().default('https://api.dataforseo.com'),
 });
 
 export type AppConfig = ReturnType<typeof buildConfig>;
@@ -152,6 +158,11 @@ function buildConfig() {
     thumbnails: {
       bucket: parsed.THUMBNAIL_BUCKET,
       memoryCacheItems: parsed.THUMBNAIL_MEMORY_CACHE_ITEMS,
+    },
+    dataforseo: {
+      login: parsed.DATAFORSEO_LOGIN,
+      password: parsed.DATAFORSEO_PASSWORD,
+      baseUrl: parsed.DATAFORSEO_BASE_URL,
     },
   } as const;
 }
