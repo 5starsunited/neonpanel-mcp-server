@@ -6,6 +6,7 @@ import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { Platform } from 'aws-cdk-lib/aws-ecr-assets';
 import { Construct } from 'constructs';
@@ -52,6 +53,17 @@ export class NeonpanelMcpStack extends cdk.Stack {
       'delivery-monitor/dataforseo',
     );
 
+    // Product thumbnail cache for catalog_get_product_thumbnails. Keys are
+    // thumbs/{sha1(image_url)}/{size}.jpg: a changed image URL is a new key, so nothing
+    // is ever invalidated. Objects expire after a year; a miss just re-makes them.
+    const thumbnailBucket = new s3.Bucket(this, 'ProductThumbnailBucket', {
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      enforceSSL: true,
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+      lifecycleRules: [{ prefix: 'thumbs/', expiration: cdk.Duration.days(365) }],
+    });
+
     const service = new ecsPatterns.ApplicationLoadBalancedFargateService(this, 'NeonpanelMcpService', {
       cluster,
       cpu: 512,
@@ -91,6 +103,7 @@ export class NeonpanelMcpStack extends cdk.Stack {
           CLICKHOUSE_URL: 'https://ixux5u39tf.us-east-1.vpce.aws.clickhouse.cloud:8443',
           CLICKHOUSE_USER: 'bi_service',
           CLICKHOUSE_DATABASE: 'staging',
+          THUMBNAIL_BUCKET: thumbnailBucket.bucketName,
           BUILD_VERSION: 'v3.2.0' // Canonical ClickHouse financial transaction analysis
         },
         secrets: {
@@ -117,6 +130,8 @@ export class NeonpanelMcpStack extends cdk.Stack {
         resources: ['arn:aws:iam::451729026804:role/NeonpanelMcpAthenaReadRole'],
       }),
     );
+
+    thumbnailBucket.grantReadWrite(service.taskDefinition.taskRole, 'thumbs/*');
 
     // Using existing issued certificate for mcp.neonasphera.com
 

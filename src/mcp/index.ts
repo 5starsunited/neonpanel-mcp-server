@@ -359,7 +359,7 @@ export function createRpcDispatcher(options: RpcFactoryOptions = {}): RpcDispatc
         const structuredContent = coerceToSchema(rawStructured, outputSchema) as Record<string, unknown>;
 
         const result: McpToolCallResult = {
-          content: [{ type: 'text', text: toText(toolResult) }],
+          content: [{ type: 'text', text: tool.toText ? tool.toText(toolResult) : toText(toolResult) }],
           structuredContent,
         };
 

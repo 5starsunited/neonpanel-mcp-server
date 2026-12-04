@@ -74,6 +74,11 @@ const RawConfigSchema = z.object({
   CLICKHOUSE_PASSWORD: z.string().optional(),
   CLICKHOUSE_DATABASE: z.string().default('staging'),
 
+  // Product thumbnails (catalog_get_product_thumbnails). Without a bucket the tool
+  // still works, caching thumbnails in process memory only.
+  THUMBNAIL_BUCKET: z.string().optional(),
+  THUMBNAIL_MEMORY_CACHE_ITEMS: z.coerce.number().int().min(0).default(5000),
+
   // DataForSEO (optional; only delivery_monitor_run_check posts tasks from the MCP).
   // Injected from Secrets Manager delivery-monitor/dataforseo (keys login, password).
   DATAFORSEO_LOGIN: z.string().optional(),
@@ -149,6 +154,10 @@ function buildConfig() {
       user: parsed.CLICKHOUSE_USER,
       password: parsed.CLICKHOUSE_PASSWORD,
       database: parsed.CLICKHOUSE_DATABASE,
+    },
+    thumbnails: {
+      bucket: parsed.THUMBNAIL_BUCKET,
+      memoryCacheItems: parsed.THUMBNAIL_MEMORY_CACHE_ITEMS,
     },
     dataforseo: {
       login: parsed.DATAFORSEO_LOGIN,

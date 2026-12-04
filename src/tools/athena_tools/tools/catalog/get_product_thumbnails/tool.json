@@ -1,0 +1,86 @@
+{
+  "name": "catalog_get_product_thumbnails",
+  "description": "For pages and apps, not for chat: returns small product thumbnails as base64 JPEG bytes (render as data:image/jpeg;base64,... URIs) for artifact pages whose content security policy blocks remote images. Do not call this to answer a chat question: images cost tokens there and add nothing; use item_icon_url / asin_img_path from other tools instead.\n\nInput: company_id plus 1-50 items, each {asin, marketplace} or {inventory_id}. Images come from NeonPanel's product image (the same source as asin_img_path), looked up only inside that company. Thumbnails are fitted inside size x size px on white (48, 96 or 160; default 96), about 2-5 KB each, and cached server-side.\n\nOutput: items[] in input order, each with key, status (ok | not_found | error), source (neonpanel = made now, cache), mime, data (base64, only when ok), image_url, updated_at. One missing image never fails the call. The whole call fails with forbidden (no access to company_id) or invalid_input.",
+  "isConsequential": false,
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "company_id": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Company whose catalog the items belong to. Must be a company the caller can access."
+      },
+      "items": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 50,
+        "description": "Products to thumbnail, each {asin, marketplace} or {inventory_id}.",
+        "items": {
+          "type": "object",
+          "properties": {
+            "asin": {
+              "type": "string",
+              "description": "Child ASIN (10 characters)."
+            },
+            "marketplace": {
+              "type": "string",
+              "description": "Two-letter country code, e.g. US, UK, DE. Recommended: the main image can differ by marketplace. If the ASIN has no image there, another marketplace's image is used."
+            },
+            "inventory_id": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "NeonPanel inventory item id (instead of asin)."
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "size": {
+        "type": "integer",
+        "enum": [48, 96, 160],
+        "default": 96,
+        "description": "Thumbnail edge in px."
+      }
+    },
+    "required": ["company_id", "items"],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "company_id": { "type": "integer" },
+      "size": { "type": "integer" },
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "key": { "type": "object", "additionalProperties": true },
+            "status": { "type": "string", "enum": ["ok", "not_found", "error"] },
+            "source": { "type": "string", "enum": ["neonpanel", "cache"] },
+            "mime": { "type": "string" },
+            "data": { "type": "string" },
+            "image_url": { "type": "string" },
+            "updated_at": { "type": "string" },
+            "message": { "type": "string" }
+          },
+          "required": ["key", "status"]
+        }
+      }
+    },
+    "required": ["items"]
+  },
+  "examples": [
+    {
+      "name": "Thumbnails for two ASINs",
+      "arguments": {
+        "company_id": 106,
+        "items": [
+          { "asin": "B08DJ652YL", "marketplace": "US" },
+          { "inventory_id": 9479 }
+        ],
+        "size": 96
+      }
+    }
+  ]
+}
