@@ -1,9 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runAthenaQuery } from '../../../../../clients/athena';
+import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
-import { config } from '../../../../../config';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
@@ -70,9 +69,30 @@ function sqlStringLiteral(value: string): string {
 }
 
 function sqlCompanyIdArrayExpr(values: number[]): string {
-  // Iceberg snapshot uses BIGINT company_id, so filter using ARRAY(BIGINT).
-  if (values.length === 0) return 'CAST(ARRAY[] AS ARRAY(BIGINT))';
-  return `CAST(ARRAY[${values.map((n) => String(Math.trunc(n))).join(',')}] AS ARRAY(BIGINT))`;
+  // ClickHouse: compared against toUInt64(pil.company_id).
+  if (values.length === 0) return "CAST([], 'Array(UInt64)')";
+  return `CAST([${values.map((n) => String(Math.trunc(n))).join(',')}], 'Array(UInt64)')`;
+}
+
+/**
+ * ClickHouse returns typed JSON (numbers, nulls). The Athena-backed version of this tool
+ * returned every snapshot column as a string (or null), and that is the shape callers rely
+ * on, so scalar values are stringified to keep the output contract unchanged.
+ */
+function toAthenaShapedRow(row: Record<string, unknown>): Record<string, string | null> {
+  const out: Record<string, string | null> = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (value === null || value === undefined) out[key] = null;
+    else if (typeof value === 'string') out[key] = value;
+    else if (typeof value === 'object') out[key] = JSON.stringify(value);
+    else out[key] = String(value);
+  }
+  return out;
+}
+
+async function runSnapshotQuery(query: string): Promise<Array<Record<string, string | null>>> {
+  const result = await runClickHouseQuery({ query });
+  return (result.rows ?? []).map(toAthenaShapedRow);
 }
 
 const inputSchema = z.object({
@@ -139,15 +159,11 @@ export function registerSupplyChainInspectInventorySkuSnapshotTool(registry: Too
       const requestedCompanyIds = parsed.company_id ? [parsed.company_id] : permittedCompanyIds;
       const allowedCompanyIds = requestedCompanyIds.filter((id) => permittedCompanyIds.includes(id));
 
-      const catalog = config.athena.catalog;
-      const database = config.athena.database;
-      const table = config.athena.tables.inventoryPlanningSnapshot;
-
       const limit = parsed.limit ?? 5;
 
       const includeDiagnostics = parsed.debug === true;
 
-      // If auth yields no companies, return diagnostics (do not attempt Athena).
+      // If auth yields no companies, return diagnostics (do not query the snapshot).
       if (permittedCompanyIds.length === 0 || allowedCompanyIds.length === 0) {
         return {
           items: [],
@@ -160,30 +176,15 @@ export function registerSupplyChainInspectInventorySkuSnapshotTool(registry: Too
 
       const template = await loadTextFile(sqlPath);
       const query = renderSqlTemplate(template, {
-        catalog,
-        database,
-        table,
         company_ids_array: sqlCompanyIdArrayExpr(allowedCompanyIds),
         sku_sql: sqlStringLiteral(parsed.sku ?? ''),
         marketplace_sql: sqlStringLiteral(parsed.marketplace ?? ''),
         apply_sku_filter_sql: parsed.sku ? 'TRUE' : 'FALSE',
         apply_marketplace_filter_sql: parsed.marketplace ? 'TRUE' : 'FALSE',
         limit_top_n: Number(limit),
-
-        // Back-compat for older draft templates
-        companyIdsSql: allowedCompanyIds.map((id) => sqlStringLiteral(String(id))).join(', '),
-        topN: Number(limit),
       });
 
-      const athenaResult = await runAthenaQuery({
-        query,
-        database,
-        workGroup: config.athena.workgroup,
-        outputLocation: config.athena.outputLocation,
-        maxRows: Math.min(2000, limit),
-      });
-
-      const rows = athenaResult.rows ?? [];
+      const rows = await runSnapshotQuery(query);
       const shouldComputeDiagnostics = includeDiagnostics || rows.length === 0;
 
       let diagnostics:
@@ -200,33 +201,18 @@ export function registerSupplyChainInspectInventorySkuSnapshotTool(registry: Too
       if (shouldComputeDiagnostics) {
         // 1) Determine selected snapshot partition for these allowed companies.
         const latestSnapshotQuery = renderSqlTemplate(
-          `WITH params AS (
-  SELECT {{company_ids_array}} AS company_ids
-)
-SELECT pil.year, pil.month, pil.day
-FROM "{{catalog}}"."{{database}}"."{{table}}" pil
-CROSS JOIN params p
-WHERE contains(p.company_ids, pil.company_id)
-GROUP BY 1, 2, 3
-ORDER BY CAST(pil.year AS INTEGER) DESC, CAST(pil.month AS INTEGER) DESC, CAST(pil.day AS INTEGER) DESC
+          `SELECT pil.year AS year, pil.month AS month, pil.day AS day
+FROM etl.inventory_planning_snapshot AS pil
+WHERE has({{company_ids_array}}, toUInt64(pil.company_id))
+GROUP BY pil.year, pil.month, pil.day
+ORDER BY toInt32(pil.year) DESC, toInt32(pil.month) DESC, toInt32(pil.day) DESC
 LIMIT 1`,
           {
-            catalog,
-            database,
-            table,
             company_ids_array: sqlCompanyIdArrayExpr(allowedCompanyIds),
           },
         );
 
-        const latestSnapshotResult = await runAthenaQuery({
-          query: latestSnapshotQuery,
-          database,
-          workGroup: config.athena.workgroup,
-          outputLocation: config.athena.outputLocation,
-          maxRows: 5,
-        });
-
-        const latestRow = (latestSnapshotResult.rows ?? [])[0] as Record<string, unknown> | undefined;
+        const latestRow = (await runSnapshotQuery(latestSnapshotQuery))[0];
         const selected_snapshot_partition = latestRow
           ? {
               year: (latestRow.year ?? undefined) as string | undefined,
@@ -240,24 +226,13 @@ LIMIT 1`,
         let sample_country: string | undefined;
         if (selected_snapshot_partition?.year && selected_snapshot_partition?.month && selected_snapshot_partition?.day) {
           const sampleRowQuery = renderSqlTemplate(
-            `WITH params AS (
-  SELECT
-    {{company_ids_array}} AS company_ids,
-    {{year_sql}} AS y,
-    {{month_sql}} AS m,
-    {{day_sql}} AS d
-)
-SELECT pil.country AS country
-FROM "{{catalog}}"."{{database}}"."{{table}}" pil
-CROSS JOIN params p
+            `SELECT pil.country AS country
+FROM etl.inventory_planning_snapshot AS pil
 WHERE
-  contains(p.company_ids, pil.company_id)
-  AND pil.year = p.y AND pil.month = p.m AND pil.day = p.d
+  has({{company_ids_array}}, toUInt64(pil.company_id))
+  AND pil.year = {{year_sql}} AND pil.month = {{month_sql}} AND pil.day = {{day_sql}}
 LIMIT 1`,
             {
-              catalog,
-              database,
-              table,
               company_ids_array: sqlCompanyIdArrayExpr(allowedCompanyIds),
               year_sql: sqlStringLiteral(selected_snapshot_partition.year),
               month_sql: sqlStringLiteral(selected_snapshot_partition.month),
@@ -265,15 +240,7 @@ LIMIT 1`,
             },
           );
 
-          const sampleRowResult = await runAthenaQuery({
-            query: sampleRowQuery,
-            database,
-            workGroup: config.athena.workgroup,
-            outputLocation: config.athena.outputLocation,
-            maxRows: 5,
-          });
-
-          const sr = (sampleRowResult.rows ?? [])[0] as Record<string, unknown> | undefined;
+          const sr = (await runSnapshotQuery(sampleRowQuery))[0];
           sample_row_present = !!sr;
           sample_country = (sr?.country ?? undefined) as string | undefined;
         }
@@ -287,26 +254,15 @@ LIMIT 1`,
           selected_snapshot_partition?.day
         ) {
           const skuCountriesQuery = renderSqlTemplate(
-            `WITH params AS (
-  SELECT
-    {{company_ids_array}} AS company_ids,
-    UPPER(TRIM(regexp_replace({{sku_sql}}, '[‐‑‒–—−]', '-'))) AS sku_norm,
-    {{year_sql}} AS y,
-    {{month_sql}} AS m,
-    {{day_sql}} AS d
-)
-SELECT DISTINCT pil.country AS country
-FROM "{{catalog}}"."{{database}}"."{{table}}" pil
-CROSS JOIN params p
+            `SELECT DISTINCT pil.country AS country
+FROM etl.inventory_planning_snapshot AS pil
 WHERE
-  contains(p.company_ids, pil.company_id)
-  AND pil.year = p.y AND pil.month = p.m AND pil.day = p.d
-  AND UPPER(TRIM(regexp_replace(pil.sku, '[‐‑‒–—−]', '-'))) = p.sku_norm
+  has({{company_ids_array}}, toUInt64(pil.company_id))
+  AND pil.year = {{year_sql}} AND pil.month = {{month_sql}} AND pil.day = {{day_sql}}
+  AND upper(trimBoth(replaceRegexpAll(coalesce(pil.sku, ''), '[‐‑‒–—−]', '-')))
+      = upper(trimBoth(replaceRegexpAll({{sku_sql}}, '[‐‑‒–—−]', '-')))
 LIMIT 50`,
             {
-              catalog,
-              database,
-              table,
               company_ids_array: sqlCompanyIdArrayExpr(allowedCompanyIds),
               sku_sql: sqlStringLiteral(parsed.sku),
               year_sql: sqlStringLiteral(selected_snapshot_partition.year),
@@ -315,16 +271,8 @@ LIMIT 50`,
             },
           );
 
-          const skuCountriesResult = await runAthenaQuery({
-            query: skuCountriesQuery,
-            database,
-            workGroup: config.athena.workgroup,
-            outputLocation: config.athena.outputLocation,
-            maxRows: 100,
-          });
-
-          available_countries_for_sku = (skuCountriesResult.rows ?? [])
-            .map((r) => (r as Record<string, unknown>).country)
+          available_countries_for_sku = (await runSnapshotQuery(skuCountriesQuery))
+            .map((r) => r.country)
             .filter((c): c is string => typeof c === 'string' && c.length > 0);
         }
 

@@ -3,8 +3,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { startGlueJobRun } from '../../../../../clients/glue';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
-import { runAthenaQuery } from '../../../../../clients/athena';
-import { config } from '../../../../../config';
+import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { resolveCompanyUuid } from '../../../../neonpanel-common';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
 
@@ -56,39 +55,34 @@ type ResolvedScenario = {
  * company, using the inventory planning snapshot (the only source that carries
  * both the id and the uuid). A scenario_id is expected to map to exactly one
  * uuid; if more are found the caller decides how to handle it.
+ *
+ * Reads ClickHouse etl.inventory_planning_snapshot (rebuilt daily from the live
+ * planning settings). The Athena copy stopped refreshing, so scenarios created or
+ * re-pointed after that would not resolve there.
  */
 async function resolveScenarioUuidsById(
   companyId: number,
   scenarioId: number,
 ): Promise<ResolvedScenario[]> {
-  const catalog = config.athena.catalog;
-  const database = config.athena.database;
-  const table = config.athena.tables.inventoryPlanningSnapshot;
-
   const query = `SELECT DISTINCT
-  sales_forecast_scenario_uuid AS scenario_uuid,
-  sales_forecast_scenario_name AS scenario_name
-FROM "${catalog}"."${database}"."${table}"
-WHERE company_id = ${Math.trunc(companyId)}
-  AND sales_forecast_scenario_id = ${Math.trunc(scenarioId)}
-  AND sales_forecast_scenario_uuid IS NOT NULL
+  pil.sales_forecast_scenario_uuid AS scenario_uuid,
+  pil.sales_forecast_scenario_name AS scenario_name
+FROM etl.inventory_planning_snapshot AS pil
+WHERE toUInt64(pil.company_id) = ${Math.trunc(companyId)}
+  AND pil.sales_forecast_scenario_id = ${Math.trunc(scenarioId)}
+  AND pil.sales_forecast_scenario_uuid IS NOT NULL
 LIMIT 10`;
 
-  const res = await runAthenaQuery({
-    query,
-    database,
-    workGroup: config.athena.workgroup,
-    outputLocation: config.athena.outputLocation,
-    maxRows: 10,
-  });
+  const res = await runClickHouseQuery({ query });
 
   const seen = new Set<string>();
   const resolved: ResolvedScenario[] = [];
   for (const row of res.rows ?? []) {
-    const uuid = (row.scenario_uuid ?? '').trim().toLowerCase();
+    const uuid = String(row.scenario_uuid ?? '').trim().toLowerCase();
     if (!uuidPattern.test(uuid) || seen.has(uuid)) continue;
     seen.add(uuid);
-    resolved.push({ uuid, name: row.scenario_name ?? undefined });
+    const name = row.scenario_name;
+    resolved.push({ uuid, name: typeof name === 'string' && name.length > 0 ? name : undefined });
   }
   return resolved;
 }
