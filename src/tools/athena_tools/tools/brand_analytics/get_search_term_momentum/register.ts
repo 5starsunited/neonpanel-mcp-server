@@ -273,7 +273,17 @@ export function registerBrandAnalyticsGetSearchTermMomentumTool(registry: ToolRe
                      OR ${searchTermMatchSql(matchType, searchTermsArray, 'sq.search_query')})
                 AND (${intentTermsFilterClauseSql(allowedCompanyIds, intentIds, 'sq.search_query')})
             )`
-          : '1';
+          : // No term filter: still restrict top3 to terms the company has SQP rows for in
+            // that week. top3 is only LEFT JOINed onto those rows, so this is lossless, but
+            // unrestricted it holds every term of the latest week (millions for a large
+            // seller) and the query hit the ClickHouse memory limit.
+            `search_term IN (
+              SELECT DISTINCT sq.search_query
+              FROM staging.ba_search_query_performance AS sq
+              WHERE has(${sqlUInt64ArrayExpr(allowedCompanyIds)}, sq.company_id)
+                AND sq.is_deleted = 0
+                AND sq.week_start = (SELECT max(week_start) FROM staging.ba_search_terms)
+            )`;
       const rendered = renderSqlTemplate(template, {
         top3_term_filter_sql: top3TermFilterSql,
         asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),

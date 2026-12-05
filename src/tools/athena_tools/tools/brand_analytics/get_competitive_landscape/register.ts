@@ -105,6 +105,14 @@ const inputSchema = z
   })
   .strict();
 
+// An unfiltered call ranks every search term of the company's latest week (4.2M rows /
+// 1.3M terms for a large seller). Let sorts and aggregations spill to disk instead of
+// failing at the 4 GiB per-query memory limit; results are unchanged.
+const SPILL_SETTINGS = {
+  max_bytes_before_external_sort: 1_500_000_000,
+  max_bytes_before_external_group_by: 1_500_000_000,
+} as const;
+
 export function registerBrandAnalyticsGetCompetitiveLandscapeTool(registry: ToolRegistry) {
   const toolJsonPath = path.join(__dirname, 'tool.json');
   const sqlPath = path.join(__dirname, 'query.sql');
@@ -234,7 +242,7 @@ export function registerBrandAnalyticsGetCompetitiveLandscapeTool(registry: Tool
           group_by_clause: groups.join(', '),
         });
 
-        const groupedResult = await executeBrandAnalyticsQuery(renderedGrouped);
+        const groupedResult = await executeBrandAnalyticsQuery(renderedGrouped, SPILL_SETTINGS);
         const aggregations = groupedResult.rows ?? [];
         return {
           items: [],
@@ -251,7 +259,7 @@ export function registerBrandAnalyticsGetCompetitiveLandscapeTool(registry: Tool
         weak_leader_require_my_presence: weakLeaderRequireMine ? 1 : 0,
       });
 
-      const result = await executeBrandAnalyticsQuery(rendered);
+      const result = await executeBrandAnalyticsQuery(rendered, SPILL_SETTINGS);
 
       // --- Seller Central deep-link enrichment ---
       // Amazon does NOT expose Search Query Details data via SP-API.
