@@ -1,38 +1,18 @@
 -- Tool: supply_chain_list_product_logistics_parameters
 -- Purpose: return product logistics parameters (vendor, product_spec, dimensions, box params, MOQ)
 --          from the latest inventory_planning_snapshot partition.
+-- Source: ClickHouse etl.inventory_planning_snapshot (a view over etl.inventory_planning_core,
+-- rebuilt daily at 08:00 UTC). The Athena copy of the snapshot is no longer refreshed.
 -- Notes:
--- - company_id filtering is REQUIRED for authorization + partition pruning.
+-- - company_id filtering is REQUIRED for authorization.
 -- - Keep the result set intentionally narrow (avoid returning pil.*).
 
-WITH params AS (
-  SELECT
-    {{company_ids_array}} AS company_ids,
-    {{inventory_ids_array}} AS inventory_ids,
-    {{sku_sql}} AS sku,
-    {{apply_inventory_ids_filter_sql}} AS apply_inventory_ids_filter,
-    {{apply_sku_filter_sql}} AS apply_sku_filter,
-    {{limit_top_n}} AS top_results
-),
-
-normalized_params AS (
-  SELECT
-    company_ids,
-    inventory_ids,
-    UPPER(TRIM(regexp_replace(sku, '[‐‑‒–—−]', '-'))) AS sku_norm,
-    apply_inventory_ids_filter,
-    apply_sku_filter,
-    top_results
-  FROM params
-),
-
-latest_snapshot AS (
-  SELECT pil.year, pil.month, pil.day
-  FROM "{{catalog}}"."{{database}}"."{{table}}" pil
-  CROSS JOIN normalized_params p
-  WHERE contains(p.company_ids, pil.company_id)
-  GROUP BY 1, 2, 3
-  ORDER BY CAST(pil.year AS INTEGER) DESC, CAST(pil.month AS INTEGER) DESC, CAST(pil.day AS INTEGER) DESC
+WITH latest_snapshot AS (
+  SELECT pil.year AS year, pil.month AS month, pil.day AS day
+  FROM etl.inventory_planning_snapshot AS pil
+  WHERE has({{company_ids_array}}, toUInt64(pil.company_id))
+  GROUP BY pil.year, pil.month, pil.day
+  ORDER BY toInt32(pil.year) DESC, toInt32(pil.month) DESC, toInt32(pil.day) DESC
   LIMIT 1
 )
 
@@ -62,7 +42,7 @@ SELECT
   -- Standardized aliases for MCP output parsing/beautification
   pil.inventory_id AS item_ref_inventory_id,
   pil.sku AS item_ref_sku,
-  CAST(NULL AS VARCHAR) AS item_ref_asin,
+  CAST(NULL AS Nullable(String)) AS item_ref_asin,
   pil.country_code AS item_ref_marketplace,
   pil.product_name AS item_ref_item_name,
   pil.asin_img_path AS item_ref_item_icon_url,
@@ -71,23 +51,20 @@ SELECT
   pil.month AS snapshot_month,
   pil.day AS snapshot_day
 
-FROM "{{catalog}}"."{{database}}"."{{table}}" pil
-CROSS JOIN normalized_params p
-CROSS JOIN latest_snapshot s
+FROM etl.inventory_planning_snapshot AS pil
 
 WHERE
-  contains(p.company_ids, pil.company_id)
+  has({{company_ids_array}}, toUInt64(pil.company_id))
 
-  AND pil.year = s.year
-  AND pil.month = s.month
-  AND pil.day = s.day
+  AND (pil.year, pil.month, pil.day) IN (SELECT year, month, day FROM latest_snapshot)
 
   AND (
-    (p.apply_inventory_ids_filter AND contains(p.inventory_ids, pil.inventory_id))
+    ({{apply_inventory_ids_filter_sql}} AND has({{inventory_ids_array}}, toInt64(coalesce(pil.inventory_id, 0))))
     OR (
-      p.apply_sku_filter
-      AND UPPER(TRIM(regexp_replace(pil.sku, '[‐‑‒–—−]', '-'))) = p.sku_norm
+      {{apply_sku_filter_sql}}
+      AND upper(trimBoth(replaceRegexpAll(coalesce(pil.sku, ''), '[‐‑‒–—−]', '-')))
+          = upper(trimBoth(replaceRegexpAll({{sku_sql}}, '[‐‑‒–—−]', '-')))
     )
   )
 
-LIMIT {{limit_top_n}};
+LIMIT {{limit_top_n}}

@@ -1,9 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runAthenaQuery } from '../../../../../clients/athena';
+import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
-import { config } from '../../../../../config';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
@@ -88,15 +87,16 @@ function sqlStringLiteral(value: string): string {
   return `'${sqlEscapeString(value)}'`;
 }
 
-function sqlBigintArrayExpr(values: number[]): string {
-  if (values.length === 0) return 'CAST(ARRAY[] AS ARRAY(BIGINT))';
-  return `CAST(ARRAY[${values.map((n) => String(Math.trunc(n))).join(',')}] AS ARRAY(BIGINT))`;
+function sqlInt64ArrayExpr(values: number[]): string {
+  // ClickHouse: compared against toInt64(pil.inventory_id).
+  if (values.length === 0) return "CAST([], 'Array(Int64)')";
+  return `CAST([${values.map((n) => String(Math.trunc(n))).join(',')}], 'Array(Int64)')`;
 }
 
 function sqlCompanyIdArrayExpr(values: number[]): string {
-  // Iceberg snapshot uses BIGINT company_id, so filter using ARRAY(BIGINT).
-  if (values.length === 0) return 'CAST(ARRAY[] AS ARRAY(BIGINT))';
-  return `CAST(ARRAY[${values.map((n) => String(Math.trunc(n))).join(',')}] AS ARRAY(BIGINT))`;
+  // ClickHouse: compared against toUInt64(pil.company_id).
+  if (values.length === 0) return "CAST([], 'Array(UInt64)')";
+  return `CAST([${values.map((n) => String(Math.trunc(n))).join(',')}], 'Array(UInt64)')`;
 }
 
 export function registerSupplyChainListProductLogisticsParametersTool(registry: ToolRegistry) {
@@ -160,10 +160,6 @@ export function registerSupplyChainListProductLogisticsParametersTool(registry: 
         return { items: [] };
       }
 
-      const catalog = config.athena.catalog;
-      const database = config.athena.database;
-      const table = config.athena.tables.inventoryPlanningSnapshot;
-
       const inventoryIds = parsed.inventory_ids ?? [];
       const hasInventoryIds = inventoryIds.length > 0;
       const sku = parsed.sku?.trim() ?? '';
@@ -177,26 +173,17 @@ export function registerSupplyChainListProductLogisticsParametersTool(registry: 
 
       const template = await loadTextFile(sqlPath);
       const query = renderSqlTemplate(template, {
-        catalog,
-        database,
-        table,
         company_ids_array: sqlCompanyIdArrayExpr(allowedCompanyIds),
-        inventory_ids_array: sqlBigintArrayExpr(inventoryIds),
+        inventory_ids_array: sqlInt64ArrayExpr(inventoryIds),
         sku_sql: sqlStringLiteral(applySkuFilter ? sku : ''),
         apply_inventory_ids_filter_sql: applyInventoryIdsFilter ? 'TRUE' : 'FALSE',
         apply_sku_filter_sql: applySkuFilter ? 'TRUE' : 'FALSE',
         limit_top_n: Number(effectiveLimit),
       });
 
-      const athenaResult = await runAthenaQuery({
-        query,
-        database,
-        workGroup: config.athena.workgroup,
-        outputLocation: config.athena.outputLocation,
-        maxRows: effectiveLimit,
-      });
+      const result = await runClickHouseQuery({ query });
 
-      const items = (athenaResult.rows ?? []).map((row) => {
+      const items = (result.rows ?? []).map((row) => {
         const record = row;
 
         const item_ref = {
@@ -245,6 +232,7 @@ export function registerSupplyChainListProductLogisticsParametersTool(registry: 
           box_weight: toNumber(getRowValue(record, 'box_weight')) ?? undefined,
           moq: toInt(getRowValue(record, 'moq')) ?? undefined,
 
+          // Partition parts stay strings, as the Athena-backed version returned them.
           snapshot_year: toStringValue(getRowValue(record, 'snapshot_year')),
           snapshot_month: toStringValue(getRowValue(record, 'snapshot_month')),
           snapshot_day: toStringValue(getRowValue(record, 'snapshot_day')),
