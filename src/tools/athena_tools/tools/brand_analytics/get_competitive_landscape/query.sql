@@ -38,7 +38,7 @@ asin_attrs AS (
 
 -- ─── Base rows ──────────────────────────────────────────────────────────────
 -- No date window here so `date_bounds` below can find the true latest week.
-base_filtered AS (
+base_filtered AS MATERIALIZED (
     SELECT
         st.company_id AS company_id,
         st.marketplace_id AS marketplace_id,
@@ -52,7 +52,43 @@ base_filtered AS (
         st.conversion_share AS conversion_share,
         attrs.title AS title,
         attrs.brand AS brand
-    FROM etl.ba_search_terms_current AS st
+    -- Reads staging.ba_search_terms directly instead of etl.ba_search_terms_current.
+    -- That view dedups with a QUALIFY window partitioned by (report_scope_key, row_key)
+    -- and no company_id, so the company / term filters below could not be pushed under
+    -- it: every call windowed the latest week for ALL companies (incl. raw_payload) and
+    -- hit the 4 GiB ClickHouse memory limit, even for a single search term.
+    --
+    -- Same rule, company-scoped first:
+    --   * only the globally latest week (the view's rule; the table has a short TTL),
+    --   * tombstones removed, then per row the newest (export_ts, ingested_at, source_version).
+    -- The dedup is an argMax GROUP BY on the table's sort-key prefix rather than a
+    -- window: even one company's week (4.2M rows for a large seller) exceeds 4 GiB in a
+    -- window sort, while the in-order aggregation streams. A report scope belongs to
+    -- exactly one marketplace and the week is fixed, so grouping by them is lossless.
+    -- Filtering on search_term before the dedup is safe: row_key =
+    -- cityHash64(search_term, clicked_asin, click_share_rank).
+    FROM (
+        SELECT
+            src.company_id AS company_id, src.marketplace_id AS marketplace_id, src.week_start AS week_start,
+            argMax(src.search_term, (src.export_ts, src.ingested_at, src.source_version)) AS search_term,
+            argMax(src.search_frequency_rank, (src.export_ts, src.ingested_at, src.source_version)) AS search_frequency_rank,
+            argMax(src.clicked_asin, (src.export_ts, src.ingested_at, src.source_version)) AS clicked_asin,
+            argMax(src.click_share_rank, (src.export_ts, src.ingested_at, src.source_version)) AS click_share_rank,
+            argMax(src.click_share, (src.export_ts, src.ingested_at, src.source_version)) AS click_share,
+            argMax(src.conversion_share, (src.export_ts, src.ingested_at, src.source_version)) AS conversion_share
+        -- Qualified src.* references: the argMax aliases above reuse the column
+        -- names, and an unqualified name in WHERE would resolve to the aggregate.
+        FROM staging.ba_search_terms AS src
+        WHERE has({{company_ids_array}}, src.company_id)
+          AND src.is_deleted = 0
+          AND src.week_start = (SELECT max(week_start) FROM staging.ba_search_terms)
+          AND (
+              length({{search_terms_array}}) = 0
+              OR arrayExists(term -> lower(term) = lower(src.search_term), {{search_terms_array}})
+          )
+        GROUP BY src.company_id, src.marketplace_id, src.week_start, src.report_scope_key, src.row_key
+        SETTINGS optimize_aggregation_in_order = 1
+    ) AS st
     LEFT JOIN etl.ba_marketplaces AS marketplace
         ON st.marketplace_id = marketplace.marketplace_id
     LEFT JOIN asin_attrs AS attrs

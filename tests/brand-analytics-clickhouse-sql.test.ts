@@ -334,6 +334,35 @@ test('search term momentum scopes the competitor top-3 to the company and reques
   assert.match(detail, /etl\.ba_search_query_performance_current AS sqp/);
 });
 
+test('search term momentum restricts top3 to company SQP terms even without a term filter', () => {
+  // With no search_terms / intent filter, top3 used to be unrestricted ('1') and held every
+  // term of the latest week, exhausting ClickHouse memory (MEMORY_LIMIT_EXCEEDED, 4 GiB).
+  const reg = fs.readFileSync(path.join(groupRoot, 'get_search_term_momentum', 'register.ts'), 'utf8');
+  assert.doesNotMatch(reg, /:\s*'1';/, 'top3 term filter must never fall back to an unrestricted TRUE');
+  assert.match(reg, /FROM staging\.ba_search_query_performance AS sq/);
+});
+
+test('competitive landscape reads search terms company-scoped before the dedup window', () => {
+  // Same failure as momentum: etl.ba_search_terms_current windows every company's latest week
+  // before the outer company filter applies, so even a one-term call ran out of memory.
+  const dir = path.join(groupRoot, 'get_competitive_landscape');
+  for (const file of ['query.sql', 'query_grouped.sql']) {
+    const sql = stripComments(fs.readFileSync(path.join(dir, file), 'utf8'), '.sql');
+    assert.doesNotMatch(sql, /ba_search_terms_current/, `${file} reads the unpushable view`);
+    assert.match(
+      sql,
+      /FROM staging\.ba_search_terms AS src\s+WHERE has\(\{\{company_ids_array\}\}, src\.company_id\)/,
+      `${file} must filter company before the dedup`,
+    );
+    // A window dedup over one large seller's week (4.2M rows) still exceeds 4 GiB; the dedup
+    // must be the streaming argMax GROUP BY on the sort-key prefix.
+    assert.match(sql, /GROUP BY src\.company_id, src\.marketplace_id, src\.week_start, src\.report_scope_key, src\.row_key/);
+    assert.match(sql, /optimize_aggregation_in_order = 1/);
+    assert.doesNotMatch(sql, /QUALIFY/, `${file} must not dedup with a window`);
+    assert.match(sql, /base_filtered AS MATERIALIZED/, `${file} must not re-evaluate base_filtered per reference`);
+  }
+});
+
 test('growth_machine PPC leg reads only the Ads serving table, SP EXACT targets', () => {
   const dir = path.join(process.cwd(), 'src/tools/athena_tools/tools/brand_analytics/growth_machine_diagnosis');
   const sql = stripComments(fs.readFileSync(path.join(dir, 'ppc_athena.sql'), 'utf8'), '.sql');
