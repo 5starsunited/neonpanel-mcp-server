@@ -315,3 +315,33 @@ Not yet deployed. The tools were run locally via the real tool code; only the Ne
 - The only catalog entry is a Glue JDBC entry over live MySQL.
 
 Rather than adding the table to the CDC pipe, the tool was deleted from the server (folder and registration removed).
+
+## Production verification after deploy (PR #43, deploy run 47577107351, 2026-12-05)
+
+Called through the live NeonPanel MCP connector, company 106.
+
+| Tool | Call | Result |
+|---|---|---|
+| brand_analytics_get_competitive_landscape | search_terms=["knee pillow for side sleepers"] | PASS: 1 row (period 2026-11-16, top 3 returned) |
+| brand_analytics_get_competitive_landscape | search_terms=[…], marketplaces=["US"] | PASS (empty is correct; see note) |
+| brand_analytics_get_competitive_landscape | no filters, limit 3 | PASS: 3 rows |
+| brand_analytics_get_competitive_landscape | group_by=["marketplace"] | PASS: 5 marketplace aggregations |
+| brand_analytics_get_search_term_momentum | no filters, limit 5 | PASS: 5 rows |
+| projects_list_recent_activity | any | Removed: server returns "Tool not found" |
+
+**Correction: this was a tool bug, not a data gap.** Amazon Top Search Terms data is identical for every seller in a marketplace. The pipeline stores each marketplace once, under whichever company loaded it:
+- US is stored under company 61.
+- UK, CA and others are stored under company 81.
+- DE, IT, ES, AU and SE are stored under company 106.
+
+The tools filtered by the caller's company_id, so company 106 "had no US".
+
+**Fixed in the follow-up PR.** competitive_landscape and momentum now source search terms per marketplace:
+- **Scope:** the `marketplaces` filter, or by default the caller's SQP marketplaces.
+- **Loader:** the newest-export company per marketplace.
+
+Verified on prod ClickHouse:
+- "knee pillow" in US now returns 1 row.
+- US with no filters returns 3 rows in 8s.
+- momentum's US top-3 competitors are populated.
+- Unfiltered grouped rollups are capped to the top 100,000 terms per marketplace and disclosed in `meta.term_universe`. They take 18s instead of 148s.
