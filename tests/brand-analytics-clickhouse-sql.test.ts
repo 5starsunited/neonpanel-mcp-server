@@ -321,8 +321,8 @@ test('search term momentum scopes the competitor top-3 to the company and reques
     assert.match(sql, /FROM staging\.ba_search_terms/, `${file} must read staging.ba_search_terms`);
     assert.match(
       sql,
-      /FROM staging\.ba_search_terms\s+WHERE has\(\{\{company_ids_array\}\}, company_id\)/,
-      `${file} must filter company before the window`,
+      /FROM staging\.ba_search_terms AS src\s+WHERE \{\{st_source_scope_sql\}\}/,
+      `${file} must scope search terms by marketplace before the window`,
     );
     assert.match(sql, /\{\{top3_term_filter_sql\}\}/, `${file} must restrict top3 to requested terms`);
     assert.match(sql, /base_filtered AS MATERIALIZED/, `${file} must not re-evaluate base_filtered per reference`);
@@ -351,8 +351,8 @@ test('competitive landscape reads search terms company-scoped before the dedup w
     assert.doesNotMatch(sql, /ba_search_terms_current/, `${file} reads the unpushable view`);
     assert.match(
       sql,
-      /FROM staging\.ba_search_terms AS src\s+WHERE has\(\{\{company_ids_array\}\}, src\.company_id\)/,
-      `${file} must filter company before the dedup`,
+      /FROM staging\.ba_search_terms AS src\s+WHERE \{\{st_source_scope_sql\}\}/,
+      `${file} must scope search terms by marketplace before the dedup`,
     );
     // A window dedup over one large seller's week (4.2M rows) still exceeds 4 GiB; the dedup
     // must be the streaming argMax GROUP BY on the sort-key prefix.
@@ -361,6 +361,38 @@ test('competitive landscape reads search terms company-scoped before the dedup w
     assert.doesNotMatch(sql, /QUALIFY/, `${file} must not dedup with a window`);
     assert.match(sql, /base_filtered AS MATERIALIZED/, `${file} must not re-evaluate base_filtered per reference`);
   }
+});
+
+test('Top Search Terms are sourced by marketplace, never by the caller company', () => {
+  // Amazon returns the same Top Search Terms report to every seller in a marketplace, and the
+  // pipeline stores each marketplace once under whichever company loaded it (US under 61, DE
+  // under 106, ...). Filtering staging.ba_search_terms by the caller's company hid most
+  // marketplaces (company 106 "had no US").
+  for (const [tool, files] of [
+    ['get_competitive_landscape', ['query.sql', 'query_grouped.sql']],
+    ['get_search_term_momentum', ['query.sql', 'query_grouped.sql']],
+  ] as const) {
+    for (const file of files) {
+      const raw = fs.readFileSync(path.join(groupRoot, tool, file), 'utf8');
+      const sql = stripComments(raw, '.sql');
+      assert.doesNotMatch(
+        sql,
+        /FROM staging\.ba_search_terms(?: AS \w+)?\s+WHERE has\(\{\{company_ids_array\}\}/,
+        `${tool}/${file} filters Top Search Terms by the caller company`,
+      );
+      assert.match(sql, /\{\{st_source_scope_sql\}\}/, `${tool}/${file} must use the marketplace scope`);
+      // A multi-line placeholder inside a -- comment is still substituted and breaks the SQL.
+      assert.doesNotMatch(
+        raw.split('\n').filter((l) => l.trim().startsWith('--')).join('\n'),
+        /\{\{(st_source_scope_sql|st_term_prefilter_sql|grouped_rank_cap_sql|top3_term_filter_sql)\}\}/,
+        `${tool}/${file} has a {{placeholder}} inside a comment`);
+    }
+    const reg = fs.readFileSync(path.join(groupRoot, tool, 'register.ts'), 'utf8');
+    assert.match(reg, /st_source_scope_sql: searchTermsSourceScopeSql\(/, `${tool} must render the marketplace scope`);
+  }
+  // momentum joins the marketplace-wide top-3 to the caller's SQP rows without company.
+  const mom = stripComments(fs.readFileSync(path.join(groupRoot, 'get_search_term_momentum', 'query.sql'), 'utf8'), '.sql');
+  assert.doesNotMatch(mom, /top3\.company_id/);
 });
 
 test('growth_machine PPC leg reads only the Ads serving table, SP EXACT targets', () => {

@@ -23,24 +23,24 @@ WITH {{term_intents_cte_sql}},
 -- ─── Own-catalog titles, pre-collapsed ──────────────────────────────────────
 -- Grouped before the join: ba_asin_attributes can hold more than one row per
 -- (company, marketplace, asin), and a fan-out here would double-count the
--- AVG(click_share) in `aggregated_base`.
+-- AVG(click_share) in `aggregated_base`. Keyed by marketplace + ASIN only: the
+-- search-terms rows are marketplace-wide (their company_id is just the loader), so
+-- titles come from the caller's own catalog, matched on the clicked ASIN.
 asin_attrs AS (
     SELECT
-        ifNull(company_id, 0) AS company_id,
         ifNull(marketplace_id, '') AS marketplace_id,
         asin AS asin,
         any(title) AS title,
         any(brand) AS brand
     FROM etl.ba_asin_attributes
     WHERE has({{company_ids_array}}, ifNull(company_id, 0))
-    GROUP BY company_id, marketplace_id, asin
+    GROUP BY marketplace_id, asin
 ),
 
 -- ─── Base rows ──────────────────────────────────────────────────────────────
 -- No date window here so `date_bounds` below can find the true latest week.
 base_filtered AS MATERIALIZED (
     SELECT
-        st.company_id AS company_id,
         st.marketplace_id AS marketplace_id,
         lower(ifNull(nullIf(marketplace.country_code, ''), st.marketplace_id)) AS marketplace,
         st.week_start AS week_start,
@@ -58,7 +58,10 @@ base_filtered AS MATERIALIZED (
     -- it: every call windowed the latest week for ALL companies (incl. raw_payload) and
     -- hit the 4 GiB ClickHouse memory limit, even for a single search term.
     --
-    -- Same rule, company-scoped first:
+    -- Top Search Terms is MARKETPLACE-WIDE (identical for every seller) and each marketplace
+    -- is stored once, under whichever company loaded it, so rows are chosen per marketplace
+    -- by searchTermsSourceScopeSql (in _clickhouse.ts), never by the caller's
+    -- company_id. Same rule as the view otherwise:
     --   * only the globally latest week (the view's rule; the table has a short TTL),
     --   * tombstones removed, then per row the newest (export_ts, ingested_at, source_version).
     -- The dedup is an argMax GROUP BY on the table's sort-key prefix rather than a
@@ -79,24 +82,24 @@ base_filtered AS MATERIALIZED (
         -- Qualified src.* references: the argMax aliases above reuse the column
         -- names, and an unqualified name in WHERE would resolve to the aggregate.
         FROM staging.ba_search_terms AS src
-        WHERE has({{company_ids_array}}, src.company_id)
+        WHERE {{st_source_scope_sql}}
           AND src.is_deleted = 0
           AND src.week_start = (SELECT max(week_start) FROM staging.ba_search_terms)
           AND (
               length({{search_terms_array}}) = 0
               OR arrayExists(term -> lower(term) = lower(src.search_term), {{search_terms_array}})
           )
+          AND ({{st_term_prefilter_sql}})
         GROUP BY src.company_id, src.marketplace_id, src.week_start, src.report_scope_key, src.row_key
         SETTINGS optimize_aggregation_in_order = 1
     ) AS st
     LEFT JOIN etl.ba_marketplaces AS marketplace
         ON st.marketplace_id = marketplace.marketplace_id
     LEFT JOIN asin_attrs AS attrs
-        ON attrs.company_id = st.company_id
-       AND attrs.marketplace_id = st.marketplace_id
+        ON attrs.marketplace_id = st.marketplace_id
        AND attrs.asin = ifNull(st.clicked_asin, '')
     WHERE
-        has({{company_ids_array}}, st.company_id)
+        1
         -- Scan guard: covers the widest supported window (26 quarters back).
         AND st.week_start >= addYears(today(), -7)
 

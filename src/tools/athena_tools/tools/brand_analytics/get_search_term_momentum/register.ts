@@ -13,6 +13,7 @@ import {
   executeBrandAnalyticsQuery,
   intentTermsFilterClauseSql,
   sqlNullableDateExpr,
+  searchTermsSourceScopeSql,
   sqlStringArrayExpr,
   sqlUInt64ArrayExpr,
   termIntentsCteSql,
@@ -286,6 +287,7 @@ export function registerBrandAnalyticsGetSearchTermMomentumTool(registry: ToolRe
             )`;
       const rendered = renderSqlTemplate(template, {
         top3_term_filter_sql: top3TermFilterSql,
+        st_source_scope_sql: searchTermsSourceScopeSql(allowedCompanyIds, sqlStringArrayExpr(marketplaces), 'src'),
         asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
         asin_class_join_sql: asinClassJoinSql('sqp'),
         term_intents_cte_sql: termIntentsCteSql(allowedCompanyIds),
