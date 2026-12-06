@@ -364,3 +364,59 @@ export function termIntentsCteSql(companyIds: number | readonly number[]): strin
     `)`
   );
 }
+/**
+ * WHERE-clause fragment choosing which rows of staging.ba_search_terms (Amazon Top Search
+ * Terms) a tool reads, for the globally latest week.
+ *
+ * Top Search Terms is MARKETPLACE-WIDE: Amazon returns the same report to every seller in a
+ * marketplace, and the pipeline stores each marketplace ONCE, under whichever company happened
+ * to load it (e.g. US under company 61, DE under 106). Filtering by the caller's company_id
+ * therefore hid most marketplaces. Rows are instead chosen per marketplace:
+ *   * marketplaces = the caller's `marketplaces` filter (code, country, name or id), or, when
+ *     none is given, the marketplaces where the caller has Search Query Performance data in
+ *     the last 120 days (where it actually sells);
+ *   * for each marketplace, the single loader company with the newest export, so a
+ *     marketplace that two companies load is never counted twice.
+ * The result is a (company_id, marketplace_id) tuple filter, which keeps the table's sort-key
+ * prefix usable for in-order dedup. Company-specific parts (is_mine, own-catalog titles,
+ * intents, SQP) stay scoped to the caller's companies in the tools themselves.
+ */
+export function searchTermsSourceScopeSql(
+  companyIds: readonly number[],
+  marketplacesArrayExpr: string,
+  alias: string,
+): string {
+  const companies = sqlUInt64ArrayExpr([...companyIds]);
+  const latestWeek = '(SELECT max(week_start) FROM staging.ba_search_terms)';
+  return `(${alias}.company_id, ${alias}.marketplace_id) IN (
+            SELECT argMax(loader.company_id, loader.last_export) AS company_id, loader.marketplace_id
+            FROM (
+                SELECT company_id, marketplace_id, max(export_ts) AS last_export
+                FROM staging.ba_search_terms
+                WHERE week_start = ${latestWeek}
+                  AND is_deleted = 0
+                  AND (
+                      (length(${marketplacesArrayExpr}) > 0 AND (
+                          arrayExists(m -> lower(m) = lower(marketplace_id), ${marketplacesArrayExpr})
+                          OR marketplace_id IN (
+                              SELECT mp.marketplace_id FROM etl.ba_marketplaces AS mp
+                              WHERE arrayExists(m -> lower(m) IN (
+                                  lower(ifNull(mp.country, '')),
+                                  lower(ifNull(mp.country_code, '')),
+                                  lower(ifNull(mp.marketplace_name, ''))
+                              ), ${marketplacesArrayExpr})
+                          )
+                      ))
+                      OR (length(${marketplacesArrayExpr}) = 0 AND marketplace_id IN (
+                          SELECT DISTINCT sqp.marketplace_id
+                          FROM staging.ba_search_query_performance AS sqp
+                          WHERE has(${companies}, sqp.company_id)
+                            AND sqp.is_deleted = 0
+                            AND sqp.week_start >= addDays(today(), -120)
+                      ))
+                  )
+                GROUP BY company_id, marketplace_id
+            ) AS loader
+            GROUP BY loader.marketplace_id
+        )`;
+}

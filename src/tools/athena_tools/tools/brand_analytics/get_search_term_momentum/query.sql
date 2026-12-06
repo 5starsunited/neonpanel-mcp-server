@@ -35,7 +35,6 @@ WITH {{asin_class_cte_sql}},
 -- look like downstream.
 top3 AS (
     SELECT
-        company_id AS company_id,
         marketplace_id AS marketplace_id,
         week_start AS week_start,
         search_term AS search_term,
@@ -53,15 +52,19 @@ top3 AS (
     -- window partitioned by (report_scope_key, row_key) and without company_id, so the
     -- company filter cannot be pushed below the window: every query materialised the
     -- latest week for ALL companies (millions of rows incl. raw_payload) and hit the 3.7 GiB
-    -- memory limit even for one term. Same semantics, but company-scoped before the window:
+    -- memory limit even for one term. Same semantics, but scoped before the window:
     --   * only the globally latest week (the view's rule; the table has a 14-day TTL),
     --   * tombstones removed first, then the newest (export_ts, ingested_at, source_version).
     -- The smart view's catalog join only added parent_asin/product_family/brand, unused here.
     FROM (
         SELECT company_id, marketplace_id, week_start, search_term, clicked_asin,
                click_share_rank, click_share, conversion_share
-        FROM staging.ba_search_terms
-        WHERE has({{company_ids_array}}, company_id)
+        -- Top Search Terms is MARKETPLACE-WIDE (identical for every seller) and each
+        -- marketplace is stored once, under whichever company loaded it: rows are chosen per
+        -- marketplace (see searchTermsSourceScopeSql), never by the caller's company_id, and
+        -- top3 is joined to the caller's SQP rows on marketplace + week + term only.
+        FROM staging.ba_search_terms AS src
+        WHERE {{st_source_scope_sql}}
           AND is_deleted = 0
           AND week_start = (SELECT max(week_start) FROM staging.ba_search_terms)
           -- Only the terms the caller asked for: top3 is the right side of a hash join, and
@@ -72,7 +75,7 @@ top3 AS (
               = max((export_ts, ingested_at, source_version))
                 OVER (PARTITION BY company_id, report_scope_key, row_key)
     )
-    GROUP BY company_id, marketplace_id, week_start, search_term
+    GROUP BY marketplace_id, week_start, search_term
 ),
 
 -- ─── ASIN brand / product family ─────────────────────────────────────────────
@@ -130,8 +133,7 @@ base_filtered AS MATERIALIZED (
     LEFT JOIN app.app_companies AS companies
         ON toString(companies.id) = toString(sqp.company_id)
     LEFT JOIN top3
-        ON top3.company_id = sqp.company_id
-       AND top3.marketplace_id = sqp.marketplace_id
+        ON top3.marketplace_id = sqp.marketplace_id
        AND top3.week_start = sqp.week_start
        AND top3.search_term = sqp.search_query
     WHERE

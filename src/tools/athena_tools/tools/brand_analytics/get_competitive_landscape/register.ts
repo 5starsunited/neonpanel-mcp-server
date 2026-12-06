@@ -11,6 +11,7 @@ import {
   executeBrandAnalyticsQuery,
   intentTermsFilterClauseSql,
   sqlNullableDateExpr,
+  searchTermsSourceScopeSql,
   sqlStringArrayExpr,
   sqlUInt64ArrayExpr,
   termIntentsCteSql,
@@ -108,6 +109,8 @@ const inputSchema = z
 // An unfiltered call ranks every search term of the company's latest week (4.2M rows /
 // 1.3M terms for a large seller). Let sorts and aggregations spill to disk instead of
 // failing at the 4 GiB per-query memory limit; results are unchanged.
+const UNNARROWED_GROUPED_RANK_CAP = 100_000;
+
 const SPILL_SETTINGS = {
   max_bytes_before_external_sort: 1_500_000_000,
   max_bytes_before_external_group_by: 1_500_000_000,
@@ -211,8 +214,14 @@ export function registerBrandAnalyticsGetCompetitiveLandscapeTool(registry: Tool
         competitor_asins_array: sqlStringArrayExpr(competitorAsins),
         my_asins_array: sqlStringArrayExpr(myAsins),
         marketplaces_array: sqlStringArrayExpr(marketplaces),
+        st_source_scope_sql: searchTermsSourceScopeSql(allowedCompanyIds, sqlStringArrayExpr(marketplaces), 'src'),
         limit_top_n: Number(query.limit ?? 100),
       };
+
+      // Without a search-term / intent / ASIN filter the scope is every term of every scoped
+      // marketplace (14.5M rows for a seller active in US + 5 others); see the term prefilters.
+      const unnarrowed =
+        searchTerms.length === 0 && intentIds.length === 0 && myAsins.length === 0 && competitorAsins.length === 0;
 
       // ── Grouped aggregation path ──────────────────────────────────────────
       const groupByDims = query.aggregation?.group_by ?? [];
@@ -240,6 +249,12 @@ export function registerBrandAnalyticsGetCompetitiveLandscapeTool(registry: Tool
           ...sharedVars,
           group_by_select_clause: selects.join(',\n        '),
           group_by_clause: groups.join(', '),
+          // Unnarrowed rollups over every term took ~150s; cap the universe to the most searched
+          // terms per marketplace (shares are weighted by 1/(1+SFR), so the tail barely moves
+          // them) and disclose it in meta.
+          grouped_rank_cap_sql: unnarrowed
+            ? `src.search_frequency_rank <= ${UNNARROWED_GROUPED_RANK_CAP}`
+            : '1',
         });
 
         const groupedResult = await executeBrandAnalyticsQuery(renderedGrouped, SPILL_SETTINGS);
@@ -247,7 +262,15 @@ export function registerBrandAnalyticsGetCompetitiveLandscapeTool(registry: Tool
         return {
           items: [],
           aggregations,
-          meta: { group_by: groupByDims, row_count: aggregations.length },
+          meta: {
+            group_by: groupByDims,
+            row_count: aggregations.length,
+            ...(unnarrowed
+              ? {
+                  term_universe: `top ${UNNARROWED_GROUPED_RANK_CAP} search terms per marketplace by search_frequency_rank (no search_terms, intent_ids or ASIN filter given)`,
+                }
+              : {}),
+          },
         };
       }
 
@@ -257,6 +280,19 @@ export function registerBrandAnalyticsGetCompetitiveLandscapeTool(registry: Tool
         weak_leader_max_conversion_share: Number(weakLeaderMax),
         weak_leader_min_search_volume_rank: Number(weakLeaderMinRank),
         weak_leader_require_my_presence: weakLeaderRequireMine ? 1 : 0,
+        // Exact shortcut for unnarrowed calls: output is the `limit` terms with the smallest
+        // search_frequency_rank (min across marketplaces), and every such term ranks <= limit
+        // in at least one marketplace, so only those terms are read. A term's rows in all
+        // scoped marketplaces are kept, so its aggregates are unchanged.
+        st_term_prefilter_sql: unnarrowed
+          ? `src.search_term IN (
+              SELECT t.search_term FROM staging.ba_search_terms AS t
+              WHERE ${searchTermsSourceScopeSql(allowedCompanyIds, sqlStringArrayExpr(marketplaces), 't')}
+                AND t.is_deleted = 0
+                AND t.week_start = (SELECT max(week_start) FROM staging.ba_search_terms)
+                AND t.search_frequency_rank <= ${Number(query.limit ?? 100)}
+            )`
+          : '1',
       });
 
       const result = await executeBrandAnalyticsQuery(rendered, SPILL_SETTINGS);
