@@ -1,6 +1,6 @@
 {
   "name": "search_neonpanel_project_url",
-  "description": "Search for NeonPanel projects (Purchase Orders, FBA Shipments, Assembly Orders, etc.) and get their URLs.\n\nSEARCH OPTIONS:\n1. GENERAL SEARCH (search): Searches across project name, reference number, AND project key - USE THIS FOR EASIEST SEARCH\n   - Example: \"12345\" will find any project with \"12345\" in name, ref, or key\n   - Example: \"FBA\" will find all FBA shipments\n   - Searches are case-insensitive partial matches\n\n2. SPECIFIC FIELD SEARCH (project_name/project_ref_number/project_key): Search only one specific field\n   - project_name: Batch/project name (e.g., \"12/11/2025 DP_KP_HmP_SC KAI Sea-GYR3\")\n   - project_ref_number: Reference/order number (e.g., \"4024523804758\")\n   - project_key: System key format ProjectType-ID (e.g., \"FbaInboundShipment-40358\")\n\nRECOMMENDATION: Use 'search' parameter for flexibility unless you need exact field matching.",
+  "description": "Search for NeonPanel documents (Purchase Orders, Invoices, Bills, Shipments, FBA/AWD Shipments, Adjustments, Assembly Orders) and get their current board stage and URL (https://my.neonpanel.com/app/documents/{resource}?doc={ref}).\n\nSEARCH OPTIONS:\n1. GENERAL SEARCH (search): Searches across project name, reference number, AND project key - USE THIS FOR EASIEST SEARCH\n   - Example: \"12345\" will find any project with \"12345\" in name, ref, or key\n   - Example: \"FBA\" will find all FBA shipments\n   - Searches are case-insensitive partial matches\n\n2. SPECIFIC FIELD SEARCH (project_name/project_ref_number/project_key): Search only one specific field\n   - project_name: Batch/project name (e.g., \"12/11/2025 DP_KP_HmP_SC KAI Sea-GYR3\")\n   - project_ref_number: Reference/order number (e.g., \"4024523804758\")\n   - project_key: System key format ProjectType-ID (e.g., \"FbaInboundShipment-40358\")\n\nRECOMMENDATION: Use 'search' parameter for flexibility unless you need exact field matching.\n\nProject key types: InventoryOrder, InvoiceV2, Bill, Shipment, Adjustment, AwdInboundShipment, FbaInboundShipment, AssemblyOrder.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -28,6 +28,8 @@
         "description": "Filter by company ID(s). Required."
       }
     },
-    "required": ["company_id"]
+    "required": [
+      "company_id"
+    ]
   }
 }
