@@ -22,3 +22,7 @@ tmp/
 
 # Local one-off exports
 Fba_replenishment_list.csv
+
+# Local-only: OAuth redirect captures and per-company data snapshots (repo is public)
+.tmp/
+snapshots/service-coa-mapping.*.json
