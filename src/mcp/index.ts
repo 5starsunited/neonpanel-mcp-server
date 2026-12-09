@@ -5,6 +5,7 @@ import { ToolRegistry } from '../tools/types';
 import { registerAthenaTools } from '../tools/athena_tools';
 import { registerNeonPanelTools } from '../tools/neonpanel';
 import { registerProjectManagementTools } from '../tools/project_management';
+import { registerCatalogTools } from '../tools/catalog';
 import { userTokenProvider, type UserTokenProvider } from '../auth/user-token-provider';
 import { logger } from '../logging/logger';
 
@@ -298,6 +299,7 @@ export function createRpcDispatcher(options: RpcFactoryOptions = {}): RpcDispatc
   registerAthenaTools(registry);
   registerNeonPanelTools(registry);
   registerProjectManagementTools(registry);
+  registerCatalogTools(registry);
   const provider = options.userTokenProvider ?? userTokenProvider;
 
   return RpcDispatcher.fromRecord({
