@@ -179,6 +179,43 @@ export function unwrapToolArguments(raw: unknown): unknown {
   return current;
 }
 
+function schemaAllowsType(schema: unknown, wanted: 'array' | 'object'): boolean {
+  if (!schema || typeof schema !== 'object') return false;
+  const record = schema as Record<string, unknown>;
+  const type = record.type;
+  if (type === wanted || (Array.isArray(type) && type.includes(wanted))) return true;
+  const candidates = (record.anyOf ?? record.oneOf) as unknown[] | undefined;
+  return Array.isArray(candidates) && candidates.some((candidate) => schemaAllowsType(candidate, wanted));
+}
+
+/**
+ * Some clients send nested arguments as JSON text (e.g. rows: "[{...}]"), notably when
+ * their cached tool schema predates the field. Parse top-level string values back into
+ * arrays/objects, but only where the advertised input schema expects that type.
+ */
+export function parseJsonStringArguments(args: unknown, inputSchema?: Record<string, unknown>): unknown {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+  const properties = inputSchema?.properties as Record<string, unknown> | undefined;
+  if (!properties) return args;
+
+  const result: Record<string, unknown> = { ...(args as Record<string, unknown>) };
+  for (const [key, value] of Object.entries(result)) {
+    if (typeof value !== 'string') continue;
+    const trimmed = value.trim();
+    const wanted = trimmed.startsWith('[') ? 'array' : trimmed.startsWith('{') ? 'object' : undefined;
+    if (!wanted || !schemaAllowsType(properties[key], wanted)) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (wanted === 'array' ? Array.isArray(parsed) : parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        result[key] = parsed;
+      }
+    } catch {
+      // leave the string for schema validation to report
+    }
+  }
+  return result;
+}
+
 const DEFAULT_QUERY_KEYS = new Set(['filters', 'limit', 'sort', 'aggregation', 'cursor']);
 
 function queryKeysFromInputSchema(inputSchema: unknown): Set<string> {
@@ -336,7 +373,9 @@ export function createRpcDispatcher(options: RpcFactoryOptions = {}): RpcDispatc
           tool.specJson?.inputSchema,
         );
 
-        const args = tool.inputSchema.parse(finalArguments);
+        const args = tool.inputSchema.parse(
+          parseJsonStringArguments(finalArguments, registry.getInputJsonSchema(parsed.name)),
+        );
         const userToken = await provider.getToken(context.validatedToken);
         const toolResult = await tool.execute(args, {
           accessToken: context.token,

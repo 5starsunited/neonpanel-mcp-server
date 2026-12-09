@@ -203,33 +203,46 @@ export class ToolRegistry {
     return description.slice(0, cut).trimEnd() + ' …';
   }
 
+  /** The input JSON schema advertised in tools/list (flattened, root type object). */
+  getInputJsonSchema(name: string): Record<string, unknown> | undefined {
+    const tool = this.tools.get(name);
+    return tool ? this.buildInputJsonSchema(tool) : undefined;
+  }
+
+  private buildInputJsonSchema(tool: ToolDefinition): Record<string, unknown> {
+    const spec = tool.specJson;
+
+    const jsonSchema =
+      spec?.inputSchema ??
+      (zodToJsonSchema(tool.inputSchema, {
+        name: `${tool.name}Input`,
+        target: 'openApi3',
+      }) as any);
+
+    // Flatten the schema - extract the actual schema from $ref if present
+    let inputSchema: Record<string, unknown>;
+    if ((jsonSchema as any).$ref && (jsonSchema as any).definitions) {
+      const refKey = (jsonSchema as any).$ref.replace('#/definitions/', '');
+      inputSchema = (jsonSchema as any).definitions[refKey] || (jsonSchema as any);
+    } else {
+      inputSchema = jsonSchema as Record<string, unknown>;
+    }
+
+    // Some strict tool validators require the root schema type to be exactly "object".
+    // Guard against schemas that flatten to a $ref-only or otherwise non-object shape.
+    inputSchema = this.normalizeToolInputSchema(inputSchema);
+
+    // Flatten { query: { filters, limit, ... } } → { filters, limit, ... } in the
+    // emitted schema so AI clients can send the simple flat shape.
+    inputSchema = this.flattenQueryWrapper(inputSchema);
+
+    return inputSchema;
+  }
+
   list(): ToolListEntry[] {
     return Array.from(this.tools.values()).map((tool) => {
       const spec = tool.specJson;
-
-      const jsonSchema =
-        spec?.inputSchema ??
-        (zodToJsonSchema(tool.inputSchema, {
-          name: `${tool.name}Input`,
-          target: 'openApi3',
-        }) as any);
-
-      // Flatten the schema - extract the actual schema from $ref if present
-      let inputSchema: Record<string, unknown>;
-      if ((jsonSchema as any).$ref && (jsonSchema as any).definitions) {
-        const refKey = (jsonSchema as any).$ref.replace('#/definitions/', '');
-        inputSchema = (jsonSchema as any).definitions[refKey] || (jsonSchema as any);
-      } else {
-        inputSchema = jsonSchema as Record<string, unknown>;
-      }
-
-      // Some strict tool validators require the root schema type to be exactly "object".
-      // Guard against schemas that flatten to a $ref-only or otherwise non-object shape.
-      inputSchema = this.normalizeToolInputSchema(inputSchema);
-
-      // Flatten { query: { filters, limit, ... } } → { filters, limit, ... } in the
-      // emitted schema so AI clients can send the simple flat shape.
-      inputSchema = this.flattenQueryWrapper(inputSchema);
+      const inputSchema = this.buildInputJsonSchema(tool);
 
       const isConsequential =
         spec?.isConsequential ?? tool.isConsequential ?? this.inferConsequentiality(tool.name);

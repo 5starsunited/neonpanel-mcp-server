@@ -80,3 +80,45 @@ test('normalizeToolCallArguments wraps flattened query fields from input schema'
     debug_sql: true,
   });
 });
+
+test('parseJsonStringArguments parses JSON text only where the schema expects array/object', async () => {
+  const { parseJsonStringArguments } = await import('../src/mcp/index');
+  const schema = {
+    type: 'object',
+    properties: {
+      rows: { type: 'array', items: { type: 'object' } },
+      changes: { anyOf: [{ type: 'object' }, { type: 'null' }] },
+      search: { type: 'string' },
+    },
+  };
+  const out = parseJsonStringArguments(
+    { rows: '[{"service_id":1}]', changes: '{"delete":[5]}', search: '[literal]', other: '[1]' },
+    schema,
+  ) as Record<string, unknown>;
+  assert.deepEqual(out.rows, [{ service_id: 1 }]);
+  assert.deepEqual(out.changes, { delete: [5] });
+  assert.equal(out.search, '[literal]');
+  assert.equal(out.other, '[1]');
+  assert.equal((parseJsonStringArguments({ rows: '[broken' }, schema) as any).rows, '[broken');
+});
+
+test('create_invoice accepts rows sent as JSON text end to end through the registry schema', async () => {
+  const { parseJsonStringArguments } = await import('../src/mcp/index');
+  const { ToolRegistry } = await import('../src/tools/types');
+  const { registerProjectManagementTools } = await import('../src/tools/project_management');
+  const { createInvoiceInputSchema, updateInvoiceInputSchema } = await import('../src/tools/project_management/schemas');
+  const registry = new ToolRegistry();
+  registerProjectManagementTools(registry);
+
+  const created = createInvoiceInputSchema.parse(parseJsonStringArguments(
+    { company_id: 82, ref_number: 'X', rows: '[{"service_id":46766,"quantity":1,"amount":5}]' },
+    registry.getInputJsonSchema('project_management_create_invoice'),
+  ));
+  assert.equal(created.rows?.[0]?.service_id, 46766);
+
+  const updated = updateInvoiceInputSchema.parse(parseJsonStringArguments(
+    { company_id: 82, invoice_id: 1, rows: '{"delete":[5]}' },
+    registry.getInputJsonSchema('project_management_update_invoice'),
+  ));
+  assert.deepEqual(updated.rows?.delete, [5]);
+});
