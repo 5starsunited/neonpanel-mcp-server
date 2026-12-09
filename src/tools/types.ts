@@ -217,6 +217,9 @@ export class ToolRegistry {
       (zodToJsonSchema(tool.inputSchema, {
         name: `${tool.name}Input`,
         target: 'openApi3',
+        // Inline repeated sub-schemas: the root is flattened out of `definitions` below,
+        // so relative "#/definitions/..." refs would dangle for clients.
+        $refStrategy: 'none',
       }) as any);
 
     // Flatten the schema - extract the actual schema from $ref if present
