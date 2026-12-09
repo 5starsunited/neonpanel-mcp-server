@@ -11,6 +11,7 @@ const inputSchema = z.object({
   project_name: z.string().optional(),
   project_ref_number: z.string().optional(),
   project_key: z.string().optional(),
+  include_legacy_invoices: z.boolean().optional(),
 }).refine(
   (data) => data.search || data.project_name || data.project_ref_number || data.project_key,
   {
@@ -29,6 +30,30 @@ export function buildQueryParams(input: Input): Record<string, string> {
     param_project_name: input.search ? '' : input.project_name ?? '',
     param_project_ref_number: input.search ? '' : input.project_ref_number ?? '',
     param_project_key: input.search ? '' : input.project_key ?? '',
+    param_include_legacy_invoices: input.include_legacy_invoices ? '1' : '0',
+  };
+}
+
+// np_doc_type (etl.project_list) -> the MCP tool that reads that document through the API.
+const GET_TOOL_BY_DOC_TYPE: Record<string, { tool: string; id_param: string }> = {
+  inventoryOrder: { tool: 'project_management_get_inventory_order', id_param: 'inventory_order_id' },
+  assemblyOrder: { tool: 'project_management_get_assembly_order', id_param: 'assembly_order_id' },
+  bill: { tool: 'project_management_get_bill', id_param: 'bill_id' },
+  shipment: { tool: 'project_management_get_shipment', id_param: 'shipment_id' },
+  adjustment: { tool: 'project_management_get_adjustment', id_param: 'adjustment_id' },
+  invoice: { tool: 'project_management_get_invoice', id_param: 'invoice_id' },
+};
+
+/** Adds get_tool: { tool, arguments } so agents can open the document via the API (null for legacy V1 invoices). */
+export function withGetTool(row: Record<string, unknown>): Record<string, unknown> {
+  const target = GET_TOOL_BY_DOC_TYPE[String(row.np_doc_type ?? '')];
+  const id = row.np_doc_id === null || row.np_doc_id === undefined ? NaN : Number(row.np_doc_id);
+  const companyId = Number(row.company_id);
+  return {
+    ...row,
+    get_tool: target && Number.isFinite(id)
+      ? { tool: target.tool, arguments: { company_id: companyId, [target.id_param]: id } }
+      : null,
   };
 }
 
@@ -62,7 +87,7 @@ export function registerSearchNeonpanelProjectUrl(registry: ToolRegistry) {
       });
 
       return {
-        items: result.rows || [],
+        items: (result.rows || []).map((row) => withGetTool(row as Record<string, unknown>)),
         meta: {
           query: input,
           row_count: result.rows?.length || 0,
