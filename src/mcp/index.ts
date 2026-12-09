@@ -179,11 +179,12 @@ export function unwrapToolArguments(raw: unknown): unknown {
   return current;
 }
 
-function schemaAllowsType(schema: unknown, wanted: 'array' | 'object'): boolean {
+function schemaAllowsType(schema: unknown, wanted: 'array' | 'object' | 'boolean' | 'null' | 'string'): boolean {
   if (!schema || typeof schema !== 'object') return false;
   const record = schema as Record<string, unknown>;
   const type = record.type;
   if (type === wanted || (Array.isArray(type) && type.includes(wanted))) return true;
+  if (wanted === 'null' && record.nullable === true) return true;
   const candidates = (record.anyOf ?? record.oneOf) as unknown[] | undefined;
   return Array.isArray(candidates) && candidates.some((candidate) => schemaAllowsType(candidate, wanted));
 }
@@ -191,7 +192,8 @@ function schemaAllowsType(schema: unknown, wanted: 'array' | 'object'): boolean 
 /**
  * Some clients send nested arguments as JSON text (e.g. rows: "[{...}]"), notably when
  * their cached tool schema predates the field. Parse top-level string values back into
- * arrays/objects, but only where the advertised input schema expects that type.
+ * arrays/objects/booleans/null, but only where the advertised input schema expects that type
+ * (and, for "true"/"false"/"null", never where a string is also allowed).
  */
 export function parseJsonStringArguments(args: unknown, inputSchema?: Record<string, unknown>): unknown {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
@@ -202,6 +204,16 @@ export function parseJsonStringArguments(args: unknown, inputSchema?: Record<str
   for (const [key, value] of Object.entries(result)) {
     if (typeof value !== 'string') continue;
     const trimmed = value.trim();
+    const lowered = trimmed.toLowerCase();
+    const schema = properties[key];
+    if ((lowered === 'true' || lowered === 'false') && schemaAllowsType(schema, 'boolean') && !schemaAllowsType(schema, 'string')) {
+      result[key] = lowered === 'true';
+      continue;
+    }
+    if (lowered === 'null' && schemaAllowsType(schema, 'null') && !schemaAllowsType(schema, 'string')) {
+      result[key] = null;
+      continue;
+    }
     const wanted = trimmed.startsWith('[') ? 'array' : trimmed.startsWith('{') ? 'object' : undefined;
     if (!wanted || !schemaAllowsType(properties[key], wanted)) continue;
     try {

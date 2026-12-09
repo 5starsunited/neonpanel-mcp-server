@@ -122,3 +122,20 @@ test('create_invoice accepts rows sent as JSON text end to end through the regis
   ));
   assert.deepEqual(updated.rows?.delete, [5]);
 });
+
+test('parseJsonStringArguments turns "true"/"false"/"null" into booleans/null only for boolean fields', async () => {
+  const { parseJsonStringArguments } = await import('../src/mcp/index');
+  const { ToolRegistry } = await import('../src/tools/types');
+  const { registerProjectManagementTools } = await import('../src/tools/project_management');
+  const { updateInvoiceInputSchema } = await import('../src/tools/project_management/schemas');
+  const registry = new ToolRegistry();
+  registerProjectManagementTools(registry);
+
+  const out = updateInvoiceInputSchema.parse(parseJsonStringArguments(
+    { company_id: 82, invoice_id: 1, services_closed_at: 'true', info_closed_at: 'null', name: 'true' },
+    registry.getInputJsonSchema('project_management_update_invoice'),
+  ));
+  assert.equal(out.services_closed_at, true);
+  assert.equal(out.info_closed_at, null);
+  assert.equal(out.name, 'true');
+});
