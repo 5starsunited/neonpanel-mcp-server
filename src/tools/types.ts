@@ -13,6 +13,7 @@ export type ToolSecurityScheme =
     };
 
 const DEFAULT_MCP_SCOPE = 'neonpanel.mcp';
+const PARAM_DESCRIPTION_MAX_CHARS = 250;
 
 function getAdvertisedOauthScopes(): string[] {
   const configured = config.neonpanel.requiredScopes;
@@ -242,6 +243,27 @@ export class ToolRegistry {
     return inputSchema;
   }
 
+  /** Lean mode: cap parameter descriptions inside a schema (returns a copy; specs are shared). */
+  private trimSchemaDescriptions(schema: Record<string, unknown>): Record<string, unknown> {
+    const max = PARAM_DESCRIPTION_MAX_CHARS;
+    const walk = (node: unknown): unknown => {
+      if (Array.isArray(node)) return node.map(walk);
+      if (!node || typeof node !== 'object') return node;
+      const out: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+        if (key === 'description' && typeof value === 'string' && value.length > max) {
+          const head = value.slice(0, max);
+          const stop = head.lastIndexOf('. ');
+          out[key] = (stop >= max * 0.5 ? head.slice(0, stop + 1) : head.slice(0, head.lastIndexOf(' ')).trimEnd() + ' …');
+        } else {
+          out[key] = walk(value);
+        }
+      }
+      return out;
+    };
+    return walk(schema) as Record<string, unknown>;
+  }
+
   list(): ToolListEntry[] {
     return Array.from(this.tools.values()).map((tool) => {
       const spec = tool.specJson;
@@ -252,25 +274,32 @@ export class ToolRegistry {
       const oauthScopes = getAdvertisedOauthScopes();
       const lean = config.mcp.leanToolList;
 
+      // Never mark tools 'private': in ChatGPT (openai/visibility, deprecated) that hides a
+      // tool from the model entirely, which hid every write tool. readOnlyHint carries the
+      // read/write distinction for clients that ask the user before side effects.
       const entry: ToolListEntry = {
         name: tool.name,
         description: this.trimDescription(spec?.description ?? tool.description),
         _meta: {
-          'openai/visibility': isConsequential ? 'private' : 'public',
           securitySchemes: [{ type: 'oauth2', scopes: oauthScopes }],
         },
         annotations: {
-          title: tool.name,
           readOnlyHint: !isConsequential,
           idempotentHint: !isConsequential,
           destructiveHint: false,
           openWorldHint: false,
         },
-        is_consequential: isConsequential,
         isConsequential,
-        'x-openai-isConsequential': isConsequential,
-        inputSchema,
+        inputSchema: lean ? this.trimSchemaDescriptions(inputSchema) : inputSchema,
       };
+
+      // Legacy aliases and a title that only repeats the name: kept in the full list,
+      // dropped in lean mode (they were ~25 KB of the payload across all tools).
+      if (!lean) {
+        entry.annotations = { title: tool.name, ...entry.annotations };
+        entry.is_consequential = isConsequential;
+        entry['x-openai-isConsequential'] = isConsequential;
+      }
 
       // Lean mode: outputSchema and examples aren't used for tool selection, so
       // omit them from tools/list to shrink the per-turn payload. tools/call

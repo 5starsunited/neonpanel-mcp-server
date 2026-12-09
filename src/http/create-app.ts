@@ -281,9 +281,9 @@ export function createApp(deps: AppDependencies): Application {
         description: tool.description,
         // Visibility/safety hints for ChatGPT connectors.
         // We pass through several common fields to maximize compatibility.
-        is_consequential: tool.is_consequential,
+        is_consequential: tool.isConsequential,
         isConsequential: tool.isConsequential,
-        'x-openai-isConsequential': tool['x-openai-isConsequential'],
+        'x-openai-isConsequential': tool.isConsequential,
         annotations: tool.annotations,
         input_schema: tool.inputSchema,
         output_schema: tool.outputSchema,
