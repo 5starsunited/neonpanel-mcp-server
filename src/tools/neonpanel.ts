@@ -310,7 +310,7 @@ const createDocumentsByPdfInputSchema = z.object({
   type: importTypeEnum,
   file: z.object({
     name: z.string().min(1, 'file.name is required'),
-    link: z.string().url('file.link must be a valid URL'),
+    link: z.string().url('file.link must be a valid URL').refine((v) => v.startsWith('https://'), 'file.link must be a public https URL'),
   }),
 }).refine((d) => d.company_id || d.companyUuid, { message: 'Provide company_id or companyUuid' });
 
@@ -918,7 +918,7 @@ export function registerNeonPanelTools(registry: ToolRegistry) {
     })
     .register({
       name: 'cogs_get_inventory_cogs',
-      description: 'Retrieve cost of goods sold (COGS) for an inventory item (NeonPanel: GET /api/v1/companies/{uuid}/inventory-items/{id}/cogs).\n\nReturns: company, inventory, currency, amount (total COGS), lost_amount, total_amount, quantity, and paginated details[] of sales documents. Each sale has: document (type/link/status/date/ref_number), currency, amount, quantity, and details[] of cost batches written off (type: "Purchase Price" etc., batch document, amount, quantity).\n\nRequired: startDate (YYYY-MM-DD). endDate defaults to today.\n\nPagination: page (default 1), per_page (10–60, default 30).\n\nCOGS = cost of inventory consumed by sales. For manufacturing/purchase costs independent of sales, use cogs_get_inventory_landed_cost. For FIFO COGS analysis via Athena, use cogs_analyze_fifo_cogs.',
+      description: 'Retrieve cost of goods sold (COGS) for an inventory item (NeonPanel: GET /api/v1/companies/{uuid}/inventory-items/{id}/cogs).\n\nReturns: company, inventory, currency, amount (total COGS), lost_amount, total_amount, quantity, and paginated details[] of sales documents. Each sale has: document (type/link/stage/date/ref_number; link and stage only for new-system documents), currency, amount, quantity, and details[] of cost batches written off (type: "Purchase Price" etc., batch document, amount, quantity).\n\nRequired: startDate (YYYY-MM-DD). endDate defaults to today.\n\nPagination: page (default 1), per_page (10–60, default 30).\n\nCOGS = cost of inventory consumed by sales. For manufacturing/purchase costs independent of sales, use cogs_get_inventory_landed_cost. For FIFO COGS analysis via Athena, use cogs_analyze_fifo_cogs.',
       isConsequential: false,
       inputSchema: inventoryCogsInputSchema,
       outputSchema: inventoryCogsOutputSchema,
@@ -949,7 +949,7 @@ export function registerNeonPanelTools(registry: ToolRegistry) {
     })
     .register({
       name: 'import_get_instructions',
-      description: 'Retrieve document upload instructions for a supported import type (NeonPanel: GET /api/v1/import/{type}/instructions).\n\nReturns: attributes (object with parameter names as keys and descriptions as values) and general (text with specifications and tips).\n\nCurrently only type="bill" is supported. Use the returned attribute names/descriptions to build the JSON payload for import_create_documents.\n\nWorkflow: 1) Call this tool → 2) Build document data object → 3) Call import_create_documents or import_create_documents_by_pdf.',
+      description: 'DEPRECATED (NeonPanel API 1.3.0): import may change without notice; prefer project_management_create_bill. Retrieve document upload instructions for a supported import type (NeonPanel: GET /api/v1/import/{type}/instructions).\n\nReturns: attributes (object with parameter names as keys and descriptions as values) and general (text with specifications and tips).\n\nCurrently only type="bill" is supported. Use the returned attribute names/descriptions to build the JSON payload for import_create_documents.\n\nWorkflow: 1) Call this tool → 2) Build document data object → 3) Call import_create_documents or import_create_documents_by_pdf.',
       isConsequential: false,
       inputSchema: importInstructionsInputSchema,
       outputSchema: importInstructionsOutputSchema,
@@ -971,7 +971,7 @@ export function registerNeonPanelTools(registry: ToolRegistry) {
     })
     .register({
       name: 'import_create_documents',
-      description: 'Create documents for a company from a structured JSON payload (NeonPanel: POST /api/v1/companies/{uuid}/create/{type}).\n\nReturns: request_id (UUID), status ("queued"/"processing"/"done"/"error"), and documents[] array of created documents.\n\nThe data object structure must match the schema from import_get_instructions. Currently only type="bill" is supported.\n\nWorkflow: 1) import_get_instructions → 2) Build data payload → 3) This tool → 4) If status is not "done", poll with import_check_status using the returned request_id.',
+      description: 'DEPRECATED (NeonPanel API 1.3.0): import may change without notice; prefer project_management_create_bill. Create documents for a company from a structured JSON payload (NeonPanel: POST /api/v1/companies/{uuid}/create/{type}).\n\nReturns: request_id (40-char hex), status ("queued"/"processing"/"done"/"error"), and documents[] array of created documents.\n\nThe data object structure must match the schema from import_get_instructions. Currently only type="bill" is supported.\n\nWorkflow: 1) import_get_instructions → 2) Build data payload → 3) This tool → 4) If status is not "done", poll with import_check_status using the returned request_id.',
       isConsequential: true,
       inputSchema: createDocumentsInputSchema,
       outputSchema: createDocumentsOutputSchema,
@@ -1000,7 +1000,7 @@ export function registerNeonPanelTools(registry: ToolRegistry) {
     })
     .register({
       name: 'import_create_documents_by_pdf',
-      description: 'Create documents for a company by providing a downloadable PDF link (NeonPanel: POST /api/v1/companies/{uuid}/import/{type}/pdf).\n\nProvide a file object with name (original filename) and link (short-lived URL for the server to download the PDF).\n\nReturns: request_id (UUID) and status ("queued"/"processing"). This is asynchronous — after receiving the response, WAIT 15 seconds then poll import_check_status with the request_id. Continue polling every 5 seconds until status is "done" or "error".\n\nCurrently only type="bill" is supported.',
+      description: 'DEPRECATED (NeonPanel API 1.3.0): import may change without notice; prefer project_management_create_bill. Create documents for a company by providing a downloadable PDF link (NeonPanel: POST /api/v1/companies/{uuid}/import/{type}/pdf).\n\nProvide a file object with name (original filename) and link (public https URL without redirects that the server downloads).\n\nReturns: request_id (40-char hex) and status ("queued"/"processing"). This is asynchronous — after receiving the response, WAIT 15 seconds then poll import_check_status with the request_id. Continue polling every 5 seconds until status is "done" or "error".\n\nCurrently only type="bill" is supported.',
       isConsequential: true,
       inputSchema: createDocumentsByPdfInputSchema,
       outputSchema: createDocumentsByPdfOutputSchema,
@@ -1032,7 +1032,7 @@ export function registerNeonPanelTools(registry: ToolRegistry) {
     })
     .register({
       name: 'import_check_status',
-      description: 'Poll the processing status of a previously uploaded document import (NeonPanel: GET /api/v1/companies/{uuid}/import/{type}/status/{requestId}).\n\nReturns: request_id, status ("queued"/"processing"/"done"/"error"), and documents[] when done.\n\nPolling behaviour: If processing is not finished, the server returns HTTP 202 with a Retry-After header (default 5 seconds). WAIT the indicated seconds then poll again. When status is "done", the documents array contains the created Document objects (type, link, status, ref_number, date).\n\nWorkflow: import_create_documents or import_create_documents_by_pdf → wait 15s → this tool → repeat every 5s until done/error.',
+      description: 'DEPRECATED (NeonPanel API 1.3.0): import may change without notice; prefer project_management_create_bill. Poll the processing status of a previously uploaded document import (NeonPanel: GET /api/v1/companies/{uuid}/import/{type}/status/{requestId}).\n\nReturns: request_id, status ("queued"/"processing"/"done"/"error"), and documents[] when done.\n\nPolling behaviour: If processing is not finished, the server returns HTTP 202 with a Retry-After header (default 5 seconds). WAIT the indicated seconds then poll again. When status is "done", the documents array contains the created Document objects (type, link, stage, ref_number, date).\n\nWorkflow: import_create_documents or import_create_documents_by_pdf → wait 15s → this tool → repeat every 5s until done/error.',
       isConsequential: false,
       inputSchema: checkImportStatusInputSchema,
       outputSchema: checkImportStatusOutputSchema,

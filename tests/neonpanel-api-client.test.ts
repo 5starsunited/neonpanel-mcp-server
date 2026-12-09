@@ -34,3 +34,14 @@ test('array query params use [] so PHP parses single items as arrays; stack trac
   assert.match(seen[0], /company_uuids\[\]=a&company_uuids\[\]=b/);
   assert.match(seen[0], /periodicity=total/);
 });
+
+test('422 field errors and 403 get a readable summary in the error message', async () => {
+  const { describeErrorPayload } = await import('../src/clients/neonpanel-api');
+  assert.equal(
+    describeErrorPayload(422, { message: 'x', errors: { ref_number: ['This ref number is already used by another document'], market: ['The tab is closed, reopen it to edit this field'] } }),
+    ': Field errors — ref_number: This ref number is already used by another document; market: The tab is closed, reopen it to edit this field',
+  );
+  assert.equal(describeErrorPayload(404, { message: 'Invoice not found.', errors: [] }), ': Invoice not found');
+  assert.match(describeErrorPayload(403, { message: 'You do not have permission to access this company.' }), /access this company\. The user lacks access/);
+  assert.equal(describeErrorPayload(500, 'oops'), '');
+});

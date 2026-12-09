@@ -49,7 +49,8 @@ export async function neonPanelRequest<TResponse>(options: NeonPanelRequestOptio
                         ? errorPayload.error.code 
                         : 'neonpanel_api_error';
       const detail = errorPayload ? ` — ${JSON.stringify(redactServerInternals(errorPayload))}` : '';
-      throw new NeonPanelApiError(`NeonPanel API request failed (${response.status} ${method} ${url})${detail}`, {
+      const hint = describeErrorPayload(response.status, errorPayload);
+      throw new NeonPanelApiError(`NeonPanel API request failed (${response.status} ${method} ${url})${hint}${detail}`, {
         status: response.status,
         code: errorCode,
         details: redactServerInternals(errorPayload),
@@ -82,6 +83,30 @@ export async function neonPanelRequest<TResponse>(options: NeonPanelRequestOptio
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Readable summary of a NeonPanel error: 422 field errors as "field: message" and
+ * a permission hint on 403, so agents can fix the input without parsing JSON.
+ */
+export function describeErrorPayload(status: number, payload: unknown): string {
+  if (!payload || typeof payload !== 'object') return '';
+  const { message, errors } = payload as { message?: unknown; errors?: unknown };
+  const parts: string[] = [];
+
+  if (errors && typeof errors === 'object' && !Array.isArray(errors)) {
+    const fieldErrors = Object.entries(errors as Record<string, unknown>)
+      .map(([field, messages]) => `${field}: ${(Array.isArray(messages) ? messages : [messages]).map(String).join(' ')}`);
+    if (fieldErrors.length > 0) parts.push(`Field errors — ${fieldErrors.join('; ')}`);
+  }
+  if (parts.length === 0 && typeof message === 'string' && message.trim()) {
+    parts.push(message.trim());
+  }
+  if (status === 403) {
+    parts.push('The user lacks access to this company or the permission for this action in it (see account_list_permissions)');
+  }
+
+  return parts.length > 0 ? `: ${parts.map((part) => part.replace(/\.+$/, '')).join('. ')}` : '';
 }
 
 const SERVER_INTERNAL_KEYS = new Set(['trace', 'exception', 'file', 'line', 'stack', 'stacktrace']);
