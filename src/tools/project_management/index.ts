@@ -3,23 +3,23 @@ import type { ProjectType } from './adapters';
 import type { ToolRegistry } from '../types';
 import { resolveCompanyUuid } from '../neonpanel-common';
 import { projectAdapters } from './adapters';
+import { registerInvoiceTools } from './invoices';
+import { registerDocumentStagesTool } from './stages';
 import {
   createAdjustmentInputSchema,
   createAssemblyOrderInputSchema,
   createBillInputSchema,
   createInventoryOrderInputSchema,
-  createInvoiceInputSchema,
   createShipmentInputSchema,
   getAdjustmentInputSchema,
   getAssemblyOrderInputSchema,
   getBillInputSchema,
   getInventoryOrderInputSchema,
-  getInvoiceInputSchema,
   getShipmentInputSchema,
   listAdjustmentsInputSchema,
   listAssemblyOrdersInputSchema,
   listBillsInputSchema,
-  listInvoicesInputSchema,
+  listCustomersInputSchema,
   listInventoryOrdersInputSchema,
   listPaymentRequestsInputSchema,
   listPaymentTermsInputSchema,
@@ -33,7 +33,6 @@ import {
   updateAssemblyOrderInputSchema,
   updateBillInputSchema,
   updateInventoryOrderInputSchema,
-  updateInvoiceInputSchema,
   updatePaymentRequestInputSchema,
   updateShipmentInputSchema,
 } from './schemas';
@@ -56,7 +55,7 @@ function requireProjectCollectionPath(pathFactory: ((companyUuid: string) => str
   return pathFactory;
 }
 
-type BillDocumentType = 'InventoryOrder' | 'AssemblyOrder' | 'Shipment' | 'Invoice';
+type BillDocumentType = 'InventoryOrder' | 'AssemblyOrder' | 'Shipment';
 type BillDocumentLink = { type: BillDocumentType; id: number };
 type BillProjectPayload = { documents?: BillDocumentLink[] | null };
 
@@ -88,12 +87,44 @@ const companyIdentifierJsonSchema = {
   },
 };
 
+const TAB_FLAG_TYPE = ['boolean', 'null'];
+
+/** stage + <tab>_closed_at properties shared by document write tools (NeonPanel API 1.3.0). */
+function documentWorkflowJsonProperties(stageType: string, tabs: Record<string, string>) {
+  const tabProperties = Object.fromEntries(
+    Object.entries(tabs).map(([tab, fields]) => [
+      tab,
+      {
+        type: TAB_FLAG_TYPE,
+        description: `Tab with fields: ${fields}. true closes it (runs the same triggers as the UI, e.g. FIFO/postings; 422 if required fields are missing), false or null reopens it, omit to leave unchanged. Fields of a closed tab return 422: reopen it (false) in the same call as the edit, then close it in a second call.`,
+      },
+    ]),
+  );
+  return {
+    stage: {
+      type: 'string',
+      description: `Stage slug of type ${stageType} from project_management_document_stages (company-specific, never guess). Unknown on create falls back to the first stage; unknown on update returns 422.`,
+    },
+    ...tabProperties,
+  };
+}
+
+const REF_NUMBER_JSON = {
+  type: 'string',
+  minLength: 1,
+  description: 'Document reference. Required on create, unique per document type in the company; can be changed on update (info tab).',
+};
+
+const DOCUMENT_WRITE_NOTE =
+  ' ref_number is required on create and unique per document type; stage and <tab>_closed_at fields control the workflow (see parameters). No project task is created. The returned link opens only when this company is active in the NeonPanel web app.';
+
 const inventoryOrderProjectJsonSchema = {
   type: 'object',
   description: 'Inventory Order / Purchase Order payload.',
   properties: {
+    ...documentWorkflowJsonProperties('inventoryOrder', { info_closed_at: 'date_order_placed, vendor_id, payment_term_id, ref_number', items_closed_at: 'market, currency, details', manufacturing_closed_at: 'date_manufacturing_completed, warehouse_id' }),
     name: { type: ['string', 'null'], description: 'Free-text display name for the order.' },
-    ref_number: { type: 'string', description: 'Human-readable PO reference.' },
+    ref_number: REF_NUMBER_JSON,
     date_order_placed: { type: ['string', 'null'], pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Date the purchase order was placed (YYYY-MM-DD).' },
     date_manufacturing_completed: { type: ['string', 'null'], pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Date manufacturing was completed / goods were received (YYYY-MM-DD).' },
     market: { type: ['string', 'null'], minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2 marketplace/country code.' },
@@ -123,8 +154,9 @@ const billProjectJsonSchema = {
   type: 'object',
   description: 'Bill payload.',
   properties: {
+    ...documentWorkflowJsonProperties('bill', { info_closed_at: 'date, vendor_id, payment_term_id, market, documents, ref_number', services_closed_at: 'currency, details' }),
     name: { type: ['string', 'null'], description: 'Free-text display name for the bill.' },
-    ref_number: { type: 'string', description: 'Human-readable bill reference.' },
+    ref_number: REF_NUMBER_JSON,
     date: { type: ['string', 'null'], pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Bill date (YYYY-MM-DD).' },
     market: { type: ['string', 'null'], minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2 marketplace/country code.' },
     currency: { type: ['string', 'null'], minLength: 3, maxLength: 3, description: 'ISO 4217 currency code.' },
@@ -132,11 +164,11 @@ const billProjectJsonSchema = {
     payment_term_id: { type: ['integer', 'null'], minimum: 1, description: 'Payment term ID used to generate payment requests.' },
     documents: {
       type: ['array', 'null'],
-      description: 'Source documents linked to this bill. Send an array of {type,id} objects, not a JSON string. Supported types: InventoryOrder, Shipment, AssemblyOrder, Invoice. NeonPanel accepts one document type per upstream request; this MCP tool automatically splits mixed-type bill updates into separate requests.',
+      description: 'Source documents linked to this bill. Send an array of {type,id} objects, not a JSON string. Supported types: InventoryOrder, Shipment, AssemblyOrder (Invoice is no longer accepted). Without documents a bill accepts only expense/asset services; with documents, landed-cost services. NeonPanel accepts one document type per upstream request; this MCP tool automatically splits mixed-type bill updates into separate requests. documents: [] does not remove existing links.',
       items: {
         type: 'object',
         properties: {
-          type: { type: 'string', enum: ['InventoryOrder', 'AssemblyOrder', 'Shipment', 'Invoice'], description: 'Short class name of the referenced document.' },
+          type: { type: 'string', enum: ['InventoryOrder', 'AssemblyOrder', 'Shipment'], description: 'Short class name of the referenced document.' },
           id: { type: 'integer', minimum: 1, description: 'Primary key of the referenced document.' },
         },
         required: ['type', 'id'],
@@ -161,42 +193,13 @@ const billProjectJsonSchema = {
   additionalProperties: false,
 };
 
-const invoiceProjectJsonSchema = {
-  type: 'object',
-  description: 'Manual invoice payload. Only manual invoices can be updated via the API.',
-  properties: {
-    name: { type: ['string', 'null'], description: 'Free-text display name for the invoice.' },
-    transaction_date: { type: ['string', 'null'], pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Invoice transaction date (YYYY-MM-DD).' },
-    market: { type: ['string', 'null'], minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2 marketplace/country code.' },
-    currency: { type: ['string', 'null'], minLength: 3, maxLength: 3, description: 'ISO 4217 currency code.' },
-    warehouse_id: { type: ['integer', 'null'], minimum: 1, description: 'Warehouse ID associated with the invoice.' },
-    customer_id: { type: ['integer', 'null'], minimum: 1, description: 'Customer ID for the invoice.' },
-    sales_channel_id: { type: ['integer', 'null'], minimum: 1, description: 'Sales channel ID.' },
-    details: {
-      type: ['array', 'null'],
-      description: 'Invoice line items. On update, providing details replaces all existing line items. Positive quantity means stock sold; negative quantity means customer return. Each line requires service_id; add inventory_id when the line moves stock.',
-      items: {
-        type: 'object',
-        properties: {
-          inventory_id: { type: ['integer', 'null'], minimum: 1, description: 'Inventory record ID. Optional for service-only lines.' },
-          service_id: { type: 'integer', minimum: 1, description: 'Associated service ID. Required on every invoice line.' },
-          quantity: { type: 'integer', description: 'Display quantity. Positive=sold, negative=returned.' },
-          amount: { type: 'number', description: 'Total monetary amount for this line.' },
-        },
-        required: ['service_id', 'quantity', 'amount'],
-        additionalProperties: false,
-      },
-    },
-  },
-  additionalProperties: false,
-};
-
 const adjustmentProjectJsonSchema = {
   type: 'object',
   description: 'Inventory adjustment payload.',
   properties: {
+    ...documentWorkflowJsonProperties('adjustment', { info_closed_at: 'date, reason, warehouse_id, ref_number', items_closed_at: 'market, currency, details' }),
     name: { type: ['string', 'null'], description: 'Free-text display name for the adjustment.' },
-    ref_number: { type: 'string', description: 'Human-readable adjustment reference. Accepted on create only by NeonPanel.' },
+    ref_number: REF_NUMBER_JSON,
     date: { type: ['string', 'null'], pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Adjustment transaction date (YYYY-MM-DD).' },
     market: { type: ['string', 'null'], minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2 marketplace/country code.' },
     currency: { type: ['string', 'null'], minLength: 3, maxLength: 3, description: 'ISO 4217 currency code.' },
@@ -225,8 +228,9 @@ const shipmentProjectJsonSchema = {
   type: 'object',
   description: 'Manual shipment payload. Only manual shipments without a linked external document can be updated via the API.',
   properties: {
+    ...documentWorkflowJsonProperties('shipment', { info_closed_at: 'date_shipment_sent, origin_warehouse_id, destination_warehouse_id, ref_number', items_closed_at: 'origin_market, destination_market, items', received_closed_at: 'date_shipment_arrived' }),
     name: { type: ['string', 'null'], description: 'Free-text display name for the shipment.' },
-    ref_number: { type: 'string', description: 'Human-readable shipment reference. Accepted on create only by NeonPanel.' },
+    ref_number: REF_NUMBER_JSON,
     date_shipment_sent: { type: ['string', 'null'], pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Date the shipment was dispatched (YYYY-MM-DD).' },
     date_shipment_arrived: { type: ['string', 'null'], pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Date the shipment arrived at its destination (YYYY-MM-DD).' },
     origin_market: { type: ['string', 'null'], minLength: 2, maxLength: 2, description: 'ISO 3166-1 alpha-2 origin marketplace/country code.' },
@@ -280,21 +284,13 @@ function projectInputJsonSchema(
   };
 }
 
-const createInventoryOrderInputJsonSchema = projectInputJsonSchema(inventoryOrderProjectJsonSchema);
+const createInventoryOrderInputJsonSchema = projectInputJsonSchema(inventoryOrderProjectJsonSchema, undefined, ['ref_number']);
 const updateInventoryOrderInputJsonSchema = projectInputJsonSchema(inventoryOrderProjectJsonSchema, ['inventory_order_id', 'Inventory Order / Purchase Order ID.']);
-const createBillInputJsonSchema = projectInputJsonSchema(billProjectJsonSchema);
+const createBillInputJsonSchema = projectInputJsonSchema(billProjectJsonSchema, undefined, ['ref_number']);
 const updateBillInputJsonSchema = projectInputJsonSchema(billProjectJsonSchema, ['bill_id', 'Bill ID.']);
-const createInvoiceInputJsonSchema = projectInputJsonSchema({
-  ...invoiceProjectJsonSchema,
-  properties: {
-    ...invoiceProjectJsonSchema.properties,
-    ref_number: { type: 'string', minLength: 1, description: 'Human-readable invoice reference. Required when creating an invoice.' },
-  },
-}, undefined, ['ref_number']);
-const updateInvoiceInputJsonSchema = projectInputJsonSchema(invoiceProjectJsonSchema, ['invoice_id', 'Manual invoice ID.']);
-const createAdjustmentInputJsonSchema = projectInputJsonSchema(adjustmentProjectJsonSchema);
+const createAdjustmentInputJsonSchema = projectInputJsonSchema(adjustmentProjectJsonSchema, undefined, ['ref_number']);
 const updateAdjustmentInputJsonSchema = projectInputJsonSchema(adjustmentProjectJsonSchema, ['adjustment_id', 'Inventory adjustment ID.']);
-const createShipmentInputJsonSchema = projectInputJsonSchema(shipmentProjectJsonSchema);
+const createShipmentInputJsonSchema = projectInputJsonSchema(shipmentProjectJsonSchema, undefined, ['ref_number']);
 const updateShipmentInputJsonSchema = projectInputJsonSchema(shipmentProjectJsonSchema, ['shipment_id', 'Manual shipment ID.']);
 
 type CompanyScopedArgs = { company_id?: number; companyUuid?: string };
@@ -450,13 +446,13 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_create_inventory_order',
-      description: 'Create a NeonPanel Inventory Order / Purchase Order. Details use inventory_id, quantity, and price. payment_term_id may generate payment requests server-side.',
+      description: 'Create a NeonPanel Inventory Order / Purchase Order. Details use inventory_id, quantity, and price. payment_term_id may generate payment requests server-side.' + DOCUMENT_WRITE_NOTE,
       isConsequential: true,
       inputSchema: createInventoryOrderInputSchema,
       outputSchema: passthroughOutputSchema,
       specJson: {
         name: 'project_management_create_inventory_order',
-        description: 'Create a NeonPanel Inventory Order / Purchase Order. Details use inventory_id, quantity, and price. payment_term_id may generate payment requests server-side.',
+        description: 'Create a NeonPanel Inventory Order / Purchase Order. Details use inventory_id, quantity, and price. payment_term_id may generate payment requests server-side.' + DOCUMENT_WRITE_NOTE,
         isConsequential: true,
         inputSchema: createInventoryOrderInputJsonSchema,
         outputSchema: passthroughOutputSchema,
@@ -483,13 +479,13 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_update_inventory_order',
-      description: 'Sparse-update a NeonPanel Inventory Order / Purchase Order. Only send fields that should change. Providing details replaces all existing line items.',
+      description: 'Sparse-update a NeonPanel Inventory Order / Purchase Order. Only send fields that should change. Providing details replaces all existing line items.' + DOCUMENT_WRITE_NOTE,
       isConsequential: true,
       inputSchema: updateInventoryOrderInputSchema,
       outputSchema: passthroughOutputSchema,
       specJson: {
         name: 'project_management_update_inventory_order',
-        description: 'Sparse-update a NeonPanel Inventory Order / Purchase Order. Only send fields that should change. Providing details replaces all existing line items.',
+        description: 'Sparse-update a NeonPanel Inventory Order / Purchase Order. Only send fields that should change. Providing details replaces all existing line items.' + DOCUMENT_WRITE_NOTE,
         isConsequential: true,
         inputSchema: updateInventoryOrderInputJsonSchema,
         outputSchema: passthroughOutputSchema,
@@ -511,7 +507,7 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_list_bills',
-      description: 'List NeonPanel Bills for a company (NeonPanel: GET /api/v1/companies/{uuid}/bills). Optional filters: search, vendors, and date range (start_date, end_date). Use company_id when available; companyUuid is also accepted.',
+      description: 'List NeonPanel Bills for a company (NeonPanel: GET /api/v1/companies/{uuid}/bills). Optional filters: search, vendors, and date range (start_date, end_date). Use company_id when available; companyUuid is also accepted. Paginate with page and per_page (1-500) until current_page reaches last_page.',
       isConsequential: false,
       inputSchema: listBillsInputSchema,
       outputSchema: passthroughOutputSchema,
@@ -551,13 +547,13 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_create_bill',
-      description: 'Create a NeonPanel Bill. Details use service_id, quantity, and rate. Bills may link source documents with {type,id} for InventoryOrder, Shipment, AssemblyOrder, or Invoice.',
+      description: 'Create a NeonPanel Bill. Details use service_id, quantity, and rate. Bills may link source documents with {type,id} for InventoryOrder, Shipment, or AssemblyOrder.' + DOCUMENT_WRITE_NOTE,
       isConsequential: true,
       inputSchema: createBillInputSchema,
       outputSchema: passthroughOutputSchema,
       specJson: {
         name: 'project_management_create_bill',
-        description: 'Create a NeonPanel Bill. Details use service_id, quantity, and rate. Bills may link source documents with {type,id} for InventoryOrder, Shipment, AssemblyOrder, or Invoice.',
+        description: 'Create a NeonPanel Bill. Details use service_id, quantity, and rate. Bills may link source documents with {type,id} for InventoryOrder, Shipment, or AssemblyOrder.' + DOCUMENT_WRITE_NOTE,
         isConsequential: true,
         inputSchema: createBillInputJsonSchema,
         outputSchema: passthroughOutputSchema,
@@ -585,13 +581,13 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_update_bill',
-      description: 'Sparse-update a NeonPanel Bill. Only send fields that should change. documents must be an array of {type,id} objects. Mixed document types are automatically split into separate NeonPanel requests because the upstream API ignores mixed types in one request. Providing details replaces all existing line items; payment_term_id may regenerate payment schedule server-side.',
+      description: 'Sparse-update a NeonPanel Bill. Only send fields that should change. documents must be an array of {type,id} objects. Mixed document types are automatically split into separate NeonPanel requests because the upstream API ignores mixed types in one request. Providing details replaces all existing line items; payment_term_id may regenerate payment schedule server-side.' + DOCUMENT_WRITE_NOTE,
       isConsequential: true,
       inputSchema: updateBillInputSchema,
       outputSchema: passthroughOutputSchema,
       specJson: {
         name: 'project_management_update_bill',
-        description: 'Sparse-update a NeonPanel Bill. Only send fields that should change. documents must be an array of {type,id} objects. Mixed document types are automatically split into separate NeonPanel requests because the upstream API ignores mixed types in one request. Providing details replaces all existing line items; payment_term_id may regenerate payment schedule server-side.',
+        description: 'Sparse-update a NeonPanel Bill. Only send fields that should change. documents must be an array of {type,id} objects. Mixed document types are automatically split into separate NeonPanel requests because the upstream API ignores mixed types in one request. Providing details replaces all existing line items; payment_term_id may regenerate payment schedule server-side.' + DOCUMENT_WRITE_NOTE,
         isConsequential: true,
         inputSchema: updateBillInputJsonSchema,
         outputSchema: passthroughOutputSchema,
@@ -615,90 +611,8 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
       },
     })
     .register({
-      name: 'project_management_get_invoice',
-      description: 'Get one NeonPanel manual invoice by ID, including line items and related context when present.',
-      isConsequential: false,
-      inputSchema: getInvoiceInputSchema,
-      outputSchema: passthroughOutputSchema,
-      examples: [
-        {
-          name: 'Get Invoice',
-          arguments: {
-            company_id: 230,
-            invoice_id: 17,
-          },
-        },
-      ],
-      execute: async (args, context) => {
-        const parsed = getInvoiceInputSchema.parse(args);
-        return getProjectRecord('invoice', parsed, parsed.invoice_id, context.userToken);
-      },
-    })
-    .register({
-      name: 'project_management_create_invoice',
-      description: 'Create a NeonPanel manual invoice. ref_number is required. Each detail line requires service_id; add inventory_id for a product sale.',
-      isConsequential: true,
-      inputSchema: createInvoiceInputSchema,
-      outputSchema: passthroughOutputSchema,
-      specJson: {
-        name: 'project_management_create_invoice',
-        description: 'Create a NeonPanel manual invoice. ref_number is required. Each detail line requires service_id; add inventory_id for a product sale.',
-        isConsequential: true,
-        inputSchema: createInvoiceInputJsonSchema,
-        outputSchema: passthroughOutputSchema,
-      },
-      examples: [
-        {
-          name: 'Create Manual Invoice',
-          arguments: {
-            company_id: 230,
-            ref_number: 'REF-INV-001',
-            transaction_date: '2026-05-03',
-            market: 'US',
-            currency: 'USD',
-            warehouse_id: 3,
-            customer_id: 7,
-            sales_channel_id: 2,
-            details: [{ inventory_id: 101, service_id: 55, quantity: 5, amount: 125 }],
-          },
-        },
-      ],
-      execute: async (args, context) => {
-        const parsed = createInvoiceInputSchema.parse(args);
-        return createProjectRecord('invoice', parsed, projectBodyFromArgs(parsed), context.userToken);
-      },
-    })
-    .register({
-      name: 'project_management_update_invoice',
-      description: 'Sparse-update a NeonPanel manual invoice. Only manual invoices can be updated via the API; ref_number cannot be changed. Providing details replaces all existing line items.',
-      isConsequential: true,
-      inputSchema: updateInvoiceInputSchema,
-      outputSchema: passthroughOutputSchema,
-      specJson: {
-        name: 'project_management_update_invoice',
-        description: 'Sparse-update a NeonPanel manual invoice. Only manual invoices can be updated via the API; ref_number cannot be changed. Providing details replaces all existing line items.',
-        isConsequential: true,
-        inputSchema: updateInvoiceInputJsonSchema,
-        outputSchema: passthroughOutputSchema,
-      },
-      examples: [
-        {
-          name: 'Update Invoice Date',
-          arguments: {
-            company_id: 230,
-            invoice_id: 17,
-            transaction_date: '2026-05-03',
-          },
-        },
-      ],
-      execute: async (args, context) => {
-        const parsed = updateInvoiceInputSchema.parse(args);
-        return updateProjectRecord('invoice', parsed, parsed.invoice_id, projectBodyFromArgs(parsed, 'invoice_id'), context.userToken);
-      },
-    })
-    .register({
       name: 'project_management_list_adjustments',
-      description: 'List NeonPanel inventory adjustments for a company (NeonPanel: GET /api/v1/companies/{uuid}/adjustments). Optional filters: search, warehouses, and date range (start_date, end_date). Use company_id when available; companyUuid is also accepted.',
+      description: 'List NeonPanel inventory adjustments for a company (NeonPanel: GET /api/v1/companies/{uuid}/adjustments). Optional filters: search, warehouses, and date range (start_date, end_date). Use company_id when available; companyUuid is also accepted. Paginate with page and per_page (1-500) until current_page reaches last_page.',
       isConsequential: false,
       inputSchema: listAdjustmentsInputSchema,
       outputSchema: passthroughOutputSchema,
@@ -738,13 +652,13 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_create_adjustment',
-      description: 'Create a NeonPanel inventory adjustment. Details use inventory_id, service_id, quantity, and rate. Positive quantity means stock removed; negative quantity means stock added.',
+      description: 'Create a NeonPanel inventory adjustment. Details use inventory_id, service_id, quantity, and rate. Positive quantity means stock removed; negative quantity means stock added.' + DOCUMENT_WRITE_NOTE,
       isConsequential: true,
       inputSchema: createAdjustmentInputSchema,
       outputSchema: passthroughOutputSchema,
       specJson: {
         name: 'project_management_create_adjustment',
-        description: 'Create a NeonPanel inventory adjustment. Details use inventory_id, service_id, quantity, and rate. Positive quantity means stock removed; negative quantity means stock added.',
+        description: 'Create a NeonPanel inventory adjustment. Details use inventory_id, service_id, quantity, and rate. Positive quantity means stock removed; negative quantity means stock added.' + DOCUMENT_WRITE_NOTE,
         isConsequential: true,
         inputSchema: createAdjustmentInputJsonSchema,
         outputSchema: passthroughOutputSchema,
@@ -771,13 +685,13 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_update_adjustment',
-      description: 'Sparse-update a NeonPanel inventory adjustment. Only send fields that should change. Providing details replaces all existing line items.',
+      description: 'Sparse-update a NeonPanel inventory adjustment. Only send fields that should change. Providing details replaces all existing line items.' + DOCUMENT_WRITE_NOTE,
       isConsequential: true,
       inputSchema: updateAdjustmentInputSchema,
       outputSchema: passthroughOutputSchema,
       specJson: {
         name: 'project_management_update_adjustment',
-        description: 'Sparse-update a NeonPanel inventory adjustment. Only send fields that should change. Providing details replaces all existing line items.',
+        description: 'Sparse-update a NeonPanel inventory adjustment. Only send fields that should change. Providing details replaces all existing line items.' + DOCUMENT_WRITE_NOTE,
         isConsequential: true,
         inputSchema: updateAdjustmentInputJsonSchema,
         outputSchema: passthroughOutputSchema,
@@ -799,7 +713,7 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_list_assembly_orders',
-      description: 'List NeonPanel assembly orders for a company (NeonPanel: GET /api/v1/companies/{uuid}/assembly-orders). Optional filters: search, warehouses, and date range (start_date, end_date).',
+      description: 'List NeonPanel assembly orders for a company (NeonPanel: GET /api/v1/companies/{uuid}/assembly-orders). Optional filters: search, warehouses, and date range (start_date, end_date). Paginate with page and per_page (1-500) until current_page reaches last_page.',
       isConsequential: false,
       inputSchema: listAssemblyOrdersInputSchema,
       outputSchema: passthroughOutputSchema,
@@ -835,7 +749,7 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_create_assembly_order',
-      description: 'Create a NeonPanel assembly order (NeonPanel: POST /api/v1/companies/{uuid}/assembly-orders). Items replace any existing line items when provided.',
+      description: 'Create a NeonPanel assembly order (NeonPanel: POST /api/v1/companies/{uuid}/assembly-orders). Items replace any existing line items when provided.' + DOCUMENT_WRITE_NOTE,
       isConsequential: true,
       inputSchema: createAssemblyOrderInputSchema,
       outputSchema: passthroughOutputSchema,
@@ -844,6 +758,7 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
           name: 'Create Assembly Order',
           arguments: {
             company_id: 230,
+            ref_number: 'AO-2026-001',
             name: 'Q2 Assembly Run',
             warehouse_id: 5,
             items: [{ assembly_id: 12, quantity: 100 }],
@@ -857,7 +772,7 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_update_assembly_order',
-      description: 'Update a NeonPanel assembly order (NeonPanel: PUT /api/v1/companies/{uuid}/assembly-orders/{id}). Sparse update — only provided fields are modified. Items array fully replaces existing line items when included.',
+      description: 'Update a NeonPanel assembly order (NeonPanel: PUT /api/v1/companies/{uuid}/assembly-orders/{id}). Sparse update — only provided fields are modified. Items array fully replaces existing line items when included.' + DOCUMENT_WRITE_NOTE,
       isConsequential: true,
       inputSchema: updateAssemblyOrderInputSchema,
       outputSchema: passthroughOutputSchema,
@@ -878,7 +793,7 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_list_shipments',
-      description: 'List NeonPanel shipments for a company (NeonPanel: GET /api/v1/companies/{uuid}/shipments). Optional filters: search, warehouses, and date range (start_date filters arrived_at; end_date filters shipped_at).',
+      description: 'List NeonPanel shipments for a company (NeonPanel: GET /api/v1/companies/{uuid}/shipments). Optional filters: search, warehouses, and date range (start_date filters arrived_at; end_date filters shipped_at). Paginate with page and per_page (1-500) until current_page reaches last_page.',
       isConsequential: false,
       inputSchema: listShipmentsInputSchema,
       outputSchema: passthroughOutputSchema,
@@ -899,7 +814,7 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_get_shipment',
-      description: 'Get one NeonPanel shipment by ID, including line items, origin/destination warehouses and marketplaces, and project task link when present.',
+      description: 'Get one NeonPanel shipment by ID, including line items, origin/destination warehouses and marketplaces, stage, tab close times (<tab>_closed_at), and document link when present.',
       isConsequential: false,
       inputSchema: getShipmentInputSchema,
       outputSchema: passthroughOutputSchema,
@@ -919,13 +834,13 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_create_shipment',
-      description: 'Create a NeonPanel manual shipment. Items use origin_inventory_id, quantity_shipped, and quantity_received. A project task is created or retrieved server-side.',
+      description: 'Create a NeonPanel manual shipment. Items use origin_inventory_id, quantity_shipped, and quantity_received.' + DOCUMENT_WRITE_NOTE,
       isConsequential: true,
       inputSchema: createShipmentInputSchema,
       outputSchema: passthroughOutputSchema,
       specJson: {
         name: 'project_management_create_shipment',
-        description: 'Create a NeonPanel manual shipment. Items use origin_inventory_id, quantity_shipped, and quantity_received. A project task is created or retrieved server-side.',
+        description: 'Create a NeonPanel manual shipment. Items use origin_inventory_id, quantity_shipped, and quantity_received.' + DOCUMENT_WRITE_NOTE,
         isConsequential: true,
         inputSchema: createShipmentInputJsonSchema,
         outputSchema: passthroughOutputSchema,
@@ -954,13 +869,13 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
     })
     .register({
       name: 'project_management_update_shipment',
-      description: 'Sparse-update a NeonPanel manual shipment. Only manual shipments without a linked external document can be updated. Providing items replaces all existing line items.',
+      description: 'Sparse-update a NeonPanel manual shipment. Only manual shipments without a linked external document can be updated. Providing items replaces all existing line items.' + DOCUMENT_WRITE_NOTE,
       isConsequential: true,
       inputSchema: updateShipmentInputSchema,
       outputSchema: passthroughOutputSchema,
       specJson: {
         name: 'project_management_update_shipment',
-        description: 'Sparse-update a NeonPanel manual shipment. Only manual shipments without a linked external document can be updated. Providing items replaces all existing line items.',
+        description: 'Sparse-update a NeonPanel manual shipment. Only manual shipments without a linked external document can be updated. Providing items replaces all existing line items.' + DOCUMENT_WRITE_NOTE,
         isConsequential: true,
         inputSchema: updateShipmentInputJsonSchema,
         outputSchema: passthroughOutputSchema,
@@ -1003,6 +918,8 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
           token: context.userToken,
           path: `/api/v1/companies/${encodeURIComponent(companyUuid)}/payment-requests`,
           query: {
+            page: parsed.page,
+            per_page: parsed.per_page,
             start_date: parsed.start_date,
             end_date: parsed.end_date,
           },
@@ -1106,38 +1023,34 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
       },
     })
     .register({
-      name: 'project_management_list_invoices',
-      description: 'List invoices for a company (NeonPanel: GET /api/v1/companies/{uuid}/invoices). Supports optional search and transaction date range filters start_date and end_date. Returns invoices with line items, customer, warehouse, marketplace, and sales channel context.',
+      name: 'project_management_list_customers',
+      description: 'List active customers for a company (NeonPanel: GET /api/v1/companies/{uuid}/customers), sorted by name. search matches name or code; paginate with page and per_page (1-500, default 100). Each customer has id, name, code, currency, bk_id and bk_type (bookkeeping system IDs). Pass id as customer_id on manual invoices. Requires the catalogs customers view permission.',
       isConsequential: false,
-      inputSchema: listInvoicesInputSchema,
+      inputSchema: listCustomersInputSchema,
       outputSchema: passthroughOutputSchema,
       examples: [
         {
-          name: 'List May Invoices',
-          arguments: {
-            company_id: 230,
-            start_date: '2026-05-01',
-            end_date: '2026-05-31',
-          },
+          name: 'Search Customers',
+          arguments: { company_id: 230, search: 'Walmart' },
         },
       ],
       execute: async (args, context) => {
-        const parsed = listInvoicesInputSchema.parse(args);
+        const parsed = listCustomersInputSchema.parse(args);
         const companyUuid = await resolveCompanyUuid(parsed, context.userToken);
         return neonPanelRequest({
           token: context.userToken,
-          path: `/api/v1/companies/${encodeURIComponent(companyUuid)}/invoices`,
+          path: `/api/v1/companies/${encodeURIComponent(companyUuid)}/customers`,
           query: {
             search: parsed.search,
-            start_date: parsed.start_date,
-            end_date: parsed.end_date,
+            page: parsed.page,
+            per_page: parsed.per_page,
           },
         });
       },
     })
     .register({
       name: 'project_management_list_services',
-      description: 'List services for a company for use when creating or updating Bill line items (NeonPanel: GET /api/v1/companies/{uuid}/services). Search for a service by name to obtain its ID, then pass that ID as service_id in bill details. Supports optional search and per_page.',
+      description: 'List services for a company for use in Bill, Adjustment and Invoice line items (NeonPanel: GET /api/v1/companies/{uuid}/services). Search for a service by name to obtain its ID, then pass that ID as service_id (invoice rows need an active service). Supports optional search and per_page.',
       isConsequential: false,
       inputSchema: listServicesInputSchema,
       outputSchema: passthroughOutputSchema,
@@ -1205,4 +1118,7 @@ export function registerProjectManagementTools(registry: ToolRegistry) {
         });
       },
     });
+
+  registerInvoiceTools(registry);
+  registerDocumentStagesTool(registry);
 }

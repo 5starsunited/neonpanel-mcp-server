@@ -1,6 +1,6 @@
 {
   "name": "search_neonpanel_project_url",
-  "description": "Search for NeonPanel documents (Purchase Orders, Invoices, Bills, Shipments, FBA/AWD Shipments, Adjustments, Assembly Orders) and get their current board stage and URL (https://my.neonpanel.com/app/documents/{resource}?doc={ref}).\n\nSEARCH OPTIONS:\n1. GENERAL SEARCH (search): Searches across project name, reference number, AND project key - USE THIS FOR EASIEST SEARCH\n   - Example: \"12345\" will find any project with \"12345\" in name, ref, or key\n   - Example: \"FBA\" will find all FBA shipments\n   - Searches are case-insensitive partial matches\n\n2. SPECIFIC FIELD SEARCH (project_name/project_ref_number/project_key): Search only one specific field\n   - project_name: Batch/project name (e.g., \"12/11/2025 DP_KP_HmP_SC KAI Sea-GYR3\")\n   - project_ref_number: Reference/order number (e.g., \"4024523804758\")\n   - project_key: System key format ProjectType-ID (e.g., \"FbaInboundShipment-40358\")\n\nRECOMMENDATION: Use 'search' parameter for flexibility unless you need exact field matching.\n\nProject types (key = Type-ID): InventoryOrder, Invoice (legacy Amazon invoices: stage 'Undefined', no URL), InvoiceV2, Bill, Shipment, Adjustment, AwdInboundShipment, FbaInboundShipment, AssemblyOrder. project_url is null for documents without a reference number.",
+  "description": "Search for NeonPanel documents (Purchase Orders, Invoices, Bills, Shipments, FBA/AWD Shipments, Adjustments, Assembly Orders) and get their current board stage, URL (https://my.neonpanel.com/app/documents/{resource}?doc={ref}) and API id.\n\nSEARCH OPTIONS:\n1. GENERAL SEARCH (search): Searches across project name, reference number, AND project key - USE THIS FOR EASIEST SEARCH\n   - Example: \"12345\" will find any project with \"12345\" in name, ref, or key\n   - Example: \"FBA\" will find all FBA shipments\n   - Searches are case-insensitive partial matches\n\n2. SPECIFIC FIELD SEARCH (project_name/project_ref_number/project_key): Search only one specific field\n   - project_name: Batch/project name (e.g., \"12/11/2025 DP_KP_HmP_SC KAI Sea-GYR3\")\n   - project_ref_number: Reference/order number (e.g., \"4024523804758\")\n   - project_key: System key format ProjectType-ID (e.g., \"FbaInboundShipment-40358\")\n\nRESULTS: each item has get_tool = { tool, arguments } to open the document through the API (e.g. project_management_get_bill with bill_id), np_doc_type/np_doc_id, stage (the display NAME; stage updates need the slug from project_management_document_stages) and project_url. The URL opens only when that company is the user's active company in the NeonPanel web app; say so when sharing it.\n\nFRESHNESS: data refreshes hourly from the document tables. A document created or renamed in the last hour may be missing or stale; then use the project_management_list_* tool for that document type with search.\n\nProject types (key = Type-ID): InventoryOrder, InvoiceV2, Bill, Shipment, Adjustment, AwdInboundShipment, FbaInboundShipment, AssemblyOrder. Legacy V1 invoices (project_type 'Invoice': no URL, not served by the API) are excluded unless include_legacy_invoices is true. project_url is null for documents without a reference number.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -26,6 +26,10 @@
           "type": "integer"
         },
         "description": "Filter by company ID(s). Required."
+      },
+      "include_legacy_invoices": {
+        "type": "boolean",
+        "description": "Include legacy V1 invoices (project_type 'Invoice'). They have no URL and no API access; default false."
       }
     },
     "required": [
