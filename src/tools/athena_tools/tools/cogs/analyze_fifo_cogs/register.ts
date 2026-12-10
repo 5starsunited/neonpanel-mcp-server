@@ -153,18 +153,21 @@ function buildSearchFilter(search: string | undefined): string {
 /**
  * Build analysis mode filter for data quality views
  * - 'normal': All transactions (no filter)
- * - 'lost_batches': io_batch_id IS NULL (transactions without source batch assignment)
- * - 'lost_cogs': io_batch_id IS NOT NULL AND item_landed_cost = 0 (detected batches without costs)
- * - 'purchase_price_only': io_batch_id IS NOT NULL AND item_landed_cost = item_purchase_price
+ * - 'lost_batches': no source batch at all (io_batch_id AND ao_batch_id NULL)
+ * - 'lost_cogs': item_landed_cost = 0/NULL — the same units counted as units_missing_cost
+ *   in normal mode, whatever their batch linkage. (Previously also required
+ *   io_batch_id IS NOT NULL, which made it empty when uncosted stock came from
+ *   assembly orders or had no batch.)
+ * - 'purchase_price_only': has a source batch AND item_landed_cost = item_purchase_price
  */
 function buildAnalysisModeFilter(mode: 'normal' | 'lost_batches' | 'lost_cogs' | 'purchase_price_only'): string {
   switch (mode) {
     case 'lost_batches':
-      return 'ft.io_batch_id IS NULL';
+      return 'ft.io_batch_id IS NULL AND ft.ao_batch_id IS NULL';
     case 'lost_cogs':
-      return 'ft.io_batch_id IS NOT NULL AND COALESCE(ft.item_landed_cost, 0) = 0';
+      return 'COALESCE(ft.item_landed_cost, 0) = 0';
     case 'purchase_price_only':
-      return 'ft.io_batch_id IS NOT NULL AND COALESCE(ft.item_purchase_price, 0) > 0 AND COALESCE(ft.item_landed_cost, 0) > 0 AND ABS(COALESCE(ft.item_landed_cost, 0) - COALESCE(ft.item_purchase_price, 0)) <= 0.000001';
+      return 'COALESCE(ft.io_batch_id, ft.ao_batch_id) IS NOT NULL AND COALESCE(ft.item_purchase_price, 0) > 0 AND COALESCE(ft.item_landed_cost, 0) > 0 AND ABS(COALESCE(ft.item_landed_cost, 0) - COALESCE(ft.item_purchase_price, 0)) <= 0.000001';
     case 'normal':
     default:
       return '1=1'; // No filter - all transactions

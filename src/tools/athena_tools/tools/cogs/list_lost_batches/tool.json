@@ -1,6 +1,6 @@
 {
   "name": "cogs_list_lost_batches",
-  "description": "List transactions where batch tracking failed (batch is NULL). Shows transactions with lost cost tracking, sorted by amount. Useful for identifying data quality issues.",
+  "description": "List FIFO transactions with a cost-tracking problem, valued by the cost that is MISSING (not the cost that is present).\n\nissue (default 'missing_cost'):\n- missing_cost: item_landed_cost is 0/NULL — the real lost COGS.\n- no_source_batch: neither an IO (purchase order) nor an AO (assembly order) source batch. Stock from assembly orders is NOT flagged.\n- all: either.\n\nEach row carries document_type/document_id/document_ref_number, the IO/AO batch IDs, cost_status, carried_cost_total (|qty| × landed cost present), reference_unit_cost + estimate_basis, and estimated_missing_cost (|qty| × reference cost, missing-cost rows only). Reference cost: the row's own purchase price, else the same inventory item's landed cost across the whole company, else the same SKU's; estimate_basis='none' means it could not be valued.\n\nmeta.totals sums ALL matching rows (rows, units_missing_cost, units_unestimated, estimated_missing_cost, carried_cost), so totals are right even when the page is truncated. Page with limit (max 10000) + offset; meta.next_offset gives the next page.\n\nAll document types are included; narrow with document_type. Date range defaults to the last 30 days.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -19,12 +19,30 @@
                 "minItems": 1,
                 "description": "REQUIRED: Company IDs to filter by (at least one required for partition pruning)"
               },
+              "issue": {
+                "type": "string",
+                "enum": [
+                  "missing_cost",
+                  "no_source_batch",
+                  "all"
+                ],
+                "default": "missing_cost",
+                "description": "missing_cost: landed cost 0/NULL (default). no_source_batch: neither IO nor AO source batch. all: either."
+              },
               "sku": {
                 "type": "array",
                 "items": {
                   "type": "string"
                 },
                 "description": "Optional: Filter by specific SKUs"
+              },
+              "inventory_id": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "description": "Optional: Filter by inventory item IDs"
               },
               "marketplace": {
                 "type": "array",
@@ -40,13 +58,19 @@
                 },
                 "description": "Optional: Filter by country code (e.g., 'US', 'DE', 'UK')"
               },
-              "transaction_direction": {
-                "type": "string",
-                "enum": [
-                  "inbound",
-                  "outbound"
-                ],
-                "description": "Optional: Filter by transaction direction (inbound = purchases, outbound = sales)"
+              "document_type": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Optional: Filter by document type, e.g. 'Invoice', 'Shipment', 'Transfer', 'Assembly Order'"
+              },
+              "warehouse": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Optional: Matches origin_warehouse or destination_warehouse"
               },
               "start_date": {
                 "type": "string",
@@ -66,8 +90,15 @@
           "limit": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 1000,
-            "description": "Maximum number of transactions to return (default: 5)"
+            "maximum": 10000,
+            "default": 100,
+            "description": "Maximum rows per page (default 100, max 10000)"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0,
+            "description": "Rows to skip for paging; use meta.next_offset"
           }
         },
         "required": [
@@ -92,42 +123,123 @@
                 "integer",
                 "null"
               ],
-              "description": "Transaction ID"
+              "description": "FIFO transaction ID"
             },
             "company_id": {
               "type": "integer",
               "description": "Company ID"
             },
+            "document_type": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Document type (Invoice, Shipment, Transfer, Assembly Order, ...)"
+            },
+            "document_id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "Document ID"
+            },
+            "document_name": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Document name"
+            },
+            "document_ref_number": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Document reference number"
+            },
+            "document_date": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Transaction date"
+            },
             "sku": {
-              "type": "string",
+              "type": [
+                "string",
+                "null"
+              ],
               "description": "Product SKU"
             },
+            "inventory_id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "Inventory item ID"
+            },
             "marketplace": {
-              "type": "string",
-              "description": "Marketplace (e.g., amazon.com)"
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Marketplace"
             },
             "country": {
-              "type": "string",
+              "type": [
+                "string",
+                "null"
+              ],
               "description": "Country code"
             },
             "marketplace_currency": {
-              "type": "string",
+              "type": [
+                "string",
+                "null"
+              ],
               "description": "Currency code"
             },
-            "document_date": {
-              "type": "string",
-              "description": "Transaction date"
+            "origin_warehouse": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Origin warehouse"
             },
-            "transaction_direction": {
-              "type": "string",
-              "description": "inbound or outbound"
+            "destination_warehouse": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Destination warehouse"
+            },
+            "io_batch_id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "Purchase-order (IO) source batch ID"
+            },
+            "ao_batch_id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "Assembly-order (AO) source batch ID"
+            },
+            "source_batch_type": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "IO, AO, or null when there is no source batch"
             },
             "quantity": {
               "type": [
                 "number",
                 "null"
               ],
-              "description": "Transaction quantity"
+              "description": "Signed transaction quantity"
             },
             "item_purchase_price": {
               "type": [
@@ -141,29 +253,57 @@
                 "number",
                 "null"
               ],
-              "description": "Item logistics cost"
+              "description": "Landed cost minus purchase price"
             },
             "item_landed_cost": {
               "type": [
                 "number",
                 "null"
               ],
-              "description": "Total item cost (lost amount)"
+              "description": "Item landed cost present on the row"
+            },
+            "cost_status": {
+              "type": "string",
+              "enum": [
+                "has_cost",
+                "missing_cost"
+              ],
+              "description": "Whether the row carries a landed cost"
+            },
+            "carried_cost_total": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "|quantity| × item_landed_cost — cost that IS present"
+            },
+            "reference_unit_cost": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "Unit cost used to value missing cost"
+            },
+            "estimate_basis": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "own_purchase_price | inventory_item_avg | sku_avg | none (null when the row has cost)"
+            },
+            "estimated_missing_cost": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "|quantity| × reference_unit_cost for missing-cost rows; 0 otherwise"
             },
             "lost_amount_total": {
               "type": [
                 "number",
                 "null"
               ],
-              "description": "Total lost amount (quantity * item_landed_cost)"
-            },
-            "destination_warehouse": {
-              "type": "string",
-              "description": "Destination warehouse"
-            },
-            "origin_warehouse": {
-              "type": "string",
-              "description": "Origin warehouse"
+              "description": "Deprecated alias of estimated_missing_cost"
             }
           }
         }
@@ -175,13 +315,71 @@
             "type": "object",
             "description": "Query parameters used"
           },
+          "totals": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Totals over ALL matching rows",
+            "properties": {
+              "rows": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "Matching rows"
+              },
+              "units_missing_cost": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "Units with no landed cost"
+              },
+              "units_unestimated": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "Missing-cost units with no reference cost"
+              },
+              "estimated_missing_cost": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "Sum of estimated_missing_cost"
+              },
+              "carried_cost": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "description": "Sum of carried_cost_total"
+              }
+            }
+          },
           "row_count": {
             "type": "integer",
-            "description": "Number of transactions returned"
+            "description": "Rows on this page"
           },
           "limit": {
-            "type": "integer",
-            "description": "Limit applied"
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_offset": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "error": {
+            "type": "string"
           }
         }
       }
