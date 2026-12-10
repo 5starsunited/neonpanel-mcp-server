@@ -56,6 +56,42 @@ WITH params AS (
     {{detail_level}} AS detail_level
 ),
 
+-- Reference unit cost for estimating missing COGS.
+-- Built from costed invoice lines across the WHOLE company (all dates, marketplaces,
+-- warehouses), so a group whose own lines are all uncosted (e.g. one EU warehouse)
+-- still gets an estimate from the same item sold elsewhere.
+ref_cost_inventory AS (
+  SELECT
+    ft.company_id,
+    ft.inventory_id,
+    SUM(ft.transaction_amount) / NULLIF(SUM(ft.quantity), 0) AS ref_unit_cost
+  FROM awsdatacatalog.neonpanel_iceberg.fifo_transactions_snapshot ft
+  CROSS JOIN params p
+  WHERE contains(p.company_ids, ft.company_id)
+    AND ft.document_type = 'Invoice'
+    AND COALESCE(ft.item_landed_cost, 0) > 0
+    AND ft.quantity IS NOT NULL AND ft.quantity != 0
+    AND ft.transaction_amount IS NOT NULL
+    AND ft.inventory_id IS NOT NULL
+  GROUP BY ft.company_id, ft.inventory_id
+),
+
+ref_cost_sku AS (
+  SELECT
+    ft.company_id,
+    ft.sku,
+    SUM(ft.transaction_amount) / NULLIF(SUM(ft.quantity), 0) AS ref_unit_cost
+  FROM awsdatacatalog.neonpanel_iceberg.fifo_transactions_snapshot ft
+  CROSS JOIN params p
+  WHERE contains(p.company_ids, ft.company_id)
+    AND ft.document_type = 'Invoice'
+    AND COALESCE(ft.item_landed_cost, 0) > 0
+    AND ft.quantity IS NOT NULL AND ft.quantity != 0
+    AND ft.transaction_amount IS NOT NULL
+    AND ft.sku IS NOT NULL
+  GROUP BY ft.company_id, ft.sku
+),
+
 base_transactions AS (
   SELECT
     ft.transaction_id,
@@ -100,11 +136,33 @@ base_transactions AS (
     CASE WHEN COALESCE(ft.item_landed_cost, 0) > 0 THEN -1 * ft.quantity ELSE 0 END AS units_with_cost,
     CASE WHEN COALESCE(ft.item_landed_cost, 0) = 0 THEN -1 * ft.quantity ELSE 0 END AS units_missing_cost,
     CASE WHEN COALESCE(ft.item_landed_cost, 0) > 0 THEN -1 * ft.transaction_amount ELSE 0 END AS cogs_with_cost,
-    
+
+    -- Reference cost for uncosted lines: own purchase price, else same inventory item
+    -- elsewhere in the company, else same SKU elsewhere in the company.
+    CASE WHEN COALESCE(ft.item_landed_cost, 0) = 0 THEN
+      COALESCE(
+        NULLIF(ft.item_purchase_price, 0),
+        rci.ref_unit_cost,
+        rcs.ref_unit_cost
+      )
+    END AS ref_unit_cost,
+    CASE WHEN COALESCE(ft.item_landed_cost, 0) = 0 THEN
+      CASE
+        WHEN COALESCE(ft.item_purchase_price, 0) > 0 THEN 'own_purchase_price'
+        WHEN rci.ref_unit_cost IS NOT NULL THEN 'inventory_item_avg'
+        WHEN rcs.ref_unit_cost IS NOT NULL THEN 'sku_avg'
+        ELSE 'none'
+      END
+    END AS estimate_basis,
+
     1 AS transaction_count
-    
+
   FROM awsdatacatalog.neonpanel_iceberg.fifo_transactions_snapshot ft
   CROSS JOIN params p
+  LEFT JOIN ref_cost_inventory rci
+    ON rci.company_id = ft.company_id AND rci.inventory_id = ft.inventory_id
+  LEFT JOIN ref_cost_sku rcs
+    ON rcs.company_id = ft.company_id AND rcs.sku = ft.sku
   WHERE 1=1
     -- REQUIRED: company filter (partition pruning)
     AND contains(p.company_ids, ft.company_id)
@@ -157,10 +215,21 @@ base_transactions AS (
     
     -- ANALYSIS MODE FILTER:
     -- 'normal' = all transactions (no filter)
-    -- 'lost_batches' = io_batch_id IS NULL (transactions without source batch assignment)
-    -- 'lost_cogs' = io_batch_id IS NOT NULL AND item_landed_cost = 0 (detected batches without costs)
-    -- 'purchase_price_only' = io_batch_id IS NOT NULL AND item_landed_cost = item_purchase_price
+    -- 'lost_batches' = no source batch at all (io_batch_id AND ao_batch_id NULL)
+    -- 'lost_cogs' = item_landed_cost = 0/NULL (exactly the units counted as units_missing_cost)
+    -- 'purchase_price_only' = has source batch AND item_landed_cost = item_purchase_price
     AND {{analysis_mode_filter}}
+),
+
+-- Per-line estimate of missing COGS, and the missing units with no reference cost
+base_with_estimate AS (
+  SELECT
+    bt.*,
+    CASE WHEN bt.units_missing_cost <> 0 AND bt.ref_unit_cost IS NOT NULL
+      THEN bt.units_missing_cost * bt.ref_unit_cost ELSE 0 END AS estimated_lost_cogs_ref,
+    CASE WHEN bt.units_missing_cost <> 0 AND bt.ref_unit_cost IS NULL
+      THEN bt.units_missing_cost ELSE 0 END AS units_missing_no_reference
+  FROM base_transactions bt
 ),
 
 aggregated_cogs AS (
@@ -183,12 +252,14 @@ aggregated_cogs AS (
     SUM(bt.units_with_cost) AS units_with_cost,
     SUM(bt.units_missing_cost) AS units_missing_cost,
     SUM(bt.cogs_with_cost) AS cogs_with_cost,
+    SUM(bt.estimated_lost_cogs_ref) AS estimated_lost_cogs_ref,
+    SUM(bt.units_missing_no_reference) AS units_missing_no_reference,
     SUM(bt.transaction_count) AS transactions_count,
     SUM(bt.purchase_price_amount) AS purchase_price_amount,
     SUM(bt.landed_cost_amount) AS landed_cost_amount,
     SUM(bt.additional_landed_cost_amount) AS additional_landed_cost_amount
     
-  FROM base_transactions bt
+  FROM base_with_estimate bt
   CROSS JOIN params p
   WHERE p.detail_level = 'aggregated'
   GROUP BY 
@@ -229,9 +300,12 @@ transaction_details AS (
     bt.purchase_price_amount,
     bt.landed_cost_amount,
     bt.additional_landed_cost_amount,
+    bt.estimated_lost_cogs_ref,
+    bt.units_missing_no_reference,
+    bt.estimate_basis,
     -- Quality indicator for this transaction
     CASE WHEN bt.units_with_cost > 0 THEN 'has_cost' ELSE 'missing_cost' END AS cost_status
-  FROM base_transactions bt
+  FROM base_with_estimate bt
   CROSS JOIN params p
   WHERE p.detail_level = 'transactions'
 )
@@ -259,12 +333,20 @@ SELECT
     ELSE '🟢'
   END AS cogs_quality_status,
   
-  -- Estimated lost COGS = avg_cost × missing_units
-  CASE 
-    WHEN ac.units_with_cost > 0 AND ac.units_missing_cost > 0
-    THEN ROUND((ac.cogs_with_cost / ac.units_with_cost) * ac.units_missing_cost, 2)
-    ELSE 0.0
-  END AS estimated_lost_cogs,
+ -- Estimated lost COGS = per-line reference cost × missing units (company-wide
+  -- reference for the same item), plus the group's own average cost for any
+  -- missing units that have no company-wide reference.
+  ROUND(
+    ac.estimated_lost_cogs_ref
+    + CASE
+        WHEN ac.units_with_cost > 0 AND ac.units_missing_no_reference <> 0
+        THEN (ac.cogs_with_cost / ac.units_with_cost) * ac.units_missing_no_reference
+        ELSE 0.0
+      END,
+    2
+  ) AS estimated_lost_cogs,
+  -- Missing units that could not be estimated at all (no cost for the item anywhere)
+  CASE WHEN ac.units_with_cost > 0 THEN 0 ELSE ac.units_missing_no_reference END AS units_missing_cost_unestimated,
   
   ac.transactions_count,
   ac.purchase_price_amount,
@@ -300,6 +382,7 @@ SELECT
   NULL AS origin_warehouse_detail,
   NULL AS destination_warehouse_detail,
   NULL AS cost_status,
+  NULL AS estimate_basis,
   'aggregated' AS output_type
 FROM aggregated_cogs ac
 WHERE EXISTS (SELECT 1 FROM params p WHERE p.detail_level = 'aggregated')
@@ -318,8 +401,9 @@ SELECT
   CASE WHEN td.cost_status = 'has_cost' THEN 100.0 ELSE 0.0 END AS cogs_quality_pct,
   -- Quality status
   CASE WHEN td.cost_status = 'has_cost' THEN '🟢' ELSE '🔴' END AS cogs_quality_status,
-  -- Estimated lost COGS (0 for has_cost, full amount for missing)
-  CASE WHEN td.cost_status = 'missing_cost' THEN td.cogs_amount ELSE 0.0 END AS estimated_lost_cogs,
+  -- Estimated lost COGS: missing units × reference cost (0 when the line has cost)
+  ROUND(td.estimated_lost_cogs_ref, 2) AS estimated_lost_cogs,
+  td.units_missing_no_reference AS units_missing_cost_unestimated,
   1 AS transactions_count,
   td.purchase_price_amount,
   td.landed_cost_amount,
@@ -351,6 +435,7 @@ SELECT
   td.origin_warehouse AS origin_warehouse_detail,
   td.destination_warehouse AS destination_warehouse_detail,
   td.cost_status,
+  td.estimate_basis,
   'transactions' AS output_type
 FROM transaction_details td
 WHERE EXISTS (SELECT 1 FROM params p WHERE p.detail_level = 'transactions')

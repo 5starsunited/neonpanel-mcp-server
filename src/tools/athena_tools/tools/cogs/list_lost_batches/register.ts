@@ -12,37 +12,62 @@ interface CompaniesWithPermissionResponse {
   companies?: Array<{ company_id?: number; companyId?: number; id?: number; name?: string }>;
 }
 
+const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD');
+
 const inputSchema = z.object({
   query: z.object({
     filters: z.object({
       company_id: z.array(z.number().int().positive()).min(1).describe('Company IDs (required for partition pruning)'),
+      issue: z.enum(['missing_cost', 'no_source_batch', 'all']).optional()
+        .describe("missing_cost (default): landed cost 0/NULL. no_source_batch: neither IO nor AO batch. all: either."),
       sku: z.array(z.string()).optional().describe('Filter by specific SKUs'),
+      inventory_id: z.array(z.number().int().positive()).optional().describe('Filter by inventory item IDs'),
       marketplace: z.array(z.string()).optional().describe('Filter by marketplace'),
       country: z.array(z.string()).optional().describe('Filter by country code'),
-      start_date: z.string().optional().describe('Start date (YYYY-MM-DD)'),
-      end_date: z.string().optional().describe('End date (YYYY-MM-DD)'),
+      document_type: z.array(z.string()).optional().describe('Filter by document type, e.g. Invoice, Shipment, Transfer, Assembly Order'),
+      warehouse: z.array(z.string()).optional().describe('Matches origin_warehouse or destination_warehouse'),
+      start_date: isoDate.optional().describe('Start date (YYYY-MM-DD)'),
+      end_date: isoDate.optional().describe('End date (YYYY-MM-DD)'),
     }).required({ company_id: true }),
-    limit: z.number().int().min(1).max(1000).optional().describe('Maximum rows (default: 5)'),
+    limit: z.number().int().min(1).max(10000).optional().describe('Maximum rows (default: 100)'),
+    offset: z.number().int().min(0).optional().describe('Rows to skip, for paging (default: 0)'),
   }).required({ filters: true }),
 }).required({ query: true });
 
 type Input = z.infer<typeof inputSchema>;
 
-interface LostBatchTransaction {
-  transaction_id: number;
-  company_id: number;
-  sku: string;
-  marketplace: string;
-  country: string;
-  marketplace_currency: string;
-  document_date: string;
-  quantity: number;
-  item_purchase_price: number;
-  item_logistics_cost: number;
-  item_landed_cost: number;
-  lost_amount_total: number;
-  destination_warehouse: string | null;
-  origin_warehouse: string | null;
+const DEFAULT_LIMIT = 100;
+
+const TOTAL_COLUMNS = [
+  'total_rows',
+  'total_units_missing_cost',
+  'total_units_unestimated',
+  'total_estimated_missing_cost',
+  'total_carried_cost',
+] as const;
+
+function sqlList(values: string[]): string {
+  return values.map((v) => `'${v.replace(/'/g, "''")}'`).join(', ');
+}
+
+function issueFilter(issue: 'missing_cost' | 'no_source_batch' | 'all'): string {
+  const missingCost = 'COALESCE(ft.item_landed_cost, 0) = 0';
+  const noSourceBatch = '(ft.io_batch_id IS NULL AND ft.ao_batch_id IS NULL)';
+  switch (issue) {
+    case 'no_source_batch':
+      return noSourceBatch;
+    case 'all':
+      return `${missingCost} OR ${noSourceBatch}`;
+    case 'missing_cost':
+    default:
+      return missingCost;
+  }
+}
+
+function toNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
 }
 
 export function registerCogsListLostBatchesTool(registry: ToolRegistry) {
@@ -58,7 +83,7 @@ export function registerCogsListLostBatchesTool(registry: ToolRegistry) {
 
   return registry.register({
     name: 'cogs_list_lost_batches',
-    description: 'List transactions where batch tracking failed (batch is NULL). Shows lost cost tracking sorted by amount.',
+    description: specJson.description ?? 'List FIFO transactions with missing cost or no source batch, valued by the estimated missing cost.',
     inputSchema,
     outputSchema: specJson.outputSchema as Record<string, unknown>,
     specJson,
@@ -102,56 +127,33 @@ export function registerCogsListLostBatchesTool(registry: ToolRegistry) {
           meta: {
             error: 'No permitted companies or access denied. Requires view:quicksight_group.inventory_management_new OR view:quicksight_group.finance-new permission',
             row_count: 0,
-            limit: limit || 5,
+            limit: limit ?? DEFAULT_LIMIT,
           },
         };
       }
 
-      // Build template data with complete SQL expressions
-      const templateData: any = {
-        company_id_list: filters.company_id.join(', '),
-        limit: limit || 5,
-        start_date: '',
-        end_date: '',
-        sku_filter: '',
-        marketplace_filter: '',
-        country_filter: '',
+      const effectiveLimit = limit ?? DEFAULT_LIMIT;
+      const offset = input.query.offset ?? 0;
+      const issue = filters.issue ?? 'missing_cost';
+
+      const templateData: Record<string, string | number> = {
+        // Only companies the user is permitted to see.
+        company_id_list: allowedCompanyIds.join(', '),
+        limit: effectiveLimit,
+        offset,
+        issue_filter: issueFilter(issue),
+        sku_filter: filters.sku?.length ? `ft.sku IN (${sqlList(filters.sku)})` : '1=1',
+        inventory_filter: filters.inventory_id?.length ? `ft.inventory_id IN (${filters.inventory_id.join(', ')})` : '1=1',
+        marketplace_filter: filters.marketplace?.length ? `ft.marketplace IN (${sqlList(filters.marketplace)})` : '1=1',
+        country_filter: filters.country?.length ? `ft.market_country_code IN (${sqlList(filters.country)})` : '1=1',
+        document_type_filter: filters.document_type?.length ? `ft.document_type IN (${sqlList(filters.document_type)})` : '1=1',
+        warehouse_filter: filters.warehouse?.length
+          ? `(ft.origin_warehouse IN (${sqlList(filters.warehouse)}) OR ft.destination_warehouse IN (${sqlList(filters.warehouse)}))`
+          : '1=1',
+        // Dates are validated as YYYY-MM-DD by the input schema. Default: last 30 days.
+        start_date: filters.start_date ? `DATE '${filters.start_date}'` : "CURRENT_DATE - INTERVAL '30' DAY",
+        end_date: filters.end_date ? `DATE '${filters.end_date}'` : 'CURRENT_DATE',
       };
-
-      // Build filter expressions (1=1 when no filter, condition when filter provided)
-      if (filters.sku && filters.sku.length > 0) {
-        const skuList = filters.sku.map(s => `'${s.replace(/'/g, "''")}'`).join(', ');
-        templateData.sku_filter = `ft.sku IN (${skuList})`;
-      } else {
-        templateData.sku_filter = '1=1';
-      }
-
-      if (filters.marketplace && filters.marketplace.length > 0) {
-        const marketplaceList = filters.marketplace.map(m => `'${m.replace(/'/g, "''")}'`).join(', ');
-        templateData.marketplace_filter = `ft.marketplace IN (${marketplaceList})`;
-      } else {
-        templateData.marketplace_filter = '1=1';
-      }
-
-      if (filters.country && filters.country.length > 0) {
-        const countryList = filters.country.map(c => `'${c.replace(/'/g, "''")}'`).join(', ');
-        templateData.country_filter = `ft.market_country_code IN (${countryList})`;
-      } else {
-        templateData.country_filter = '1=1';
-      }
-
-      // Set date range defaults: last 30 days if not provided
-      if (filters.start_date) {
-        templateData.start_date = `DATE '${filters.start_date}'`;
-      } else {
-        templateData.start_date = "CURRENT_DATE - INTERVAL '30' DAY";
-      }
-
-      if (filters.end_date) {
-        templateData.end_date = `DATE '${filters.end_date}'`;
-      } else {
-        templateData.end_date = 'CURRENT_DATE';
-      }
 
       // Load and render SQL template
       const sqlTemplatePath = path.join(__dirname, 'query.sql');
@@ -164,20 +166,36 @@ export function registerCogsListLostBatchesTool(registry: ToolRegistry) {
         database: config.athena.database,
         workGroup: config.athena.workgroup,
         outputLocation: config.athena.outputLocation,
-        maxRows: limit || 5,
+        maxRows: effectiveLimit,
       });
 
-      const resultRows = athenaResult.rows ?? [];
+      const rawRows = (athenaResult.rows ?? []) as Array<Record<string, unknown>>;
+      const first = rawRows[0];
+      const totals = first
+        ? Object.fromEntries(TOTAL_COLUMNS.map((k) => [k.replace(/^total_/, ''), toNumber(first[k])]))
+        : { rows: 0, units_missing_cost: 0, units_unestimated: 0, estimated_missing_cost: 0, carried_cost: 0 };
+      const items = rawRows.map((row) => {
+        const copy = { ...row };
+        for (const k of TOTAL_COLUMNS) delete copy[k];
+        return copy;
+      });
+      const totalRows = toNumber(totals.rows);
 
       return {
-        items: resultRows,
+        items,
         meta: {
           query: {
-            filters,
-            limit: limit || 5,
+            filters: { ...filters, issue, company_id: allowedCompanyIds },
+            limit: effectiveLimit,
+            offset,
           },
-          row_count: resultRows.length,
-          limit: limit || 5,
+          // Totals cover ALL matching rows, not just this page (null when offset is past the end).
+          totals: first ? totals : (offset > 0 ? null : totals),
+          row_count: items.length,
+          limit: effectiveLimit,
+          offset,
+          has_more: totalRows !== null ? offset + items.length < totalRows : false,
+          next_offset: totalRows !== null && offset + items.length < totalRows ? offset + items.length : null,
         },
       };
     },
