@@ -4,27 +4,20 @@ import { config } from '../../../../../config';
 import { logger } from '../../../../../logging/logger';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
-import { sqlStringLiteral } from '../_clickhouse';
 
 /**
  * PPC leg of brand_analytics_growth_machine_diagnosis.
  *
- * Ads live in Athena (amazon_ads.ads_dataset) while Brand Analytics lives in ClickHouse, so the
- * two cannot be joined in one statement. We run ppc_athena.sql first (SP EXACT-match keyword
- * targets aggregated to keyword × ASIN over the SQP weeks of the period), then inline the rows
- * into the ClickHouse diagnosis query as a values() relation. Keeping the join and the
- * prescription cascade in one ClickHouse query means the grouped and ungrouped paths cannot
- * diverge from each other.
+ * Ads live in Athena (amazon_ads.ads_dataset), like the Brand Analytics report data
+ * (lh_marts.ba_*). ppc_athena.sql (SP EXACT-match keyword targets aggregated to keyword × ASIN over
+ * the SQP weeks of the period) serves two purposes: fetchPpcExactTargets runs it on its own for the
+ * header (coverage, totals, truncation, source status), and ppcRowsRelationSql embeds it in the
+ * diagnosis query as the PPC relation, capped to the same rows. Keeping the join and the
+ * prescription cascade in one query means the grouped and ungrouped paths cannot diverge.
  */
 
-/** Cap on inlined keyword × ASIN rows. Rows arrive sorted by spend, so the cap drops the tail. */
+/** Cap on keyword × ASIN rows used by the diagnosis. Rows are ranked by spend, so the cap drops the tail. */
 export const MAX_PPC_ROWS = 5000;
-
-/**
- * ClickHouse parses at most max_query_size bytes of query text (default 256 KiB). An inlined
- * PPC relation at the row cap is roughly 0.5 MB, so the diagnosis request raises the limit.
- */
-export const PPC_QUERY_SETTINGS = { max_query_size: 8 * 1024 * 1024 } as const;
 
 export const PPC_SOURCE_LABEL = 'athena:amazon_ads.ads_dataset (Sponsored Products EXACT keyword targets)';
 
@@ -120,34 +113,60 @@ export function parsePpcAthenaRows(
   return { rows: kept, totalSpSpendUsd, exactSpendUsd, truncated };
 }
 
-const PPC_COLUMNS_SPEC =
-  'kw_norm String, child_asin String, ppc_impressions UInt64, ppc_clicks UInt64, ' +
-  'ppc_spend Float64, ppc_sales Float64, ppc_purchases UInt64, ppc_campaign_count UInt32';
-
-/** Empty relation with the PPC column contract (used when there are no rows or Athena failed). */
+/** Empty relation with the PPC column contract (used when the PPC leg failed). */
 export const EMPTY_PPC_ROWS_SQL =
-  "SELECT '' AS kw_norm, '' AS child_asin, toUInt64(0) AS ppc_impressions, toUInt64(0) AS ppc_clicks, " +
-  'toFloat64(0) AS ppc_spend, toFloat64(0) AS ppc_sales, toUInt64(0) AS ppc_purchases, ' +
-  'toUInt32(0) AS ppc_campaign_count WHERE 0';
-
-function floatLiteral(value: number): string {
-  return Number.isFinite(value) ? String(value) : '0';
-}
+  "SELECT CAST(NULL AS varchar) AS kw_norm, CAST(NULL AS varchar) AS child_asin, " +
+  'CAST(NULL AS bigint) AS ppc_impressions, CAST(NULL AS bigint) AS ppc_clicks, ' +
+  'CAST(NULL AS double) AS ppc_spend, CAST(NULL AS double) AS ppc_sales, ' +
+  'CAST(NULL AS bigint) AS ppc_purchases, CAST(NULL AS bigint) AS ppc_campaign_count WHERE FALSE';
 
 /**
- * Renders PPC rows as a single-line ClickHouse values() relation. Single-line on purpose: the
- * relation is spliced into a template, and nothing in it may terminate or open a comment.
+ * The rendered ppc_athena.sql as the diagnosis query's PPC relation, keeping exactly the rows
+ * parsePpcAthenaRows keeps: EXACT rows with a keyword and an ASIN, keyword lower-cased and trimmed,
+ * the top MAX_PPC_ROWS by spend (then keyword, ASIN, as ppc_athena.sql sorts them), counts as
+ * non-negative integers and money as double.
  */
-export function buildPpcRowsSql(rows: readonly PpcExactRow[]): string {
-  if (rows.length === 0) return EMPTY_PPC_ROWS_SQL;
-  const tuples = rows.map(
-    (r) =>
-      `(${sqlStringLiteral(r.kw_norm)},${sqlStringLiteral(r.child_asin)},` +
-      `${toCount(String(r.ppc_impressions))},${toCount(String(r.ppc_clicks))},` +
-      `${floatLiteral(r.ppc_spend)},${floatLiteral(r.ppc_sales)},` +
-      `${toCount(String(r.ppc_purchases))},${toCount(String(r.ppc_campaign_count))})`,
-  );
-  return `SELECT * FROM values(${sqlStringLiteral(PPC_COLUMNS_SPEC)}, ${tuples.join(',')})`;
+export function buildPpcRowsSql(renderedPpcSql: string): string {
+  const count = (col: string) => `CASE WHEN ${col} > 0 THEN CAST(floor(${col}) AS bigint) ELSE CAST(0 AS bigint) END`;
+  return `SELECT kw_norm, child_asin,
+    ${count('ppc_impressions')} AS ppc_impressions,
+    ${count('ppc_clicks')} AS ppc_clicks,
+    coalesce(CAST(ppc_spend AS double), 0) AS ppc_spend,
+    coalesce(CAST(ppc_sales AS double), 0) AS ppc_sales,
+    ${count('ppc_purchases')} AS ppc_purchases,
+    ${count('ppc_campaign_count')} AS ppc_campaign_count
+FROM (
+    SELECT lower(trim(u.kw_norm)) AS kw_norm, trim(u.child_asin) AS child_asin,
+        u.ppc_impressions, u.ppc_clicks, u.ppc_spend, u.ppc_sales, u.ppc_purchases, u.ppc_campaign_count,
+        row_number() OVER (ORDER BY u.ppc_spend DESC, u.kw_norm, u.child_asin) AS ppc_rank
+    FROM (
+${renderedPpcSql}
+    ) AS u
+    WHERE u.row_kind = 'exact'
+      AND coalesce(trim(u.kw_norm), '') <> ''
+      AND coalesce(trim(u.child_asin), '') <> ''
+) AS ranked
+WHERE ppc_rank <= ${MAX_PPC_ROWS}`;
+}
+
+async function renderPpcSqlForParams(params: {
+  companyId: number;
+  marketplaceId: string;
+  periodStart: string;
+  periodEnd: string;
+}): Promise<string> {
+  const template = await loadTextFile(path.join(__dirname, 'ppc_athena.sql'));
+  return renderPpcAthenaSql(template, { ...params, catalog: config.athena.catalog });
+}
+
+/** PPC relation for the diagnosis query (see buildPpcRowsSql). */
+export async function ppcRowsRelationSql(params: {
+  companyId: number;
+  marketplaceId: string;
+  periodStart: string;
+  periodEnd: string;
+}): Promise<string> {
+  return buildPpcRowsSql(await renderPpcSqlForParams(params));
 }
 
 /**
@@ -161,8 +180,7 @@ export async function fetchPpcExactTargets(params: {
   periodEnd: string;
 }): Promise<PpcFetchResult> {
   try {
-    const template = await loadTextFile(path.join(__dirname, 'ppc_athena.sql'));
-    const query = renderPpcAthenaSql(template, { ...params, catalog: config.athena.catalog });
+    const query = await renderPpcSqlForParams(params);
     const result = await runAthenaQuery({
       query,
       database: 'amazon_ads',
@@ -229,7 +247,7 @@ export function ppcHeaderFields(
   };
 }
 
-/** Reads and removes the run-level `_ppc_*` columns the ClickHouse query repeats on every row. */
+/** Reads and removes the run-level `_ppc_*` columns the diagnosis query repeats on every row. */
 export function extractMatchStats(rows: Array<Record<string, unknown>>): {
   rows: Array<Record<string, unknown>>;
   exactKeywords: number | null;

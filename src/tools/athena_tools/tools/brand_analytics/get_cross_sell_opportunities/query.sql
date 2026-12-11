@@ -1,18 +1,14 @@
--- Tool query for brand_analytics_get_cross_sell_opportunities (ClickHouse)
+-- Tool query for brand_analytics_get_cross_sell_opportunities (Athena, lakehouse)
 --
--- SOURCE CHANGE vs Athena. The Athena version read the raw report table
--- sp_api_iceberg.brand_analytics_market_basket_report and unnested its
--- rspec_marketplaceids array. ClickHouse exposes the same contract already
--- normalised as etl.ba_market_basket_current, one row per
--- company x marketplace x week x ASIN x co-purchased ASIN, so the UNNEST and
--- the deduplication it forced disappear.
+-- Reads lh_marts.ba_market_basket_current, lh_marts.ba_asin_attributes,
+-- lh_marts.ba_marketplaces, and revenue classes from asin_revenue_class_daily.
 --
--- SCALE CORRECTION. combination_pct is a 0-1 fraction (verified: it equals the
--- raw Amazon `combinationpct` field exactly, and the observed maximum across
--- the table is 1.0). The Athena tool documented it as 0-100 and validated
--- min_combination_pct against that range, so any caller passing a real
--- percentage silently matched nothing. The threshold is now on the same 0-1
--- scale as the data.
+-- The market basket table holds the newest generation per company x marketplace
+-- x week x ASIN x co-purchased ASIN, so no unnesting or deduplication is needed.
+--
+-- SCALE. combination_pct is a 0-1 fraction (it equals the raw Amazon
+-- `combinationpct` field; the observed maximum is 1.0), and min_combination_pct
+-- is validated on the same 0-1 scale.
 --
 -- Notes:
 --   • combination_pct = share of the primary ASIN's orders that also include
@@ -25,11 +21,10 @@ WITH {{asin_class_cte_sql}},
 -- Grouped before the join: ba_asin_attributes can hold more than one row per
 -- (company, marketplace, asin), and a fan-out would duplicate output rows.
 --
--- The classification columns deliberately do NOT come from ba_asin_attributes.
--- That view resolves through etl.sku_classification_last30_by_marketplace, which
--- recomputes from a rolling 30-day window on every query, so the same ASIN can
--- change class between two runs minutes apart. asin_revenue_class reads the
--- inventory-planning snapshot instead, which is stable.
+-- The classification columns deliberately do NOT come from ba_asin_attributes,
+-- whose classes follow a rolling 30-day window and can change between two runs.
+-- asin_revenue_class reads the daily snapshot (asin_revenue_class_daily)
+-- instead, which is stable within a day.
 asin_attrs AS (
     SELECT
         a.company_id AS company_id,
@@ -42,14 +37,14 @@ asin_attrs AS (
         cls.revenue_share AS revenue_share
     FROM (
         SELECT
-            ifNull(company_id, 0) AS company_id,
-            ifNull(marketplace_id, '') AS marketplace_id,
+            coalesce(company_id, 0) AS company_id,
+            coalesce(marketplace_id, '') AS marketplace_id,
             asin AS asin,
-            any(product_family) AS product_family,
-            any(brand) AS brand
-        FROM etl.ba_asin_attributes
-        WHERE has({{company_ids_array}}, ifNull(company_id, 0))
-        GROUP BY company_id, marketplace_id, asin
+            arbitrary(product_family) AS product_family,
+            arbitrary(brand) AS brand
+        FROM lh_marts.ba_asin_attributes
+        WHERE contains({{company_ids_array}}, coalesce(company_id, 0))
+        GROUP BY coalesce(company_id, 0), coalesce(marketplace_id, ''), asin
     ) AS a
     {{asin_class_join_sql}}
 ),
@@ -65,57 +60,52 @@ raw AS (
         mb.purchased_with_rank AS co_purchase_rank,
         mb.combination_pct AS combination_pct,
         mb.week_start AS week_start
-    FROM etl.ba_market_basket_current AS mb
+    FROM lh_marts.ba_market_basket_current AS mb
     WHERE
-        has({{company_ids_array}}, mb.company_id)
+        contains({{company_ids_array}}, mb.company_id)
         -- Scan guard: covers the widest supported window (52 weeks back).
-        AND mb.week_start >= addYears(today(), -7)
+        AND mb.week_start >= current_date - INTERVAL '7' YEAR
         AND (
-            length({{asins_array}}) = 0
-            OR arrayExists(a -> lower(a) = lower(mb.asin), {{asins_array}})
+            cardinality({{asins_array}}) = 0
+            OR any_match({{asins_array}}, a -> lower(a) = lower(mb.asin))
         )
         AND mb.purchased_with_rank <= {{max_rank}}
         AND mb.combination_pct >= {{min_combination_pct}}
 ),
 
 -- ─── Resolve marketplace, apply the marketplace filter ──────────────────────
--- Columns are projected explicitly rather than with r.*: marketplace_id exists
--- on both sides of the join, and ClickHouse's analyzer would keep the wildcard
--- output qualified as r.marketplace_id, which downstream CTEs cannot address.
 with_marketplace AS (
     SELECT
         r.company_id AS company_id,
         r.marketplace_id AS marketplace_id,
-        ifNull(nullIf(m.country_code, ''), r.marketplace_id) AS marketplace,
+        coalesce(nullif(m.country_code, ''), r.marketplace_id) AS marketplace,
         r.primary_asin AS primary_asin,
         r.co_purchased_asin AS co_purchased_asin,
         r.co_purchase_rank AS co_purchase_rank,
         r.combination_pct AS combination_pct,
         r.week_start AS week_start
     FROM raw AS r
-    LEFT JOIN etl.ba_marketplaces AS m
+    LEFT JOIN lh_marts.ba_marketplaces AS m
         ON m.marketplace_id = r.marketplace_id
     WHERE
-        length({{marketplaces_array}}) = 0
-        OR arrayExists(
+        cardinality({{marketplaces_array}}) = 0
+        OR any_match(
+            {{marketplaces_array}},
             input -> lower(input) IN (
-                lower(ifNull(m.country, '')),
-                lower(ifNull(m.country_code, '')),
-                lower(ifNull(m.marketplace_name, '')),
+                lower(coalesce(m.country, '')),
+                lower(coalesce(m.country_code, '')),
+                lower(coalesce(m.marketplace_name, '')),
                 lower(r.marketplace_id)
-            ),
-            {{marketplaces_array}}
+            )
         )
 ),
 
 -- ─── Period window ──────────────────────────────────────────────────────────
--- max() is wrapped in toNullable so an empty base yields NULL bounds (and thus
--- no rows) rather than the Date epoch, which the period arithmetic would
--- otherwise clamp at 1970-01-01.
+-- An empty base yields NULL bounds and thus no rows.
 date_bounds AS (
     SELECT
-        ifNull({{start_date_sql}}, addWeeks(max(toNullable(week_start)), -1 * ({{periods_back}} - 1))) AS start_date,
-        ifNull({{end_date_sql}}, max(toNullable(week_start))) AS end_date
+        coalesce({{start_date_sql}}, date_add('week', -1 * ({{periods_back}} - 1), max(week_start))) AS start_date,
+        coalesce({{end_date_sql}}, max(week_start)) AS end_date
     FROM with_marketplace
 ),
 
@@ -133,12 +123,12 @@ aggregated AS (
         co_purchased_asin AS co_purchased_asin,
         marketplace AS marketplace,
         company_id AS company_id,
-        any(marketplace_id) AS marketplace_id,
+        arbitrary(marketplace_id) AS marketplace_id,
         min(co_purchase_rank) AS best_rank,
         round(avg(combination_pct), 4) AS avg_combination_pct,
         round(max(combination_pct), 4) AS max_combination_pct,
         round(min(combination_pct), 4) AS min_combination_pct,
-        uniqExact(week_start) AS weeks_appearing,
+        count(DISTINCT week_start) AS weeks_appearing,
         min(week_start) AS first_seen,
         max(week_start) AS last_seen
     FROM windowed
@@ -149,7 +139,7 @@ date_range AS (
     SELECT
         min(week_start) AS window_start,
         max(week_start) AS window_end,
-        uniqExact(week_start) AS total_weeks
+        count(DISTINCT week_start) AS total_weeks
     FROM windowed
 ),
 
@@ -175,28 +165,29 @@ with_consistency AS (
         a.weeks_appearing AS weeks_appearing,
         a.first_seen AS first_seen,
         a.last_seen AS last_seen,
-        lower(a.co_purchased_asin) IN (SELECT asin_lc FROM my_asins) AS co_purchased_is_own,
+        -- 0/1 as ClickHouse returned it (callers may compare with 1)
+        CAST(lower(a.co_purchased_asin) IN (SELECT asin_lc FROM my_asins) AS integer) AS co_purchased_is_own,
         (SELECT total_weeks FROM date_range) AS total_weeks,
         (SELECT window_start FROM date_range) AS window_start,
         (SELECT window_end FROM date_range) AS window_end,
         -- How consistently the pair appears across the window.
-        round(toFloat64(a.weeks_appearing) / nullIf((SELECT total_weeks FROM date_range), 0), 4) AS consistency_score
+        round(CAST(a.weeks_appearing AS double) / nullif((SELECT total_weeks FROM date_range), 0), 4) AS consistency_score
     FROM aggregated AS a
 ),
 
 enriched AS (
     SELECT
         c.primary_asin AS primary_asin,
-        ifNull(nullIf(pa.product_family, ''), 'unknown') AS primary_product_family,
-        ifNull(nullIf(pa.brand, ''), 'unknown') AS primary_brand,
-        ifNull(nullIf(pa.pareto_abc_class, ''), 'unknown') AS primary_pareto_abc_class,
-        ifNull(nullIf(pa.revenue_abcd_class, ''), 'unknown') AS primary_revenue_abcd_class,
+        coalesce(nullif(pa.product_family, ''), 'unknown') AS primary_product_family,
+        coalesce(nullif(pa.brand, ''), 'unknown') AS primary_brand,
+        coalesce(nullif(pa.pareto_abc_class, ''), 'unknown') AS primary_pareto_abc_class,
+        coalesce(nullif(pa.revenue_abcd_class, ''), 'unknown') AS primary_revenue_abcd_class,
         pa.revenue_share AS primary_revenue_share,
         c.co_purchased_asin AS co_purchased_asin,
-        ifNull(nullIf(ca.product_family, ''), 'unknown') AS co_purchased_product_family,
-        ifNull(nullIf(ca.brand, ''), 'unknown') AS co_purchased_brand,
-        ifNull(nullIf(ca.pareto_abc_class, ''), 'unknown') AS co_purchased_pareto_abc_class,
-        ifNull(nullIf(ca.revenue_abcd_class, ''), 'unknown') AS co_purchased_revenue_abcd_class,
+        coalesce(nullif(ca.product_family, ''), 'unknown') AS co_purchased_product_family,
+        coalesce(nullif(ca.brand, ''), 'unknown') AS co_purchased_brand,
+        coalesce(nullif(ca.pareto_abc_class, ''), 'unknown') AS co_purchased_pareto_abc_class,
+        coalesce(nullif(ca.revenue_abcd_class, ''), 'unknown') AS co_purchased_revenue_abcd_class,
         ca.revenue_share AS co_purchased_revenue_share,
         c.marketplace AS marketplace,
         c.best_rank AS best_rank,
@@ -236,12 +227,12 @@ ranked AS (
                 primary_asin ASC,
                 co_purchased_asin ASC,
                 marketplace ASC
-        ) AS `rank`
+        ) AS "rank"
     FROM enriched
 )
 
 SELECT
-    `rank`,
+    "rank",
     primary_asin,
     primary_product_family,
     primary_brand,
@@ -269,5 +260,5 @@ SELECT
     window_end,
     (SELECT max(classification_as_of) FROM asin_revenue_class) AS classification_as_of
 FROM ranked
-ORDER BY `rank` ASC
+ORDER BY "rank" ASC
 LIMIT {{limit_top_n}}

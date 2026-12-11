@@ -1,25 +1,16 @@
--- Tool query for brand_analytics_analyze_repeat_purchases (ClickHouse)
+-- Tool query for brand_analytics_analyze_repeat_purchases (Athena, lakehouse)
 --
--- SOURCE CHANGE vs Athena. The Athena version read the raw report table
--- sp_api_iceberg.brand_analytics_repeat_purchase_report and unnested its
--- rspec_marketplaceids array. ClickHouse exposes the same contract already
--- normalised as etl.ba_repeat_purchase_current, one row per
--- company x marketplace x week x ASIN, so both the UNNEST and the
--- deduplication CTE it required disappear.
+-- Reads lh_marts.ba_repeat_purchase_current, the lakehouse port of ClickHouse
+-- etl.ba_repeat_purchase_current (newest generation per company x marketplace x
+-- week x ASIN, same producer Parquet). Translated from the ClickHouse query; the
+-- metric definitions are unchanged.
 --
--- WHERE THE METRICS COME FROM. etl.ba_repeat_purchase_current promotes only
--- two Amazon fields to typed columns:
+-- WHERE THE METRICS COME FROM. Only two Amazon fields are typed columns:
 --   repeat_purchase_count == payload `orders`
 --   repeat_purchase_rate  == payload `repeatcustomerspcttotal`
--- (verified equal on every row where both are present). The remaining three
--- metrics the tool contract exposes -- unique customers, repeat revenue and
--- repeat revenue % -- exist only inside raw_payload, so they are read with
--- JSONExtract*. raw_payload is populated on this table (unlike
--- etl.ba_search_terms_current, where it is empty), which is what lets the full
--- Athena output contract survive the migration unchanged.
---
--- JSONExtractFloat returns 0.0 for an absent key, which reproduces the
--- COALESCE(..., 0) the Athena version applied.
+-- Unique customers, repeat revenue and repeat revenue % exist only inside
+-- raw_payload. ClickHouse JSONExtractFloat returned 0.0 for an absent key; the
+-- coalesce(..., 0) below keeps that.
 
 WITH {{asin_class_cte_sql}},
 
@@ -44,14 +35,14 @@ asin_attrs AS (
         cls.revenue_share AS revenue_share
     FROM (
         SELECT
-            ifNull(company_id, 0) AS company_id,
-            ifNull(marketplace_id, '') AS marketplace_id,
+            coalesce(company_id, 0) AS company_id,
+            coalesce(marketplace_id, '') AS marketplace_id,
             asin AS asin,
-            any(product_family) AS product_family,
-            any(brand) AS brand
-        FROM etl.ba_asin_attributes
-        WHERE has({{company_ids_array}}, ifNull(company_id, 0))
-        GROUP BY company_id, marketplace_id, asin
+            arbitrary(product_family) AS product_family,
+            arbitrary(brand) AS brand
+        FROM lh_marts.ba_asin_attributes
+        WHERE contains({{company_ids_array}}, coalesce(company_id, 0))
+        GROUP BY coalesce(company_id, 0), coalesce(marketplace_id, ''), asin
     ) AS a
     {{asin_class_join_sql}}
 ),
@@ -64,32 +55,29 @@ raw AS (
         rp.marketplace_id AS marketplace_id,
         rp.asin AS asin,
         rp.week_start AS week_start,
-        toFloat64(ifNull(rp.repeat_purchase_count, 0)) AS orders,
-        JSONExtractFloat(rp.raw_payload, 'uniquecustomers') AS unique_customers,
-        ifNull(rp.repeat_purchase_rate, 0.0) AS repeat_customers_pct,
-        JSONExtractFloat(rp.raw_payload, 'repeatpurchaserevenue_amount') AS repeat_revenue,
-        nullIf(JSONExtractString(rp.raw_payload, 'repeatpurchaserevenue_currencycode'), '') AS currency,
-        JSONExtractFloat(rp.raw_payload, 'repeatpurchaserevenuepcttotal') AS repeat_revenue_pct
-    FROM etl.ba_repeat_purchase_current AS rp
+        CAST(coalesce(rp.repeat_purchase_count, 0) AS double) AS orders,
+        coalesce(try_cast(json_extract_scalar(rp.raw_payload, '$.uniquecustomers') AS double), 0.0) AS unique_customers,
+        coalesce(CAST(rp.repeat_purchase_rate AS double), 0.0) AS repeat_customers_pct,
+        coalesce(try_cast(json_extract_scalar(rp.raw_payload, '$.repeatpurchaserevenue_amount') AS double), 0.0) AS repeat_revenue,
+        nullif(json_extract_scalar(rp.raw_payload, '$.repeatpurchaserevenue_currencycode'), '') AS currency,
+        coalesce(try_cast(json_extract_scalar(rp.raw_payload, '$.repeatpurchaserevenuepcttotal') AS double), 0.0) AS repeat_revenue_pct
+    FROM lh_marts.ba_repeat_purchase_current AS rp
     WHERE
-        has({{company_ids_array}}, rp.company_id)
+        contains({{company_ids_array}}, rp.company_id)
         -- Scan guard: covers the widest supported window (52 weeks back).
-        AND rp.week_start >= addYears(today(), -7)
+        AND rp.week_start >= current_date - INTERVAL '7' YEAR
         AND (
-            length({{asins_array}}) = 0
-            OR arrayExists(a -> lower(a) = lower(rp.asin), {{asins_array}})
+            cardinality({{asins_array}}) = 0
+            OR any_match({{asins_array}}, a -> lower(a) = lower(rp.asin))
         )
 ),
 
 -- ─── Resolve marketplace, apply the marketplace filter ──────────────────────
--- Columns are projected explicitly rather than with r.*: marketplace_id exists
--- on both sides of the join, and ClickHouse's analyzer would keep the wildcard
--- output qualified as r.marketplace_id, which downstream CTEs cannot address.
 with_marketplace AS (
     SELECT
         r.company_id AS company_id,
         r.marketplace_id AS marketplace_id,
-        ifNull(nullIf(m.country_code, ''), r.marketplace_id) AS marketplace,
+        coalesce(nullif(m.country_code, ''), r.marketplace_id) AS marketplace,
         r.asin AS asin,
         r.week_start AS week_start,
         r.orders AS orders,
@@ -99,29 +87,27 @@ with_marketplace AS (
         r.currency AS currency,
         r.repeat_revenue_pct AS repeat_revenue_pct
     FROM raw AS r
-    LEFT JOIN etl.ba_marketplaces AS m
+    LEFT JOIN lh_marts.ba_marketplaces AS m
         ON m.marketplace_id = r.marketplace_id
     WHERE
-        length({{marketplaces_array}}) = 0
-        OR arrayExists(
+        cardinality({{marketplaces_array}}) = 0
+        OR any_match(
+            {{marketplaces_array}},
             input -> lower(input) IN (
-                lower(ifNull(m.country, '')),
-                lower(ifNull(m.country_code, '')),
-                lower(ifNull(m.marketplace_name, '')),
+                lower(coalesce(m.country, '')),
+                lower(coalesce(m.country_code, '')),
+                lower(coalesce(m.marketplace_name, '')),
                 lower(r.marketplace_id)
-            ),
-            {{marketplaces_array}}
+            )
         )
 ),
 
 -- ─── Period window ──────────────────────────────────────────────────────────
--- max() is wrapped in toNullable so an empty base yields NULL bounds (and thus
--- no rows) rather than the Date epoch, which the period arithmetic would
--- otherwise clamp at 1970-01-01.
+-- An empty base yields NULL bounds and thus no rows.
 date_bounds AS (
     SELECT
-        ifNull({{start_date_sql}}, addWeeks(max(toNullable(week_start)), -1 * ({{periods_back}} - 1))) AS start_date,
-        ifNull({{end_date_sql}}, max(toNullable(week_start))) AS end_date
+        coalesce({{start_date_sql}}, date_add('week', -1 * ({{periods_back}} - 1), max(week_start))) AS start_date,
+        coalesce({{end_date_sql}}, max(week_start)) AS end_date
     FROM with_marketplace
 ),
 
@@ -130,7 +116,7 @@ bounds AS (
     SELECT
         start_date AS start_date,
         end_date AS end_date,
-        addWeeks(start_date, -1) AS lookback_start
+        date_add('week', -1, start_date) AS lookback_start
     FROM date_bounds
 ),
 
@@ -154,7 +140,7 @@ aggregated AS (
         asin AS asin,
         marketplace AS marketplace,
         company_id AS company_id,
-        any(marketplace_id) AS marketplace_id,
+        arbitrary(marketplace_id) AS marketplace_id,
         max(currency) AS currency,
 
         sum(orders) AS total_orders,
@@ -170,7 +156,7 @@ aggregated AS (
         max(repeat_customers_pct) AS max_repeat_customers_pct,
         max(repeat_revenue_pct) AS max_repeat_revenue_pct,
 
-        uniqExact(week_start) AS weeks_with_data,
+        count(DISTINCT week_start) AS weeks_with_data,
         min(week_start) AS first_seen,
         max(week_start) AS last_seen
     FROM windowed
@@ -189,23 +175,16 @@ weekly_series AS (
         repeat_customers_pct,
         repeat_revenue,
         repeat_revenue_pct,
-        -- toNullable is REQUIRED. lagInFrame returns the column type's default
-        -- (0.0 for Float64), not NULL, when there is no preceding row, so an
-        -- unwrapped lag would report a first week as a swing from zero rather
-        -- than as "no prior week".
-        lagInFrame(toNullable(repeat_customers_pct), 1) OVER w AS prev_repeat_customers_pct,
-        lagInFrame(toNullable(repeat_revenue_pct), 1) OVER w AS prev_repeat_revenue_pct,
-        lagInFrame(toNullable(orders), 1) OVER w AS prev_orders,
+        -- lag() is NULL when there is no preceding row, so a first week reads as
+        -- "no prior week" rather than a swing from zero.
+        lag(repeat_customers_pct, 1) OVER (PARTITION BY asin, marketplace, company_id ORDER BY week_start) AS prev_repeat_customers_pct,
+        lag(repeat_revenue_pct, 1) OVER (PARTITION BY asin, marketplace, company_id ORDER BY week_start) AS prev_repeat_revenue_pct,
+        lag(orders, 1) OVER (PARTITION BY asin, marketplace, company_id ORDER BY week_start) AS prev_orders,
         row_number() OVER (
             PARTITION BY asin, marketplace, company_id
             ORDER BY week_start DESC
         ) AS rn
     FROM windowed_expanded
-    WINDOW w AS (
-        PARTITION BY asin, marketplace, company_id
-        ORDER BY week_start
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-    )
 ),
 
 latest_week_trend AS (
@@ -218,9 +197,9 @@ latest_week_trend AS (
         repeat_customers_pct AS latest_week_repeat_customers_pct,
         repeat_revenue AS latest_week_repeat_revenue,
         repeat_revenue_pct AS latest_week_repeat_revenue_pct,
-        round(repeat_customers_pct - ifNull(prev_repeat_customers_pct, repeat_customers_pct), 4) AS repeat_customers_pct_wow,
-        round(repeat_revenue_pct - ifNull(prev_repeat_revenue_pct, repeat_revenue_pct), 4) AS repeat_revenue_pct_wow,
-        round(orders - ifNull(prev_orders, orders), 2) AS orders_wow
+        round(repeat_customers_pct - coalesce(prev_repeat_customers_pct, repeat_customers_pct), 4) AS repeat_customers_pct_wow,
+        round(repeat_revenue_pct - coalesce(prev_repeat_revenue_pct, repeat_revenue_pct), 4) AS repeat_revenue_pct_wow,
+        round(orders - coalesce(prev_orders, orders), 2) AS orders_wow
     FROM weekly_series
     WHERE rn = 1
 ),
@@ -229,7 +208,7 @@ date_range AS (
     SELECT
         min(week_start) AS window_start,
         max(week_start) AS window_end,
-        uniqExact(week_start) AS total_weeks
+        count(DISTINCT week_start) AS total_weeks
     FROM windowed
 ),
 
@@ -275,10 +254,10 @@ combined AS (
 enriched AS (
     SELECT
         c.asin AS asin,
-        ifNull(nullIf(attrs.product_family, ''), 'unknown') AS product_family,
-        ifNull(nullIf(attrs.brand, ''), 'unknown') AS asin_brand,
-        ifNull(nullIf(attrs.pareto_abc_class, ''), 'unknown') AS pareto_abc_class,
-        ifNull(nullIf(attrs.revenue_abcd_class, ''), 'unknown') AS revenue_abcd_class,
+        coalesce(nullif(attrs.product_family, ''), 'unknown') AS product_family,
+        coalesce(nullif(attrs.brand, ''), 'unknown') AS asin_brand,
+        coalesce(nullif(attrs.pareto_abc_class, ''), 'unknown') AS pareto_abc_class,
+        coalesce(nullif(attrs.revenue_abcd_class, ''), 'unknown') AS revenue_abcd_class,
         attrs.revenue_share AS revenue_share,
         c.marketplace AS marketplace,
         c.currency AS currency,
@@ -325,12 +304,12 @@ ranked AS (
                 {{sort_column}} {{sort_direction}} NULLS LAST,
                 asin ASC,
                 marketplace ASC
-        ) AS `rank`
+        ) AS "rank"
     FROM enriched
 )
 
 SELECT
-    `rank`,
+    "rank",
     asin,
     product_family,
     asin_brand,
@@ -365,5 +344,5 @@ SELECT
     window_end,
     (SELECT max(classification_as_of) FROM asin_revenue_class) AS classification_as_of
 FROM ranked
-ORDER BY `rank` ASC
+ORDER BY "rank" ASC
 LIMIT {{limit_top_n}}

@@ -45,18 +45,21 @@ test('parsePpcAthenaRows caps rows and flags truncation', () => {
   assert.equal(parsed.exactSpendUsd, MAX_PPC_ROWS + 1);
 });
 
-test('buildPpcRowsSql is a single-line, escaped values() relation', () => {
-  assert.equal(buildPpcRowsSql([]), EMPTY_PPC_ROWS_SQL);
-  const sql = buildPpcRowsSql([
-    {
-      kw_norm: "o'reilly \\ pillow -- x", child_asin: 'B0', ppc_impressions: 1.9, ppc_clicks: -3,
-      ppc_spend: Number.NaN, ppc_sales: 12.5, ppc_purchases: 2, ppc_campaign_count: 1,
-    },
-  ]);
-  assert.ok(!sql.includes('\n'), 'must stay on one line');
-  assert.match(sql, /^SELECT \* FROM values\('kw_norm String, child_asin String/);
-  assert.ok(sql.includes("'o\\'reilly \\\\ pillow -- x'"), sql);
-  assert.ok(sql.includes(",'B0',1,0,0,12.5,2,1)"), sql);
+test('buildPpcRowsSql wraps ppc_athena.sql with the same row filter and cap as parsePpcAthenaRows', () => {
+  const template = fs.readFileSync(path.join(dir, 'ppc_athena.sql'), 'utf8');
+  const rendered = renderPpcAthenaSql(template, {
+    catalog: 'awsdatacatalog', companyId: 106, marketplaceId: 'ATVPDKIKX0DER', periodStart: '2026-10-04', periodEnd: '2026-11-08',
+  });
+  const sql = buildPpcRowsSql(rendered);
+  assert.ok(sql.includes(rendered));
+  assert.match(sql, /u\.row_kind = 'exact'/);
+  assert.match(sql, /row_number\(\) OVER \(ORDER BY u\.ppc_spend DESC, u\.kw_norm, u\.child_asin\)/);
+  assert.ok(sql.includes(`ppc_rank <= ${MAX_PPC_ROWS}`), sql);
+  assert.match(EMPTY_PPC_ROWS_SQL, /WHERE FALSE$/);
+  for (const col of ['kw_norm', 'child_asin', 'ppc_impressions', 'ppc_clicks', 'ppc_spend', 'ppc_sales', 'ppc_purchases', 'ppc_campaign_count']) {
+    assert.match(sql, new RegExp(`AS ${col}\\b`));
+    assert.match(EMPTY_PPC_ROWS_SQL, new RegExp(`AS ${col}\\b`));
+  }
 });
 
 test('renderPpcAthenaSql fills every token and rejects bad dates', () => {

@@ -5,31 +5,56 @@ import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
+import { resolveMarketplaceIds } from '../_clickhouse';
+import { athenaStringLiteral, athenaVarcharArray, termIntentsCteSql } from '../_lakehouse';
+import { runLakehouseQuery } from '../../supply_chain/lakehouse';
 import {
-  executeBrandAnalyticsQuery,
-  resolveMarketplaceIds,
-  sqlStringArrayExpr,
-  sqlStringLiteral,
-  termIntentsCteSql,
-} from '../_clickhouse';
-import {
-  buildPpcRowsSql,
+  EMPTY_PPC_ROWS_SQL,
   extractMatchStats,
   fetchPpcExactTargets,
-  PPC_QUERY_SETTINGS,
   ppcHeaderFields,
+  ppcRowsRelationSql,
+  type PpcFetchResult,
 } from './ppc';
+import { loadGrowthMachineStateSql } from './state';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{ company_id?: number; companyId?: number; id?: number }>;
 };
 
-function sqlDateLiteral(value: string): string {
-  return `toDate(${sqlStringLiteral(value)})`;
+function athenaDateLiteral(value: string): string {
+  return `DATE ${athenaStringLiteral(value)}`;
 }
 
 /**
- * screenshot_competitors is a JSON string in ClickHouse (the Athena source held
+ * Runs the diagnosis query with the PPC leg embedded, concurrently with the stand-alone PPC fetch
+ * that feeds the header. If the PPC fetch failed, the PPC signals must read as "not evaluated", so
+ * the query is (re)run with an empty PPC relation.
+ */
+async function runWithPpc(
+  render: (ppcRowsSql: string) => string,
+  ppcParams: { companyId: number; marketplaceId: string; periodStart: string; periodEnd: string },
+  maxRows: number,
+): Promise<{ ppc: PpcFetchResult; rows: Array<Record<string, unknown>> }> {
+  // runLakehouseQuery directly: the result can hold up to `limit` (2000) rows, above the default cap.
+  const run = (sql: string) => runLakehouseQuery(sql, maxRows);
+  const embedded = ppcRowsRelationSql(ppcParams)
+    .then((ppcSql) => run(render(ppcSql)))
+    .then(
+      (result) => ({ ok: true as const, rows: result.rows }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+  const [ppc, main] = await Promise.all([fetchPpcExactTargets(ppcParams), embedded]);
+  if (ppc.status === 'error') {
+    const fallback = await run(render(EMPTY_PPC_ROWS_SQL));
+    return { ppc, rows: fallback.rows };
+  }
+  if (!main.ok) throw main.error;
+  return { ppc, rows: main.rows };
+}
+
+/**
+ * screenshot_competitors is a JSON string in the uploads state table (the old Athena source held
  * a real array<row<...>>). Parse it back so the tool's output contract keeps
  * exposing an array rather than leaking the storage encoding to the caller.
  */
@@ -190,64 +215,72 @@ export function registerBrandAnalyticsGrowthMachineDiagnosisTool(registry: ToolR
         };
       }
 
-      // PPC must be fetched first: its rows are inlined into the ClickHouse query.
-      const ppc = await fetchPpcExactTargets({
+      const intentIds = (parsed.intent_ids ?? []).map((s) => s.trim()).filter(Boolean);
+      const ppcParams = {
         companyId,
         marketplaceId,
         periodStart: parsed.period_start,
         periodEnd: parsed.period_end,
+      };
+      const stateSql = await loadGrowthMachineStateSql({
+        ...ppcParams,
+        keywords,
+        intentIds,
+        useTracked,
+        useCompetitors,
       });
 
       const sharedTokens = {
-        ppc_rows_sql: buildPpcRowsSql(ppc.rows),
+        ...stateSql,
         company_id: companyId,
-        marketplace_id_literal: sqlStringLiteral(marketplaceId),
-        marketplace_code_upper_literal: sqlStringLiteral(marketplace.trim().toUpperCase()),
-        period_start_literal: sqlDateLiteral(parsed.period_start),
-        period_end_literal: sqlDateLiteral(parsed.period_end),
-        grain_literal: sqlStringLiteral(grain),
-        focus_literal: sqlStringLiteral(focus),
-        entity_ids_array_sql: sqlStringArrayExpr(entityIds),
-        keywords_array_sql: sqlStringArrayExpr(keywords),
-        intent_ids_array_sql: sqlStringArrayExpr(
-          (parsed.intent_ids ?? []).map((s) => s.trim()).filter(Boolean),
-        ),
-        use_tracked_search_terms_sql: useTracked ? '1' : '0',
-        use_competitor_registry_sql: useCompetitors ? '1' : '0',
+        marketplace_id_literal: athenaStringLiteral(marketplaceId),
+        marketplace_code_upper_literal: athenaStringLiteral(marketplace.trim().toUpperCase()),
+        period_start_literal: athenaDateLiteral(parsed.period_start),
+        period_end_literal: athenaDateLiteral(parsed.period_end),
+        grain_literal: athenaStringLiteral(grain),
+        focus_literal: athenaStringLiteral(focus),
+        entity_ids_array_sql: athenaVarcharArray(entityIds),
+        keywords_array_sql: athenaVarcharArray(keywords),
         limit_top_n: limitTopN,
       };
 
       // ── Grouped aggregation path ──────────────────────────────────────────
       const groupByDims = parsed.group_by ?? [];
       if (groupByDims.length > 0) {
-        const dimMap: Record<string, { select: string; group: string }> = {
-          intent:         { select: 'e.intent_id AS intent_id, e.intent_label AS intent_label',      group: 'e.intent_id, e.intent_label' },
-          prescription:   { select: 'e.prescription AS prescription',                                group: 'e.prescription' },
-          product_family: { select: "ifNull(e.product_family, '__UNKNOWN__') AS product_family",     group: "ifNull(e.product_family, '__UNKNOWN__')" },
-          brand:          { select: "ifNull(e.brand, '__UNKNOWN__') AS brand",                       group: "ifNull(e.brand, '__UNKNOWN__')" },
-          parent_asin:    { select: 'e.parent_asin AS parent_asin',                                  group: 'e.parent_asin' },
+        const dimMap: Record<string, { select: string; group: string; order: string }> = {
+          intent:         { select: 'e.intent_id AS intent_id, e.intent_label AS intent_label',      group: 'e.intent_id, e.intent_label',                 order: 'intent_id, intent_label' },
+          prescription:   { select: 'e.prescription AS prescription',                                group: 'e.prescription',                              order: 'prescription' },
+          product_family: { select: "coalesce(e.product_family, '__UNKNOWN__') AS product_family",   group: "coalesce(e.product_family, '__UNKNOWN__')",   order: 'product_family' },
+          brand:          { select: "coalesce(e.brand, '__UNKNOWN__') AS brand",                     group: "coalesce(e.brand, '__UNKNOWN__')",            order: 'brand' },
+          parent_asin:    { select: 'e.parent_asin AS parent_asin',                                  group: 'e.parent_asin',                               order: 'parent_asin' },
         };
         const selects: string[] = [];
         const groups: string[] = [];
+        const orders: string[] = [];
         for (const dim of groupByDims) {
           const m = dimMap[dim];
           if (!m) throw new Error(`Unsupported group_by dimension: ${dim}`);
           selects.push(m.select);
           groups.push(m.group);
+          orders.push(m.order);
         }
 
         const sqlGroupedPath = path.join(__dirname, 'query_grouped.sql');
         const groupedTemplate = await loadTextFile(sqlGroupedPath);
-        const renderedGrouped = renderSqlTemplate(groupedTemplate, {
+        const groupedTokens = {
           ...sharedTokens,
-          term_intents_cte_sql: termIntentsCteSql([companyId]),
+          term_intents_cte_sql: await termIntentsCteSql([companyId]),
           group_by_select_clause: selects.join(',\n        '),
           group_by_clause: groups.join(', '),
-        });
+          group_by_order_clause: orders.join(', '),
+        };
+        const { ppc, rows: groupedRows } = await runWithPpc(
+          (ppcRowsSql) => renderSqlTemplate(groupedTemplate, { ...groupedTokens, ppc_rows_sql: ppcRowsSql }),
+          ppcParams,
+          limitTopN,
+        );
 
-        const grouped = await executeBrandAnalyticsQuery(renderedGrouped, PPC_QUERY_SETTINGS);
-
-        const groupedStats = extractMatchStats(grouped.rows ?? []);
+        const groupedStats = extractMatchStats(groupedRows);
         const aggregations = groupedStats.rows;
         return {
           header: {
@@ -270,11 +303,13 @@ export function registerBrandAnalyticsGrowthMachineDiagnosisTool(registry: ToolR
       }
 
       const template = await loadTextFile(sqlPath);
-      const rendered = renderSqlTemplate(template, sharedTokens);
+      const { ppc, rows } = await runWithPpc(
+        (ppcRowsSql) => renderSqlTemplate(template, { ...sharedTokens, ppc_rows_sql: ppcRowsSql }),
+        ppcParams,
+        limitTopN,
+      );
 
-      const result = await executeBrandAnalyticsQuery(rendered, PPC_QUERY_SETTINGS);
-
-      const stats = extractMatchStats((result.rows ?? []) as Array<Record<string, unknown>>);
+      const stats = extractMatchStats(rows);
       const items = stats.rows.map((row) => parseScreenshotCompetitors(row));
       const keywordsInScope = new Set<string>();
       let ppcAttributedRows = 0;

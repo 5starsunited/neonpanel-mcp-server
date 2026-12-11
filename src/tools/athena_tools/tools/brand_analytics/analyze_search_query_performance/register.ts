@@ -6,16 +6,16 @@ import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { applySelectFields } from '../select-fields';
+import { asinClassJoinSql } from '../_clickhouse';
 import {
   asinClassCteSql,
-  asinClassJoinSql,
-  executeBrandAnalyticsQuery,
+  athenaNullableDateExpr,
+  athenaVarcharArray,
+  clickHouseRowsAsValues,
+  executeBrandAnalyticsLakehouseQuery,
   intentTermsFilterClauseSql,
-  sqlNullableDateExpr,
-  sqlStringArrayExpr,
-  sqlUInt64ArrayExpr,
   termIntentsCteSql,
-} from '../_clickhouse';
+} from '../_lakehouse';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{
@@ -27,6 +27,44 @@ type CompaniesWithPermissionResponse = {
     short_name?: string;
   }>;
 };
+
+// RYG thresholds are MCP state in ClickHouse: pivoted there into one row (company override first,
+// system default otherwise) and inlined into the Athena query as the `thresholds` relation. A missing
+// threshold is NULL, so its comparison is NULL and the signal falls through to its ELSE branch.
+const THRESHOLD_COLUMNS: Array<[string, string, string, string, string]> = [
+  // [column, tool, signal_group, metric, color]
+  ['str_click_share_g', 'sqp', 'strength', 'click_share', 'green'],
+  ['str_purchase_rate_g', 'sqp', 'strength', 'purchase_rate', 'green'],
+  ['str_click_share_y', 'sqp', 'strength', 'click_share', 'yellow'],
+  ['str_purchase_rate_y', 'sqp', 'strength', 'purchase_rate', 'yellow'],
+  ['wk_click_share_r', 'sqp', 'weakness', 'click_share', 'red'],
+  ['wk_purchase_rate_r', 'sqp', 'weakness', 'purchase_rate', 'red'],
+  ['opp_cvr_ratio_g', 'sqp', 'opportunity', 'cvr_ratio', 'green'],
+  ['opp_impression_share_g', 'sqp', 'opportunity', 'impression_share', 'green'],
+  ['trend_delta_g', 'global', 'trend', 'delta', 'green'],
+  ['trend_delta_r', 'global', 'trend', 'delta', 'red'],
+  ['diag_low_bis_r', 'sqp', 'diagnostic', 'impression_share', 'red'],
+  ['diag_efficiency_ratio_r', 'sqp', 'diagnostic', 'efficiency_ratio', 'red'],
+];
+
+function thresholdsValuesSql(rygCompanyId: number): Promise<string> {
+  const pivot = THRESHOLD_COLUMNS.map(
+    ([column, tool, group, metric, color]) =>
+      `  maxIf(toNullable(threshold_value), tool = '${tool}' AND signal_group = '${group}' AND metric = '${metric}' AND color = '${color}') AS ${column}`,
+  ).join(',\n');
+  return clickHouseRowsAsValues(
+    `SELECT\n${pivot}\n` +
+      `FROM (\n` +
+      `  SELECT tool, signal_group, metric, color, threshold_value,\n` +
+      `    row_number() OVER (PARTITION BY tool, signal_group, metric, color ORDER BY if(isNotNull(company_id), 0, 1)) AS rn\n` +
+      `  FROM etl.ba_ryg_thresholds_current\n` +
+      `  WHERE (company_id = ${rygCompanyId} OR company_id IS NULL) AND tool IN ('sqp', 'global')\n` +
+      `)\n` +
+      `WHERE rn = 1`,
+    THRESHOLD_COLUMNS.map(([column]) => [column, 'double']),
+    'thr',
+  );
+}
 
 const querySchema = z
   .object({
@@ -202,21 +240,24 @@ export function registerBrandAnalyticsAnalyzeSearchQueryPerformanceTool(registry
 
       // ─── Grouped aggregation path ──────────────────────────────────────────
       if (isGrouped) {
-        const dimMap: Record<string, { select: string; group: string }> = {
-          intent:          { select: 'w.primary_intent_id AS intent_id, w.primary_intent_label AS intent_label', group: 'w.primary_intent_id, w.primary_intent_label' },
-          company:         { select: 'w.company_id AS company_id, MAX(w.company) AS company',                    group: 'w.company_id' },
-          marketplace:     { select: 'w.marketplace_country_code AS marketplace',                                group: 'w.marketplace_country_code' },
-          brand:           { select: 'w.brand AS brand',                                                          group: 'w.brand' },
-          parent_asin:     { select: 'w.parent_asin AS parent_asin',                                              group: 'w.parent_asin' },
-          asin:            { select: 'w.asin AS asin',                                                            group: 'w.asin' },
-          product_family:  { select: 'w.product_family AS product_family',                                        group: 'w.product_family' },
-          search_term:     { select: 'w.searchquerydata_searchquery AS search_term',                              group: 'w.searchquerydata_searchquery' },
-          // Brand Analytics weeks are Sunday-aligned, hence toStartOfWeek(..., 0).
-          week:            { select: 'toStartOfWeek(w.week_start, 0) AS week',                                    group: 'toStartOfWeek(w.week_start, 0)' },
-          month:           { select: 'toStartOfMonth(w.week_start) AS month',                                     group: 'toStartOfMonth(w.week_start)' },
+        // `order` lists the dimension's output columns, for the deterministic tie-break of the LIMIT.
+        const dimMap: Record<string, { select: string; group: string; order: string }> = {
+          intent:          { select: 'w.primary_intent_id AS intent_id, w.primary_intent_label AS intent_label', group: 'w.primary_intent_id, w.primary_intent_label', order: 'intent_id, intent_label' },
+          company:         { select: 'w.company_id AS company_id, MAX(w.company) AS company',                    group: 'w.company_id', order: 'company_id' },
+          marketplace:     { select: 'w.marketplace_country_code AS marketplace',                                group: 'w.marketplace_country_code', order: 'marketplace' },
+          brand:           { select: 'w.brand AS brand',                                                          group: 'w.brand', order: 'brand' },
+          parent_asin:     { select: 'w.parent_asin AS parent_asin',                                              group: 'w.parent_asin', order: 'parent_asin' },
+          asin:            { select: 'w.asin AS asin',                                                            group: 'w.asin', order: 'asin' },
+          product_family:  { select: 'w.product_family AS product_family',                                        group: 'w.product_family', order: 'product_family' },
+          search_term:     { select: 'w.searchquerydata_searchquery AS search_term',                              group: 'w.searchquerydata_searchquery', order: 'search_term' },
+          // Brand Analytics weeks are Sunday-aligned: step back to the Sunday on or before the date
+          // (day_of_week is 1 = Monday .. 7 = Sunday).
+          week:            { select: "date_add('day', -(day_of_week(w.week_start) % 7), w.week_start) AS week",   group: "date_add('day', -(day_of_week(w.week_start) % 7), w.week_start)", order: 'week' },
+          month:           { select: "date_trunc('month', w.week_start) AS month",                                group: "date_trunc('month', w.week_start)", order: 'month' },
         };
         const selects: string[] = [];
         const groups: string[] = [];
+        const orders: string[] = [];
         for (const dim of groupByDims) {
           const m = dimMap[dim];
           if (!m) {
@@ -224,6 +265,7 @@ export function registerBrandAnalyticsAnalyzeSearchQueryPerformanceTool(registry
           }
           selects.push(m.select);
           groups.push(m.group);
+          orders.push(m.order);
         }
 
         const groupedTemplate = await loadTextFile(sqlGroupedPath);
@@ -231,29 +273,30 @@ export function registerBrandAnalyticsAnalyzeSearchQueryPerformanceTool(registry
           asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
           asin_class_join_sql: asinClassJoinSql('sqp'),
           limit_top_n: Number(limitTopN),
-          start_date_sql: sqlNullableDateExpr(time?.start_date),
-          end_date_sql: sqlNullableDateExpr(time?.end_date),
+          start_date_sql: athenaNullableDateExpr(time?.start_date),
+          end_date_sql: athenaNullableDateExpr(time?.end_date),
           periods_back: Number(periodsBack),
-          company_ids_array: sqlUInt64ArrayExpr(allowedCompanyIds),
-          marketplaces_array: sqlStringArrayExpr(marketplaces),
-          search_terms_array: sqlStringArrayExpr(searchTerms),
-          term_intents_cte_sql: termIntentsCteSql(allowedCompanyIds),
-          intent_terms_filter_sql: intentTermsFilterClauseSql(
+          company_ids_list: allowedCompanyIds.join(', '),
+          marketplaces_array: athenaVarcharArray(marketplaces),
+          search_terms_array: athenaVarcharArray(searchTerms),
+          term_intents_cte_sql: await termIntentsCteSql(allowedCompanyIds),
+          intent_terms_filter_sql: await intentTermsFilterClauseSql(
             allowedCompanyIds,
             intentIds,
             'sqp.search_query',
           ),
-          parent_asins_array: sqlStringArrayExpr(parentAsins),
-          asins_array: sqlStringArrayExpr(asins),
-          product_families_array: sqlStringArrayExpr(productFamilies),
-          row_types_array: sqlStringArrayExpr(rowTypes),
-          revenue_abcd_class_array: sqlStringArrayExpr(revenueClass),
-          pareto_abc_class_array: sqlStringArrayExpr(paretoClass),
+          parent_asins_array: athenaVarcharArray(parentAsins),
+          asins_array: athenaVarcharArray(asins),
+          product_families_array: athenaVarcharArray(productFamilies),
+          row_types_array: athenaVarcharArray(rowTypes),
+          revenue_abcd_class_array: athenaVarcharArray(revenueClass),
+          pareto_abc_class_array: athenaVarcharArray(paretoClass),
           group_by_select_clause: selects.join(',\n        '),
           group_by_clause: groups.join(', '),
+          group_by_order_clause: orders.join(', '),
         });
 
-        const groupedResult = await executeBrandAnalyticsQuery(renderedGrouped);
+        const groupedResult = await executeBrandAnalyticsLakehouseQuery(renderedGrouped);
         const aggregations = groupedResult.rows ?? [];
         return {
           items: [],
@@ -267,40 +310,41 @@ export function registerBrandAnalyticsAnalyzeSearchQueryPerformanceTool(registry
         asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
         asin_class_join_sql: asinClassJoinSql('sqp'),
         ryg_company_id: Number(rygCompanyId),
+        thresholds_values_sql: await thresholdsValuesSql(Number(rygCompanyId)),
         limit_top_n: Number(limitTopN),
-        start_date_sql: sqlNullableDateExpr(time?.start_date),
-        end_date_sql: sqlNullableDateExpr(time?.end_date),
+        start_date_sql: athenaNullableDateExpr(time?.start_date),
+        end_date_sql: athenaNullableDateExpr(time?.end_date),
         periods_back: Number(periodsBack),
-        company_ids_array: sqlUInt64ArrayExpr(allowedCompanyIds),
-        marketplaces_array: sqlStringArrayExpr(marketplaces),
-        search_terms_array: sqlStringArrayExpr(searchTerms),
-        term_intents_cte_sql: termIntentsCteSql(allowedCompanyIds),
-        intent_terms_filter_sql: intentTermsFilterClauseSql(
+        company_ids_list: allowedCompanyIds.join(', '),
+        marketplaces_array: athenaVarcharArray(marketplaces),
+        search_terms_array: athenaVarcharArray(searchTerms),
+        term_intents_cte_sql: await termIntentsCteSql(allowedCompanyIds),
+        intent_terms_filter_sql: await intentTermsFilterClauseSql(
           allowedCompanyIds,
           intentIds,
           'sqp.search_query',
         ),
-        parent_asins_array: sqlStringArrayExpr(parentAsins),
-        asins_array: sqlStringArrayExpr(asins),
-        product_families_array: sqlStringArrayExpr(productFamilies),
-        row_types_array: sqlStringArrayExpr(rowTypes),
-        revenue_abcd_class_array: sqlStringArrayExpr(revenueClass),
-        pareto_abc_class_array: sqlStringArrayExpr(paretoClass),
-        strength_colors_array: sqlStringArrayExpr(strengthColors),
-        weakness_colors_array: sqlStringArrayExpr(weaknessColors),
-        opportunity_colors_array: sqlStringArrayExpr(opportunityColors),
-        threshold_colors_array: sqlStringArrayExpr(thresholdColors),
-        impression_trend_colors_array: sqlStringArrayExpr(impressionTrendColors),
-        click_trend_colors_array: sqlStringArrayExpr(clickTrendColors),
-        cart_add_trend_colors_array: sqlStringArrayExpr(cartAddTrendColors),
-        purchase_trend_colors_array: sqlStringArrayExpr(purchaseTrendColors),
-        ctr_advantage_trend_colors_array: sqlStringArrayExpr(ctrAdvantageTrendColors),
-        diagnostic_scenarios_array: sqlStringArrayExpr(diagnosticScenarios),
-        term_types_array: sqlStringArrayExpr(termTypes),
-        priority_tiers_array: sqlStringArrayExpr(priorityTiers),
+        parent_asins_array: athenaVarcharArray(parentAsins),
+        asins_array: athenaVarcharArray(asins),
+        product_families_array: athenaVarcharArray(productFamilies),
+        row_types_array: athenaVarcharArray(rowTypes),
+        revenue_abcd_class_array: athenaVarcharArray(revenueClass),
+        pareto_abc_class_array: athenaVarcharArray(paretoClass),
+        strength_colors_array: athenaVarcharArray(strengthColors),
+        weakness_colors_array: athenaVarcharArray(weaknessColors),
+        opportunity_colors_array: athenaVarcharArray(opportunityColors),
+        threshold_colors_array: athenaVarcharArray(thresholdColors),
+        impression_trend_colors_array: athenaVarcharArray(impressionTrendColors),
+        click_trend_colors_array: athenaVarcharArray(clickTrendColors),
+        cart_add_trend_colors_array: athenaVarcharArray(cartAddTrendColors),
+        purchase_trend_colors_array: athenaVarcharArray(purchaseTrendColors),
+        ctr_advantage_trend_colors_array: athenaVarcharArray(ctrAdvantageTrendColors),
+        diagnostic_scenarios_array: athenaVarcharArray(diagnosticScenarios),
+        term_types_array: athenaVarcharArray(termTypes),
+        priority_tiers_array: athenaVarcharArray(priorityTiers),
       });
 
-      const result = await executeBrandAnalyticsQuery(rendered);
+      const result = await executeBrandAnalyticsLakehouseQuery(rendered);
       const rows = result.rows ?? [];
       return applySelectFields(rows, selectFields);
     },

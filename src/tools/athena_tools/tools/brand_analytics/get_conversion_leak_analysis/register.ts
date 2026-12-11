@@ -5,14 +5,14 @@ import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
+import { asinClassJoinSql } from '../_clickhouse';
 import {
   asinClassCteSql,
-  asinClassJoinSql,
-  executeBrandAnalyticsQuery,
-  sqlNullableDateExpr,
-  sqlStringArrayExpr,
-  sqlUInt64ArrayExpr,
-} from '../_clickhouse';
+  athenaBigintArray,
+  athenaNullableDateExpr,
+  athenaVarcharArray,
+  executeBrandAnalyticsLakehouseQuery,
+} from '../_lakehouse';
 import { applySelectFields } from '../select-fields';
 
 type CompaniesWithPermissionResponse = {
@@ -82,6 +82,12 @@ const inputSchema = z
     tool_specific: toolSpecificSchema.optional(),
   })
   .strict();
+
+function athenaDouble(value: number): string {
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new Error(`Not a number: ${String(value)}`);
+  return `CAST(${n} AS double)`;
+}
 
 const SORTABLE_FIELDS = new Set([
   'brand_impressions',
@@ -192,24 +198,25 @@ export function registerBrandAnalyticsGetConversionLeakAnalysisTool(registry: To
         asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
         asin_class_join_sql: asinClassJoinSql('sqp'),
         limit_top_n: Number(limitTopN),
-        start_date_sql: sqlNullableDateExpr(time?.start_date),
-        end_date_sql: sqlNullableDateExpr(time?.end_date),
+        start_date_sql: athenaNullableDateExpr(time?.start_date),
+        end_date_sql: athenaNullableDateExpr(time?.end_date),
         periods_back: Number(periodsBack),
-        company_ids_array: sqlUInt64ArrayExpr(allowedCompanyIds),
-        marketplaces_array: sqlStringArrayExpr(marketplaces),
-        asins_array: sqlStringArrayExpr(asins),
-        parent_asins_array: sqlStringArrayExpr(parentAsins),
-        brands_array: sqlStringArrayExpr(brands),
-        revenue_abcd_class_array: sqlStringArrayExpr(revenueClass),
-        pareto_abc_class_array: sqlStringArrayExpr(paretoClass),
-        impression_to_click_min: Number(impressionToClickMin),
-        click_to_cart_min: Number(clickToCartMin),
-        cart_to_purchase_min: Number(cartToPurchaseMin),
+        company_ids_array: athenaBigintArray(allowedCompanyIds),
+        marketplaces_array: athenaVarcharArray(marketplaces),
+        asins_array: athenaVarcharArray(asins),
+        parent_asins_array: athenaVarcharArray(parentAsins),
+        brands_array: athenaVarcharArray(brands),
+        revenue_abcd_class_array: athenaVarcharArray(revenueClass),
+        pareto_abc_class_array: athenaVarcharArray(paretoClass),
+        // Thresholds as doubles: a bare 0.02 would be an exact DECIMAL in Athena.
+        impression_to_click_min: athenaDouble(impressionToClickMin),
+        click_to_cart_min: athenaDouble(clickToCartMin),
+        cart_to_purchase_min: athenaDouble(cartToPurchaseMin),
         sort_column: sortColumn,
         sort_direction: sortDirection.toUpperCase(),
       });
 
-      const result = await executeBrandAnalyticsQuery(rendered);
+      const result = await executeBrandAnalyticsLakehouseQuery(rendered);
       return applySelectFields(result.rows ?? [], selectFields);
     },
   });

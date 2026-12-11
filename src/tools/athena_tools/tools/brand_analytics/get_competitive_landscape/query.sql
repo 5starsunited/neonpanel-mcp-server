@@ -1,260 +1,212 @@
--- Tool query for brand_analytics_get_competitive_landscape (ClickHouse, detail grain)
+-- Tool query for brand_analytics_get_competitive_landscape (Athena, lakehouse, detail grain)
+-- Reads lh_marts.ba_search_terms_current, lh_marts.ba_marketplaces, lh_marts.ba_asin_attributes.
 --
--- SOURCE CHANGE vs Athena. The Athena version read the raw Amazon report table
--- sp_api_iceberg.brand_analytics_search_terms_report and unnested its
--- rspec_marketplaceids array. ClickHouse exposes the same contract already
--- normalised, one row per company x marketplace x week x search term x clicked
--- ASIN, as etl.ba_search_terms_current — so the UNNEST and the marketplace
--- fan-out disappear.
+-- lh_marts.ba_search_terms_current is Amazon Top Search Terms, one row per company x
+-- marketplace x week x search term x clicked ASIN, already deduplicated (newest export
+-- per row, tombstones removed) and holding only the newest week.
 --
--- DROPPED `category`. departmentname came from the raw Amazon payload, which is
--- not retained in ClickHouse (raw_payload is empty on etl.ba_search_terms_current).
--- The `category` filter and the `category` group_by dimension are therefore gone
--- rather than silently matching nothing.
+-- DROPPED `category`. departmentname came from the raw Amazon payload, which is not
+-- retained (raw_payload is empty for this report). The `category` filter and the
+-- `category` group_by dimension are therefore gone rather than silently matching nothing.
 --
--- title / brand are now NULL for competitor ASINs. Amazon's clickeditemname is
--- likewise not retained, so the only titles available are the ones NeonPanel
--- holds for the seller's OWN catalog (etl.ba_asin_attributes). Competitor rows
--- carry JSON null instead of a fabricated string, so a caller cannot mistake
--- "we do not know this product" for "this product has no title".
+-- title / brand are NULL for competitor ASINs. Amazon's clickeditemname is likewise not
+-- retained, so the only titles available are the ones NeonPanel holds for the seller's
+-- OWN catalog (ba_asin_attributes). Competitor rows carry JSON null instead of a
+-- fabricated string, so a caller cannot mistake "we do not know this product" for
+-- "this product has no title".
+--
+-- top_3_products, weak_leader_analysis and share_gaps are returned as structured
+-- columns (top_3_products as JSON, the other two as cl_* scalar columns); register.ts
+-- serialises them into the JSON strings of the tool contract.
 
 WITH {{term_intents_cte_sql}},
 
 -- ─── Own-catalog titles, pre-collapsed ──────────────────────────────────────
 -- Grouped before the join: ba_asin_attributes can hold more than one row per
 -- (company, marketplace, asin), and a fan-out here would double-count the
--- AVG(click_share) in `aggregated_base`. Keyed by marketplace + ASIN only: the
+-- avg(click_share) in `aggregated_base`. Keyed by marketplace + ASIN only: the
 -- search-terms rows are marketplace-wide (their company_id is just the loader), so
 -- titles come from the caller's own catalog, matched on the clicked ASIN.
 asin_attrs AS (
     SELECT
-        ifNull(marketplace_id, '') AS marketplace_id,
+        coalesce(marketplace_id, '') AS marketplace_id,
         asin AS asin,
-        any(title) AS title,
-        any(brand) AS brand
-    FROM etl.ba_asin_attributes
-    WHERE has({{company_ids_array}}, ifNull(company_id, 0))
-    GROUP BY marketplace_id, asin
+        arbitrary(title) AS title,
+        arbitrary(brand) AS brand
+    FROM lh_marts.ba_asin_attributes
+    WHERE contains({{company_ids_array}}, coalesce(company_id, 0))
+    GROUP BY coalesce(marketplace_id, ''), asin
 ),
 
 -- ─── Base rows ──────────────────────────────────────────────────────────────
 -- No date window here so `date_bounds` below can find the true latest week.
-base_filtered AS MATERIALIZED (
+--
+-- Top Search Terms is MARKETPLACE-WIDE (identical for every seller) and each marketplace
+-- is stored once, under whichever company loaded it, so rows are chosen per marketplace
+-- by searchTermsSourceScopeSql (in _lakehouse.ts), never by the caller's company_id.
+base_filtered AS (
     SELECT
         st.marketplace_id AS marketplace_id,
-        lower(ifNull(nullIf(marketplace.country_code, ''), st.marketplace_id)) AS marketplace,
+        lower(coalesce(nullif(marketplace.country_code, ''), st.marketplace_id)) AS marketplace,
         st.week_start AS week_start,
         st.search_term AS search_term,
         st.search_frequency_rank AS search_frequency_rank,
-        ifNull(st.clicked_asin, '') AS asin,
+        coalesce(st.clicked_asin, '') AS asin,
         st.click_share_rank AS click_share_rank,
         st.click_share AS click_share,
         st.conversion_share AS conversion_share,
         attrs.title AS title,
         attrs.brand AS brand
-    -- Reads staging.ba_search_terms directly instead of etl.ba_search_terms_current.
-    -- That view dedups with a QUALIFY window partitioned by (report_scope_key, row_key)
-    -- and no company_id, so the company / term filters below could not be pushed under
-    -- it: every call windowed the latest week for ALL companies (incl. raw_payload) and
-    -- hit the 4 GiB ClickHouse memory limit, even for a single search term.
-    --
-    -- Top Search Terms is MARKETPLACE-WIDE (identical for every seller) and each marketplace
-    -- is stored once, under whichever company loaded it, so rows are chosen per marketplace
-    -- by searchTermsSourceScopeSql (in _clickhouse.ts), never by the caller's
-    -- company_id. Same rule as the view otherwise:
-    --   * only the globally latest week (the view's rule; the table has a short TTL),
-    --   * tombstones removed, then per row the newest (export_ts, ingested_at, source_version).
-    -- The dedup is an argMax GROUP BY on the table's sort-key prefix rather than a
-    -- window: even one company's week (4.2M rows for a large seller) exceeds 4 GiB in a
-    -- window sort, while the in-order aggregation streams. A report scope belongs to
-    -- exactly one marketplace and the week is fixed, so grouping by them is lossless.
-    -- Filtering on search_term before the dedup is safe: row_key =
-    -- cityHash64(search_term, clicked_asin, click_share_rank).
     FROM (
         SELECT
-            src.company_id AS company_id, src.marketplace_id AS marketplace_id, src.week_start AS week_start,
-            argMax(src.search_term, (src.export_ts, src.ingested_at, src.source_version)) AS search_term,
-            argMax(src.search_frequency_rank, (src.export_ts, src.ingested_at, src.source_version)) AS search_frequency_rank,
-            argMax(src.clicked_asin, (src.export_ts, src.ingested_at, src.source_version)) AS clicked_asin,
-            argMax(src.click_share_rank, (src.export_ts, src.ingested_at, src.source_version)) AS click_share_rank,
-            argMax(src.click_share, (src.export_ts, src.ingested_at, src.source_version)) AS click_share,
-            argMax(src.conversion_share, (src.export_ts, src.ingested_at, src.source_version)) AS conversion_share
-        -- Qualified src.* references: the argMax aliases above reuse the column
-        -- names, and an unqualified name in WHERE would resolve to the aggregate.
-        FROM staging.ba_search_terms AS src
+            src.company_id, src.marketplace_id, src.week_start, src.search_term,
+            src.search_frequency_rank, src.clicked_asin, src.click_share_rank,
+            src.click_share, src.conversion_share
+        FROM lh_marts.ba_search_terms_current AS src
         WHERE {{st_source_scope_sql}}
-          AND src.is_deleted = 0
-          AND src.week_start = (SELECT max(week_start) FROM staging.ba_search_terms)
           AND (
-              length({{search_terms_array}}) = 0
-              OR arrayExists(term -> lower(term) = lower(src.search_term), {{search_terms_array}})
+              cardinality({{search_terms_array}}) = 0
+              OR any_match({{search_terms_array}}, term -> lower(term) = lower(src.search_term))
           )
           AND ({{st_term_prefilter_sql}})
-        GROUP BY src.company_id, src.marketplace_id, src.week_start, src.report_scope_key, src.row_key
-        SETTINGS optimize_aggregation_in_order = 1
     ) AS st
-    LEFT JOIN etl.ba_marketplaces AS marketplace
+    LEFT JOIN lh_marts.ba_marketplaces AS marketplace
         ON st.marketplace_id = marketplace.marketplace_id
     LEFT JOIN asin_attrs AS attrs
         ON attrs.marketplace_id = st.marketplace_id
-       AND attrs.asin = ifNull(st.clicked_asin, '')
+       AND attrs.asin = coalesce(st.clicked_asin, '')
     WHERE
-        1
+        TRUE
         -- Scan guard: covers the widest supported window (26 quarters back).
-        AND st.week_start >= addYears(today(), -7)
-
-        AND (
-            length({{search_terms_array}}) = 0
-            OR arrayExists(term -> lower(term) = lower(st.search_term), {{search_terms_array}})
-        )
+        AND st.week_start >= date_add('year', -7, current_date)
 
         AND ({{intent_terms_filter_sql}})
 
         AND (
-            length({{marketplaces_array}}) = 0
-            OR arrayExists(
+            cardinality({{marketplaces_array}}) = 0
+            OR any_match(
+                {{marketplaces_array}},
                 m -> lower(m) IN (
-                    lower(ifNull(marketplace.country, '')),
-                    lower(ifNull(marketplace.country_code, '')),
-                    lower(ifNull(marketplace.marketplace_name, '')),
+                    lower(coalesce(marketplace.country, '')),
+                    lower(coalesce(marketplace.country_code, '')),
+                    lower(coalesce(marketplace.marketplace_name, '')),
                     lower(st.marketplace_id)
-                ),
-                {{marketplaces_array}}
+                )
             )
         )
 
         AND (
-            (length({{my_asins_array}}) = 0 AND length({{competitor_asins_array}}) = 0)
-            OR arrayExists(a -> lower(a) = lower(ifNull(st.clicked_asin, '')), {{my_asins_array}})
-            OR arrayExists(a -> lower(a) = lower(ifNull(st.clicked_asin, '')), {{competitor_asins_array}})
+            (cardinality({{my_asins_array}}) = 0 AND cardinality({{competitor_asins_array}}) = 0)
+            OR any_match({{my_asins_array}}, a -> lower(a) = lower(coalesce(st.clicked_asin, '')))
+            OR any_match({{competitor_asins_array}}, a -> lower(a) = lower(coalesce(st.clicked_asin, '')))
         )
 ),
 
 -- ─── Period window ──────────────────────────────────────────────────────────
--- max() is wrapped in toNullable so an empty base yields NULL bounds (and thus
--- no rows) rather than the Date epoch, which the period arithmetic would
--- otherwise clamp at 1970-01-01.
+-- An empty base yields NULL bounds and thus no rows.
 date_bounds AS (
     SELECT
-        ifNull(
+        coalesce(
             {{start_date_sql}},
-            {{period_add_sql}}(
-                {{period_trunc_sql}}(max(toNullable(week_start))),
-                -1 * ({{periods_back}} - 1)
-            )
+            date_add({{period_unit_sql}}, -1 * ({{periods_back}} - 1), date_trunc({{period_unit_sql}}, max(week_start)))
         ) AS start_date,
-        ifNull(
+        coalesce(
             {{end_date_sql}},
-            addDays({{period_add_sql}}({{period_trunc_sql}}(max(toNullable(week_start))), 1), -1)
+            date_add('day', -1, date_add({{period_unit_sql}}, 1, date_trunc({{period_unit_sql}}, max(week_start))))
         ) AS end_date
     FROM base_filtered
 ),
 
 windowed AS (
     SELECT
-        *,
-        {{period_trunc_sql}}(week_start) AS period_start
-    FROM base_filtered
-    WHERE week_start >= (SELECT start_date FROM date_bounds)
-      AND week_start <= (SELECT end_date FROM date_bounds)
+        b.*,
+        date_trunc({{period_unit_sql}}, b.week_start) AS period_start
+    FROM base_filtered AS b
+    WHERE b.week_start >= (SELECT start_date FROM date_bounds)
+      AND b.week_start <= (SELECT end_date FROM date_bounds)
 ),
 
 -- ─── Collapse to one row per search term x period x ASIN ────────────────────
-aggregated_base AS (
+aggregated AS (
     SELECT
-        search_term AS search_term,
-        period_start AS period_start,
-        asin AS asin,
+        search_term,
+        period_start,
+        date_add('day', -1, date_add({{period_unit_sql}}, 1, period_start)) AS period_end,
+        asin,
         min(search_frequency_rank) AS search_frequency_rank,
         max(title) AS title,
         max(brand) AS brand,
         min(click_share_rank) AS click_share_rank,
-        avg(ifNull(click_share, 0.0)) AS click_share,
-        avg(ifNull(conversion_share, 0.0)) AS conversion_share
+        avg(coalesce(click_share, 0.0)) AS click_share,
+        avg(coalesce(conversion_share, 0.0)) AS conversion_share
     FROM windowed
     GROUP BY search_term, period_start, asin
 ),
 
-aggregated AS (
-    SELECT
-        *,
-        addDays({{period_add_sql}}(period_start, 1), -1) AS period_end
-    FROM aggregated_base
-),
-
 -- ─── Rank within the period, then read the previous period ──────────────────
--- click_share_rank is Nullable; ifNull pushes unranked ASINs to the back
--- deterministically instead of relying on NULLS LAST inside a window ORDER BY.
+-- Unranked ASINs (NULL click_share_rank) go to the back.
 ranked_base AS (
     SELECT
-        *,
+        a.*,
         row_number() OVER (
-            PARTITION BY search_term, period_start
-            ORDER BY ifNull(click_share_rank, 999999) ASC, click_share DESC
+            PARTITION BY a.search_term, a.period_start
+            ORDER BY coalesce(a.click_share_rank, 999999) ASC, a.click_share DESC
         ) AS rank_position
-    FROM aggregated
+    FROM aggregated AS a
 ),
 
+-- lag() is NULL when the ASIN has no earlier period; the trends below then
+-- collapse to zero instead of counting the whole share as a gain.
 ranked AS (
     SELECT
-        *,
-        -- toNullable is REQUIRED. lagInFrame returns the column type's default
-        -- (0.0 for Float64), not NULL, when there is no preceding row — so an
-        -- unwrapped lag would make every first-observation row look like a
-        -- gain of its entire click share. Nullable defaults to NULL, which the
-        -- ifNull() below then collapses to a zero trend.
-        lagInFrame(toNullable(click_share), 1) OVER w AS click_share_prev,
-        lagInFrame(toNullable(conversion_share), 1) OVER w AS conversion_share_prev,
-        lagInFrame(toNullable(rank_position), 1) OVER w AS prev_position
-    FROM ranked_base
-    WINDOW w AS (
-        PARTITION BY search_term, asin
-        ORDER BY period_start
-        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-    )
+        r.*,
+        lag(r.click_share, 1) OVER (PARTITION BY r.search_term, r.asin ORDER BY r.period_start) AS click_share_prev,
+        lag(r.conversion_share, 1) OVER (PARTITION BY r.search_term, r.asin ORDER BY r.period_start) AS conversion_share_prev,
+        lag(r.rank_position, 1) OVER (PARTITION BY r.search_term, r.asin ORDER BY r.period_start) AS prev_position
+    FROM ranked_base AS r
 ),
 
 top3 AS (
     SELECT
-        *,
-        arrayExists(a -> lower(a) = lower(asin), {{my_asins_array}}) AS is_mine,
-        arrayExists(a -> lower(a) = lower(asin), {{competitor_asins_array}}) AS is_competitor
-    FROM ranked
-    WHERE rank_position <= 3
+        r.*,
+        any_match({{my_asins_array}}, a -> lower(a) = lower(r.asin)) AS is_mine,
+        any_match({{competitor_asins_array}}, a -> lower(a) = lower(r.asin)) AS is_competitor
+    FROM ranked AS r
+    WHERE r.rank_position <= 3
 ),
 
 per_term AS (
     SELECT
-        search_term AS search_term,
+        search_term,
         min(search_frequency_rank) AS search_frequency_rank,
-        period_start AS period_start,
-        period_end AS period_end,
-        arraySort(
-            product -> product.1,
-            groupArray(
-                CAST(
-                    (
-                        rank_position,
-                        asin,
-                        title,
-                        brand,
-                        is_mine,
-                        click_share,
-                        click_share - ifNull(click_share_prev, click_share),
-                        conversion_share,
-                        conversion_share - ifNull(conversion_share_prev, conversion_share),
-                        ifNull(prev_position, rank_position) - rank_position
-                    ),
-                    'Tuple(position Int32, asin String, title Nullable(String), brand Nullable(String), is_mine Bool, click_share Float64, click_share_trend Float64, conversion_share Float64, conversion_share_trend Float64, position_change Int32)'
+        period_start,
+        period_end,
+        array_agg(
+            CAST(
+                ROW(
+                    rank_position,
+                    asin,
+                    title,
+                    brand,
+                    is_mine,
+                    click_share,
+                    click_share - coalesce(click_share_prev, click_share),
+                    conversion_share,
+                    conversion_share - coalesce(conversion_share_prev, conversion_share),
+                    coalesce(prev_position, rank_position) - rank_position
                 )
+                AS ROW(position integer, asin varchar, title varchar, brand varchar, is_mine boolean,
+                       click_share double, click_share_trend double, conversion_share double,
+                       conversion_share_trend double, position_change integer)
             )
+            ORDER BY rank_position
         ) AS top_3_products_arr,
-        minIf(toNullable(rank_position), is_mine) AS my_position,
-        maxIf(toNullable(conversion_share), rank_position = 1) AS leader_conversion_share,
-        maxIf(toNullable(click_share), rank_position = 1) AS leader_click_share,
-        maxIf(toNullable(click_share), is_mine) AS my_click_share,
-        maxIf(toNullable(conversion_share), is_mine) AS my_conversion_share,
-        max(if(is_competitor, 1, 0)) AS has_competitor
+        min(rank_position) FILTER (WHERE is_mine) AS my_position,
+        max(conversion_share) FILTER (WHERE rank_position = 1) AS leader_conversion_share,
+        max(click_share) FILTER (WHERE rank_position = 1) AS leader_click_share,
+        max(click_share) FILTER (WHERE is_mine) AS my_click_share,
+        max(conversion_share) FILTER (WHERE is_mine) AS my_conversion_share,
+        max(IF(is_competitor, 1, 0)) AS has_competitor
     FROM top3
     GROUP BY search_term, period_start, period_end
 ),
@@ -263,10 +215,10 @@ per_term AS (
 -- a term carries the union of its intents.
 term_intents_flat AS (
     SELECT
-        term_norm AS term_norm,
-        arrayDistinct(arrayFlatten(groupArray(intent_ids))) AS intent_ids,
-        any(primary_intent_id) AS primary_intent_id,
-        any(primary_intent_label) AS primary_intent_label
+        term_norm,
+        array_distinct(flatten(array_agg(intent_ids))) AS intent_ids,
+        arbitrary(primary_intent_id) AS primary_intent_id,
+        arbitrary(primary_intent_label) AS primary_intent_label
     FROM term_intents
     GROUP BY term_norm
 )
@@ -276,57 +228,40 @@ SELECT
     pt.search_frequency_rank AS search_frequency_rank,
     pt.period_start AS period_start,
     pt.period_end AS period_end,
-    toJSONString(pt.top_3_products_arr) AS top_3_products,
+    CAST(pt.top_3_products_arr AS JSON) AS top_3_products,
     pt.my_position AS my_position,
-    toJSONString(
-        CAST(
-            (
-                multiIf(
-                    pt.leader_conversion_share IS NULL,
-                        false,
-                    pt.leader_conversion_share <= {{weak_leader_max_conversion_share}}
-                        AND ifNull(pt.search_frequency_rank, 999999999) <= {{weak_leader_min_search_volume_rank}}
-                        AND ({{weak_leader_require_my_presence}} = 0 OR pt.my_position IS NOT NULL),
-                        true,
-                    false
-                ),
-                ifNull(pt.leader_conversion_share, 0.0),
-                multiIf(
-                    pt.leader_conversion_share IS NULL,
-                        0.0,
-                    greatest(0.0, 1.0 - pt.leader_conversion_share)
-                        * (1.0 / (1.0 + toFloat64(ifNull(pt.search_frequency_rank, 0))))
-                        * 100000.0
-                ),
-                multiIf(
-                    pt.leader_conversion_share IS NULL,
-                        'insufficient_data',
-                    pt.leader_conversion_share <= {{weak_leader_max_conversion_share}},
-                        'optimize_listing_to_displace',
-                    'monitor_competitor_strength'
-                )
-            ),
-            'Tuple(is_weak_leader Bool, leader_conversion_share Float64, displacement_opportunity_score Float64, recommended_action String)'
-        )
-    ) AS weak_leader_analysis,
-    -- my_* are NULL when none of my ASINs made the top 3, so the subtraction is
-    -- already NULL — no explicit guard needed.
-    toJSONString(
-        CAST(
-            (
-                pt.leader_click_share - pt.my_click_share,
-                pt.leader_conversion_share - pt.my_conversion_share,
-                CAST(NULL AS Nullable(Int64))
-            ),
-            'Tuple(click_share_to_leader Nullable(Float64), conversion_share_to_leader Nullable(Float64), estimated_clicks_if_leader Nullable(Int64))'
-        )
-    ) AS share_gaps,
-    ti.intent_ids AS intent_ids,
-    ti.primary_intent_id AS primary_intent_id,
-    ti.primary_intent_label AS primary_intent_label
+    -- weak_leader_analysis
+    CASE
+        WHEN pt.leader_conversion_share IS NULL THEN false
+        WHEN pt.leader_conversion_share <= {{weak_leader_max_conversion_share}}
+            AND coalesce(pt.search_frequency_rank, 999999999) <= {{weak_leader_min_search_volume_rank}}
+            AND ({{weak_leader_require_my_presence}} = 0 OR pt.my_position IS NOT NULL)
+            THEN true
+        ELSE false
+    END AS cl_is_weak_leader,
+    coalesce(pt.leader_conversion_share, 0.0) AS cl_leader_conversion_share,
+    CASE
+        WHEN pt.leader_conversion_share IS NULL THEN 0.0
+        ELSE greatest(0.0, 1.0 - pt.leader_conversion_share)
+            * (1.0 / (1.0 + CAST(coalesce(pt.search_frequency_rank, 0) AS double)))
+            * 100000.0
+    END AS cl_displacement_opportunity_score,
+    CASE
+        WHEN pt.leader_conversion_share IS NULL THEN 'insufficient_data'
+        WHEN pt.leader_conversion_share <= {{weak_leader_max_conversion_share}} THEN 'optimize_listing_to_displace'
+        ELSE 'monitor_competitor_strength'
+    END AS cl_recommended_action,
+    -- share_gaps: my_* are NULL when none of my ASINs made the top 3, so the
+    -- subtraction is already NULL — no explicit guard needed.
+    pt.leader_click_share - pt.my_click_share AS cl_click_share_to_leader,
+    pt.leader_conversion_share - pt.my_conversion_share AS cl_conversion_share_to_leader,
+    -- A term without intents carries [] and '' (the ClickHouse contract).
+    CAST(coalesce(ti.intent_ids, CAST(ARRAY[] AS ARRAY(varchar))) AS JSON) AS intent_ids,
+    coalesce(ti.primary_intent_id, '') AS primary_intent_id,
+    coalesce(ti.primary_intent_label, '') AS primary_intent_label
 FROM per_term AS pt
 LEFT JOIN term_intents_flat AS ti
     ON ti.term_norm = lower(pt.search_term)
-WHERE length({{competitor_asins_array}}) = 0 OR pt.has_competitor = 1
-ORDER BY pt.search_frequency_rank ASC NULLS LAST
+WHERE cardinality({{competitor_asins_array}}) = 0 OR pt.has_competitor = 1
+ORDER BY pt.search_frequency_rank ASC NULLS LAST, pt.search_term ASC, pt.period_start ASC
 LIMIT {{limit_top_n}}

@@ -6,16 +6,16 @@ import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { applySelectFields } from '../select-fields';
+import { allowListedSql } from '../_clickhouse';
 import {
-  allowListedSql,
-  executeBrandAnalyticsQuery,
+  athenaBigintArray,
+  athenaNullableDateExpr,
+  athenaVarcharArray,
+  executeBrandAnalyticsLakehouseQuery,
   intentTermsFilterClauseSql,
-  sqlNullableDateExpr,
   searchTermsSourceScopeSql,
-  sqlStringArrayExpr,
-  sqlUInt64ArrayExpr,
   termIntentsCteSql,
-} from '../_clickhouse';
+} from '../_lakehouse';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{
@@ -30,21 +30,85 @@ type CompaniesWithPermissionResponse = {
 
 type Periodicity = 'week' | 'month' | 'quarter';
 
-/** Period bucketing is picked from an allow-list, never interpolated as a value. */
-function periodTruncSql(periodicity: Periodicity): string {
+/**
+ * Period unit for date_trunc / date_add, picked from an allow-list, never interpolated as a value.
+ * date_trunc('week', ...) starts weeks on Monday.
+ */
+function periodUnitSql(periodicity: Periodicity): string {
   return allowListedSql<Periodicity>(
     periodicity,
-    { week: 'toMonday', month: 'toStartOfMonth', quarter: 'toStartOfQuarter' },
+    { week: "'week'", month: "'month'", quarter: "'quarter'" },
     'week',
   );
 }
 
-function periodAddSql(periodicity: Periodicity): string {
-  return allowListedSql<Periodicity>(
-    periodicity,
-    { week: 'addWeeks', month: 'addMonths', quarter: 'addQuarters' },
-    'week',
+type TopProduct = {
+  position?: unknown;
+  asin?: unknown;
+  title?: unknown;
+  brand?: unknown;
+  is_mine?: unknown;
+  click_share?: unknown;
+  click_share_trend?: unknown;
+  conversion_share?: unknown;
+  conversion_share_trend?: unknown;
+  position_change?: unknown;
+};
+
+const TOP_PRODUCT_KEYS = [
+  'position',
+  'asin',
+  'title',
+  'brand',
+  'is_mine',
+  'click_share',
+  'click_share_trend',
+  'conversion_share',
+  'conversion_share_trend',
+  'position_change',
+] as const;
+
+/**
+ * The query returns top_3_products as a JSON array and the weak-leader / share-gap values as cl_*
+ * columns; the tool contract carries all three as JSON strings with fixed key order.
+ */
+function toContractRow(row: Record<string, unknown>): Record<string, unknown> {
+  const {
+    top_3_products: products,
+    cl_is_weak_leader,
+    cl_leader_conversion_share,
+    cl_displacement_opportunity_score,
+    cl_recommended_action,
+    cl_click_share_to_leader,
+    cl_conversion_share_to_leader,
+    ...rest
+  } = row;
+  const list = Array.isArray(products) ? (products as Array<TopProduct | unknown[]>) : [];
+  const top3 = list.map((p) =>
+    Object.fromEntries(
+      TOP_PRODUCT_KEYS.map((key, i) => [key, (Array.isArray(p) ? p[i] : (p as TopProduct)[key]) ?? null]),
+    ),
   );
+  return {
+    search_term: rest.search_term,
+    search_frequency_rank: rest.search_frequency_rank,
+    period_start: rest.period_start,
+    period_end: rest.period_end,
+    top_3_products: JSON.stringify(top3),
+    my_position: rest.my_position,
+    weak_leader_analysis: JSON.stringify({
+      is_weak_leader: cl_is_weak_leader === true,
+      leader_conversion_share: cl_leader_conversion_share,
+      displacement_opportunity_score: cl_displacement_opportunity_score,
+      recommended_action: cl_recommended_action,
+    }),
+    share_gaps: JSON.stringify({
+      click_share_to_leader: cl_click_share_to_leader ?? null,
+      conversion_share_to_leader: cl_conversion_share_to_leader ?? null,
+      estimated_clicks_if_leader: null,
+    }),
+    ...rest,
+  };
 }
 
 const querySchema = z
@@ -106,15 +170,9 @@ const inputSchema = z
   })
   .strict();
 
-// An unfiltered call ranks every search term of the company's latest week (4.2M rows /
-// 1.3M terms for a large seller). Let sorts and aggregations spill to disk instead of
-// failing at the 4 GiB per-query memory limit; results are unchanged.
+// An unfiltered grouped call would roll up every search term of every scoped marketplace;
+// see grouped_rank_cap_sql below.
 const UNNARROWED_GROUPED_RANK_CAP = 100_000;
-
-const SPILL_SETTINGS = {
-  max_bytes_before_external_sort: 1_500_000_000,
-  max_bytes_before_external_group_by: 1_500_000_000,
-} as const;
 
 export function registerBrandAnalyticsGetCompetitiveLandscapeTool(registry: ToolRegistry) {
   const toolJsonPath = path.join(__dirname, 'tool.json');
@@ -198,23 +256,22 @@ export function registerBrandAnalyticsGetCompetitiveLandscapeTool(registry: Tool
       const weakLeaderRequireMine = toolSpecific?.weak_leader_detection?.require_my_presence ?? false;
 
       const sharedVars = {
-        term_intents_cte_sql: termIntentsCteSql(allowedCompanyIds),
-        period_trunc_sql: periodTruncSql(periodicity),
-        period_add_sql: periodAddSql(periodicity),
+        term_intents_cte_sql: await termIntentsCteSql(allowedCompanyIds),
+        period_unit_sql: periodUnitSql(periodicity),
         periods_back: Number(periodsBack),
-        start_date_sql: sqlNullableDateExpr(time?.start_date),
-        end_date_sql: sqlNullableDateExpr(time?.end_date),
-        company_ids_array: sqlUInt64ArrayExpr(allowedCompanyIds),
-        search_terms_array: sqlStringArrayExpr(searchTerms),
-        intent_terms_filter_sql: intentTermsFilterClauseSql(
+        start_date_sql: athenaNullableDateExpr(time?.start_date),
+        end_date_sql: athenaNullableDateExpr(time?.end_date),
+        company_ids_array: athenaBigintArray(allowedCompanyIds),
+        search_terms_array: athenaVarcharArray(searchTerms),
+        intent_terms_filter_sql: await intentTermsFilterClauseSql(
           allowedCompanyIds,
           intentIds,
           'st.search_term',
         ),
-        competitor_asins_array: sqlStringArrayExpr(competitorAsins),
-        my_asins_array: sqlStringArrayExpr(myAsins),
-        marketplaces_array: sqlStringArrayExpr(marketplaces),
-        st_source_scope_sql: searchTermsSourceScopeSql(allowedCompanyIds, sqlStringArrayExpr(marketplaces), 'src'),
+        competitor_asins_array: athenaVarcharArray(competitorAsins),
+        my_asins_array: athenaVarcharArray(myAsins),
+        marketplaces_array: athenaVarcharArray(marketplaces),
+        st_source_scope_sql: searchTermsSourceScopeSql(allowedCompanyIds, athenaVarcharArray(marketplaces), 'src'),
         limit_top_n: Number(query.limit ?? 100),
       };
 
@@ -254,10 +311,10 @@ export function registerBrandAnalyticsGetCompetitiveLandscapeTool(registry: Tool
           // them) and disclose it in meta.
           grouped_rank_cap_sql: unnarrowed
             ? `src.search_frequency_rank <= ${UNNARROWED_GROUPED_RANK_CAP}`
-            : '1',
+            : 'TRUE',
         });
 
-        const groupedResult = await executeBrandAnalyticsQuery(renderedGrouped, SPILL_SETTINGS);
+        const groupedResult = await executeBrandAnalyticsLakehouseQuery(renderedGrouped);
         const aggregations = groupedResult.rows ?? [];
         return {
           items: [],
@@ -286,16 +343,14 @@ export function registerBrandAnalyticsGetCompetitiveLandscapeTool(registry: Tool
         // scoped marketplaces are kept, so its aggregates are unchanged.
         st_term_prefilter_sql: unnarrowed
           ? `src.search_term IN (
-              SELECT t.search_term FROM staging.ba_search_terms AS t
-              WHERE ${searchTermsSourceScopeSql(allowedCompanyIds, sqlStringArrayExpr(marketplaces), 't')}
-                AND t.is_deleted = 0
-                AND t.week_start = (SELECT max(week_start) FROM staging.ba_search_terms)
+              SELECT t.search_term FROM lh_marts.ba_search_terms_current AS t
+              WHERE ${searchTermsSourceScopeSql(allowedCompanyIds, athenaVarcharArray(marketplaces), 't')}
                 AND t.search_frequency_rank <= ${Number(query.limit ?? 100)}
             )`
-          : '1',
+          : 'TRUE',
       });
 
-      const result = await executeBrandAnalyticsQuery(rendered, SPILL_SETTINGS);
+      const result = await executeBrandAnalyticsLakehouseQuery(rendered);
 
       // --- Seller Central deep-link enrichment ---
       // Amazon does NOT expose Search Query Details data via SP-API.
@@ -307,7 +362,7 @@ export function registerBrandAnalyticsGetCompetitiveLandscapeTool(registry: Tool
         periodicity === 'week' ? 'weekly' : periodicity === 'month' ? 'monthly' : 'quarterly';
       const primaryAsin = myAsins[0] ?? '';
 
-      const enrichedRows = (result.rows ?? []).map((row: Record<string, unknown>) => {
+      const enrichedRows = (result.rows ?? []).map(toContractRow).map((row: Record<string, unknown>) => {
         const searchTerm = String(row.search_term ?? '');
         const periodEnd = String(row.period_end ?? '');
 
