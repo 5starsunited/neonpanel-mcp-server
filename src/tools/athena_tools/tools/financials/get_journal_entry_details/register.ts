@@ -128,7 +128,7 @@ export function registerFinancialsGetJournalEntryDetailsTool(registry: ToolRegis
 
       // ── Extract filter values ─────────────────────────────────────────────
       const catalog = config.athena.catalog;
-      const database = 'neonpanel_iceberg';
+      const database = 'lh_compat';
 
       const docNumbers = query.filters.doc_numbers.map((s) => s.trim()).filter(Boolean);
 

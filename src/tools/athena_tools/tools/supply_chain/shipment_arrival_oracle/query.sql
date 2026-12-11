@@ -24,10 +24,10 @@ shipments AS (
       WHEN afis.destination_fulfillment_center_id IS NULL THEN NULL
       ELSE COALESCE(fcr.fc_region, 'Unknown')
     END AS destination_region
-  FROM neonpanel_iceberg.inventory_shipments_snapshot s
-  LEFT JOIN neonpanel_iceberg.inventory_shipments ishp
+  FROM lh_compat.inventory_shipments_snapshot s
+  LEFT JOIN lh_compat.inventory_shipments ishp
     ON ishp.id = s.shipment_id
-  LEFT JOIN neonpanel_iceberg.amazon_fba_inbound_shipments afis
+  LEFT JOIN lh_compat.amazon_fba_inbound_shipments afis
     ON afis.id = ishp.document_id
    AND ishp.document_type = 'App\Models\Amazon\FbaInboundShipment'
   LEFT JOIN fc_region_map fcr

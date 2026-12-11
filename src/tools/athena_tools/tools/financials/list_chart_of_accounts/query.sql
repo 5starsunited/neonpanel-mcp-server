@@ -68,19 +68,19 @@ enriched AS (
     c.currency                              AS main_currency,
     a.company_id
 
-  FROM "{{catalog}}"."neonpanel_iceberg"."accounts" a
+  FROM "{{catalog}}"."lh_compat"."accounts" a
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."account_types" at
+  LEFT JOIN "{{catalog}}"."lh_compat"."account_types" at
     ON at.id = a.account_type_id
 
   -- Self-joins for account hierarchy
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."accounts" ap1
+  LEFT JOIN "{{catalog}}"."lh_compat"."accounts" ap1
     ON ap1.id = a.parent_id
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."accounts" ap2
+  LEFT JOIN "{{catalog}}"."lh_compat"."accounts" ap2
     ON ap2.id = ap1.parent_id
 
-  INNER JOIN "{{catalog}}"."neonpanel_iceberg"."app_companies" c
+  INNER JOIN "{{catalog}}"."lh_compat"."app_companies" c
     ON c.id = a.company_id
 
   CROSS JOIN params p

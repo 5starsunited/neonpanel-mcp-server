@@ -1,4 +1,4 @@
-CREATE TABLE neonpanel_iceberg.journal_entry_details (
+CREATE TABLE lh_compat.journal_entry_details (
   id bigint,
   journal_entry_id bigint,
   line_number int,
@@ -16,7 +16,7 @@ CREATE TABLE neonpanel_iceberg.journal_entry_details (
   created_at timestamp,
   updated_at timestamp,
   partition_name string)
-LOCATION 's3://etl-glue-amazon-ads-prod-preprocessbucketreports6-1w0usrm0kq0j7/aws_etl/neonpanel_iceberg/neonpanel_iceberg/journal_entry_details'
+LOCATION 's3://etl-glue-amazon-ads-prod-preprocessbucketreports6-1w0usrm0kq0j7/aws_etl/lh_compat/lh_compat/journal_entry_details'
 TBLPROPERTIES (
   'table_type'='iceberg',
   'compression_level'='3',

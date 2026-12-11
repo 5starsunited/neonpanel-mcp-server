@@ -145,7 +145,7 @@ export function registerFinancialsListChartOfAccountsTool(registry: ToolRegistry
 
       // ── Extract filter values ─────────────────────────────────────────────
       const catalog = config.athena.catalog;
-      const database = 'neonpanel_iceberg';
+      const database = 'lh_compat';
 
       const accountNumbers = (query.filters.account_numbers ?? []).map((s) => s.trim()).filter(Boolean);
       const accountNames = (query.filters.account_names ?? []).map((s) => s.trim()).filter(Boolean);

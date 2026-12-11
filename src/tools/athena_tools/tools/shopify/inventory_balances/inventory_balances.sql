@@ -17,11 +17,11 @@ SELECT
   sl.domain AS "Store Domain",
   sl.state AS "Connection State"
 
-FROM "neonpanel_iceberg"."shopify_balances" sfy
-LEFT JOIN "neonpanel_iceberg"."shopify_sellers" sl
+FROM "lh_compat"."shopify_balances" sfy
+LEFT JOIN "lh_compat"."shopify_sellers" sl
   ON sl.id = sfy.seller_id
   AND sfy.company_id = sl.company_id
-LEFT JOIN "neonpanel_iceberg"."inventory_warehouses" w 
+LEFT JOIN "lh_compat"."inventory_warehouses" w 
   ON w.id = sfy.warehouse_id
-LEFT JOIN "neonpanel_iceberg"."app_companies" c 
+LEFT JOIN "lh_compat"."app_companies" c 
   ON c.id = sfy.company_id

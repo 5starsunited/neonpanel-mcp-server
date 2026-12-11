@@ -21,20 +21,20 @@ statement_marketplace AS (
     MAX(COALESCE(m.code, m_cur.code))                                      AS marketplace_code,
     MAX(COALESCE(m_parent.code, m_cur_parent.code))                        AS parent_marketplace_code
   FROM "{{catalog}}"."sp_api_iceberg"."amazon_statements" s
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."amazon_marketplaces" m
+  LEFT JOIN "{{catalog}}"."lh_compat"."amazon_marketplaces" m
     ON m.name = s.marketplace_name
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."amazon_marketplaces" m_parent
+  LEFT JOIN "{{catalog}}"."lh_compat"."amazon_marketplaces" m_parent
     ON m_parent.id = m.parent_id
   LEFT JOIN (
     SELECT currency_iso,
            MIN(code) AS code,
            MIN(parent_id) AS parent_id
-    FROM "{{catalog}}"."neonpanel_iceberg"."amazon_marketplaces"
+    FROM "{{catalog}}"."lh_compat"."amazon_marketplaces"
     WHERE currency_iso IS NOT NULL AND currency_iso <> 'EUR'
     GROUP BY currency_iso
   ) m_cur
     ON s.marketplace_name IS NULL AND m_cur.currency_iso = s.currency
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."amazon_marketplaces" m_cur_parent
+  LEFT JOIN "{{catalog}}"."lh_compat"."amazon_marketplaces" m_cur_parent
     ON m_cur_parent.id = m_cur.parent_id
   GROUP BY s.settlement_id, s.company_id
 ),
@@ -176,20 +176,20 @@ unmapped AS (
     sv.settlement_id,
     sv.company_id
   FROM service_name_builder sv
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."services" s_exact
+  LEFT JOIN "{{catalog}}"."lh_compat"."services" s_exact
     ON s_exact.name = sv.service_name
    AND CAST(s_exact.company_id AS VARCHAR) = sv.company_id
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."accounts" a_exact
+  LEFT JOIN "{{catalog}}"."lh_compat"."accounts" a_exact
     ON s_exact.income_account_id = a_exact.id
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."services" s_marketplace
+  LEFT JOIN "{{catalog}}"."lh_compat"."services" s_marketplace
     ON s_marketplace.name = sv.marketplace_service_name
    AND CAST(s_marketplace.company_id AS VARCHAR) = sv.company_id
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."accounts" a_marketplace
+  LEFT JOIN "{{catalog}}"."lh_compat"."accounts" a_marketplace
     ON s_marketplace.income_account_id = a_marketplace.id
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."services" s_parent
+  LEFT JOIN "{{catalog}}"."lh_compat"."services" s_parent
     ON s_parent.name = sv.parent_service_name
    AND CAST(s_parent.company_id AS VARCHAR) = sv.company_id
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."accounts" a_parent
+  LEFT JOIN "{{catalog}}"."lh_compat"."accounts" a_parent
     ON s_parent.income_account_id = a_parent.id
   WHERE COALESCE(a_exact.id, a_marketplace.id, a_parent.id) IS NULL
 ),

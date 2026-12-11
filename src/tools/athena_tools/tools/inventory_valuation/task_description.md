@@ -7,7 +7,7 @@ Use this task in an MCP-capable AI client after deployment to verify the invento
 Validate the full inventory valuation workflow:
 
 1. `inventory_valuation_analyze_inventory_value` returns NeonPanel calculated FIFO inventory quantity and value.
-2. `inventory_valuation_analyze_3pl_inventory` returns actual/source-side inventory quantities from `neonpanel_iceberg.inventory_balances`.
+2. `inventory_valuation_analyze_3pl_inventory` returns actual/source-side inventory quantities from `lh_compat.inventory_balances`.
 3. `inventory_valuation_audit_inventory_balances` compares actual/source quantities against calculated FIFO quantities and flags discrepancies or missing data.
 
 ## Test Prompt For The AI Client

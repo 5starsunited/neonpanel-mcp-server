@@ -10,7 +10,7 @@ SELECT
   SUM(CASE WHEN COALESCE(ft.item_landed_cost, 0) = 0 THEN -1 * ft.quantity ELSE 0 END) AS units_missing_cost,
   ROUND(100.0 * SUM(CASE WHEN COALESCE(ft.item_landed_cost, 0) > 0 THEN -1 * ft.quantity ELSE 0 END) / 
     NULLIF(SUM(-1 * ft.quantity), 0), 2) AS cogs_quality_pct
-FROM awsdatacatalog.neonpanel_iceberg.fifo_transactions_snapshot ft
+FROM awsdatacatalog.lh_compat.fifo_transactions_snapshot ft
 WHERE 1=1
   -- Company filter
   AND ft.company_id = 106

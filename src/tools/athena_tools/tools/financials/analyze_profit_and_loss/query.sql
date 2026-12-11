@@ -73,22 +73,22 @@ enriched AS (
     -- Parent account name (via self-join)
     pa.name                              AS parent_name
 
-  FROM "{{catalog}}"."neonpanel_iceberg"."journal_entry_details" jed
+  FROM "{{catalog}}"."lh_compat"."journal_entry_details" jed
 
-  INNER JOIN "{{catalog}}"."neonpanel_iceberg"."journal_entries" je
+  INNER JOIN "{{catalog}}"."lh_compat"."journal_entries" je
     ON je.id = jed.journal_entry_id
 
-  INNER JOIN "{{catalog}}"."neonpanel_iceberg"."accounts" a
+  INNER JOIN "{{catalog}}"."lh_compat"."accounts" a
     ON a.id = jed.account_id
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."accounts" pa
+  LEFT JOIN "{{catalog}}"."lh_compat"."accounts" pa
     ON pa.id = a.parent_id
     AND pa.company_id = a.company_id
 
-  INNER JOIN "{{catalog}}"."neonpanel_iceberg"."app_companies" c
+  INNER JOIN "{{catalog}}"."lh_compat"."app_companies" c
     ON c.id = je.company_id
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."customers" cust
+  LEFT JOIN "{{catalog}}"."lh_compat"."customers" cust
     ON cust.id = jed.customer_id
 
   CROSS JOIN params p

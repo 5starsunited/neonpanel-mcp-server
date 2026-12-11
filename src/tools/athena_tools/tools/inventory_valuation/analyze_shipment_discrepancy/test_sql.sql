@@ -20,7 +20,7 @@ fba_inbound_ledger AS (
     fba.amazon_shipment_id,
     SUM(COALESCE(CAST(fba.quantity AS BIGINT), 0)) AS quantity_received,
     MAX(fba.arrived_at) AS arrived_at
-  FROM awsdatacatalog.neonpanel_iceberg.amazon_fba_inbound_shipment_ledger fba
+  FROM awsdatacatalog.lh_compat.amazon_fba_inbound_shipment_ledger fba
   WHERE fba.arrived_at IS NOT NULL
   GROUP BY fba.inventory_id, fba.amazon_shipment_id
 ),
@@ -70,15 +70,15 @@ shipment_lines AS (
       WHEN ishp.arrived_at IS NOT NULL THEN COALESCE(CAST(isi.quantity_received AS BIGINT), 0)
       ELSE 0
     END AS quantity_received
-  FROM awsdatacatalog.neonpanel_iceberg.inventory_shipment_items isi
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.inventory_shipments ishp ON ishp.id = isi.shipment_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.amazon_fba_inbound_shipments afis ON afis.id = ishp.document_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.inventory_items iio ON iio.id = isi.original_inventory_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.app_products apo ON apo.id = iio.product_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.amazon_marketplaces amo ON amo.id = iio.marketplace_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.inventory_warehouses iw1 ON iw1.id = ishp.original_warehouse_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.inventory_warehouses iw2 ON iw2.id = ishp.destination_warehouse_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.app_companies ac ON ac.id = ishp.company_id
+  FROM awsdatacatalog.lh_compat.inventory_shipment_items isi
+  LEFT JOIN awsdatacatalog.lh_compat.inventory_shipments ishp ON ishp.id = isi.shipment_id
+  LEFT JOIN awsdatacatalog.lh_compat.amazon_fba_inbound_shipments afis ON afis.id = ishp.document_id
+  LEFT JOIN awsdatacatalog.lh_compat.inventory_items iio ON iio.id = isi.original_inventory_id
+  LEFT JOIN awsdatacatalog.lh_compat.app_products apo ON apo.id = iio.product_id
+  LEFT JOIN awsdatacatalog.lh_compat.amazon_marketplaces amo ON amo.id = iio.marketplace_id
+  LEFT JOIN awsdatacatalog.lh_compat.inventory_warehouses iw1 ON iw1.id = ishp.original_warehouse_id
+  LEFT JOIN awsdatacatalog.lh_compat.inventory_warehouses iw2 ON iw2.id = ishp.destination_warehouse_id
+  LEFT JOIN awsdatacatalog.lh_compat.app_companies ac ON ac.id = ishp.company_id
   LEFT JOIN fba_inbound_ledger fil ON fil.amazon_shipment_id = ishp.ref_number AND fil.inventory_id = iio.id
   WHERE ishp.original_marketplace_id = ishp.destination_marketplace_id
 
@@ -128,15 +128,15 @@ shipment_lines AS (
       WHEN ishp.arrived_at IS NOT NULL THEN COALESCE(CAST(isi.quantity_received AS BIGINT), 0)
       ELSE 0
     END AS quantity_received
-  FROM awsdatacatalog.neonpanel_iceberg.inventory_shipment_items isi
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.inventory_shipments ishp ON ishp.id = isi.shipment_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.amazon_fba_inbound_shipments afis ON afis.id = ishp.document_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.inventory_items iid ON iid.id = isi.destination_inventory_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.app_products apd ON apd.id = iid.product_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.amazon_marketplaces amd ON amd.id = iid.marketplace_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.inventory_warehouses iw1 ON iw1.id = ishp.original_warehouse_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.inventory_warehouses iw2 ON iw2.id = ishp.destination_warehouse_id
-  LEFT JOIN awsdatacatalog.neonpanel_iceberg.app_companies ac ON ac.id = ishp.company_id
+  FROM awsdatacatalog.lh_compat.inventory_shipment_items isi
+  LEFT JOIN awsdatacatalog.lh_compat.inventory_shipments ishp ON ishp.id = isi.shipment_id
+  LEFT JOIN awsdatacatalog.lh_compat.amazon_fba_inbound_shipments afis ON afis.id = ishp.document_id
+  LEFT JOIN awsdatacatalog.lh_compat.inventory_items iid ON iid.id = isi.destination_inventory_id
+  LEFT JOIN awsdatacatalog.lh_compat.app_products apd ON apd.id = iid.product_id
+  LEFT JOIN awsdatacatalog.lh_compat.amazon_marketplaces amd ON amd.id = iid.marketplace_id
+  LEFT JOIN awsdatacatalog.lh_compat.inventory_warehouses iw1 ON iw1.id = ishp.original_warehouse_id
+  LEFT JOIN awsdatacatalog.lh_compat.inventory_warehouses iw2 ON iw2.id = ishp.destination_warehouse_id
+  LEFT JOIN awsdatacatalog.lh_compat.app_companies ac ON ac.id = ishp.company_id
   LEFT JOIN fba_inbound_ledger fil ON fil.amazon_shipment_id = ishp.ref_number AND fil.inventory_id = iid.id
   WHERE ishp.original_marketplace_id <> ishp.destination_marketplace_id
 ),

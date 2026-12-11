@@ -6,14 +6,14 @@ SELECT
     c.currency,
     o.name AS "Organisation",
     '/' || media.directory || '/' || media.filename || '.' || media.extension AS "Company Logo"
-FROM neonpanel_iceberg.app_companies c
-LEFT JOIN neonpanel_iceberg.mediables m 
+FROM lh_compat.app_companies c
+LEFT JOIN lh_compat.mediables m 
     ON m.mediable_id = c.id 
     AND m.mediable_type = 'App\Models\App\Company' 
     AND m.tag = 'framed'
-LEFT JOIN neonpanel_iceberg.media media
+LEFT JOIN lh_compat.media media
     ON media.id = m.media_id
-LEFT JOIN neonpanel_iceberg.app_organizations o 
+LEFT JOIN lh_compat.app_organizations o 
     ON o.id = c.organization_id
 ),
 
@@ -49,11 +49,11 @@ service_account_map AS (
         ELSE a.classification
         END AS "Account Classification",
         COALESCE(apnl.name,'N/A') AS "PnL Class Name"
-    FROM neonpanel_iceberg.services s
-    LEFT JOIN neonpanel_iceberg.accounts a ON s.income_account_id = a.id
-    LEFT JOIN neonpanel_iceberg.accounts ap1 ON a.parent_id = ap1.id
-    LEFT JOIN neonpanel_iceberg.accounts ap2 ON ap1.parent_id = ap2.id
-    LEFT JOIN neonpanel_iceberg.account_pnl_classes apnl ON apnl.id = a.id
+    FROM lh_compat.services s
+    LEFT JOIN lh_compat.accounts a ON s.income_account_id = a.id
+    LEFT JOIN lh_compat.accounts ap1 ON a.parent_id = ap1.id
+    LEFT JOIN lh_compat.accounts ap2 ON ap1.parent_id = ap2.id
+    LEFT JOIN lh_compat.account_pnl_classes apnl ON apnl.id = a.id
 ),
 
 statement_marketplace AS (
@@ -67,12 +67,12 @@ statement_marketplace AS (
     COALESCE(m.country, m_cur.country,
              CASE WHEN s.currency = 'EUR' THEN 'Europe' END) AS marketplace_country
   FROM sp_api_iceberg.amazon_statements s
-  LEFT JOIN neonpanel_iceberg.amazon_marketplaces m
+  LEFT JOIN lh_compat.amazon_marketplaces m
     ON m.name = s.marketplace_name
   LEFT JOIN (
     SELECT currency_iso,
            MIN(name) AS name, MIN(code) AS code, MIN(country) AS country
-    FROM neonpanel_iceberg.amazon_marketplaces
+    FROM lh_compat.amazon_marketplaces
     WHERE currency_iso IS NOT NULL AND currency_iso <> 'EUR'
     GROUP BY currency_iso
   ) m_cur
@@ -248,9 +248,9 @@ LEFT JOIN financial_accounting.settlement_subclasses sc
     END
 LEFT JOIN financial_accounting.settlement_classes cl
     ON sc.class_code = cl.class_code
-LEFT JOIN neonpanel_iceberg.currency_rates cr 
+LEFT JOIN lh_compat.currency_rates cr 
     ON cr.currency = COALESCE(sm.currency,sb.currency)
    AND cr.date  = sb.transaction_date_tz 
-LEFT JOIN neonpanel_iceberg.currency_rates crm 
+LEFT JOIN lh_compat.currency_rates crm 
     ON crm.currency = comp.currency
    AND crm.date = sb.transaction_date_tz

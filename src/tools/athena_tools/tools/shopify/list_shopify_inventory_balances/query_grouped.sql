@@ -54,17 +54,17 @@ t_base AS (
     sfy.sku AS product_sku,
     sfy.barcode
 
-  FROM "{{catalog}}"."neonpanel_iceberg"."shopify_balances" sfy
+  FROM "{{catalog}}"."lh_compat"."shopify_balances" sfy
   CROSS JOIN params p
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."shopify_sellers" sl
+  LEFT JOIN "{{catalog}}"."lh_compat"."shopify_sellers" sl
     ON sl.id = sfy.seller_id
     AND sfy.company_id = sl.company_id
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."inventory_warehouses" w
+  LEFT JOIN "{{catalog}}"."lh_compat"."inventory_warehouses" w
     ON w.id = sfy.warehouse_id
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."app_companies" c
+  LEFT JOIN "{{catalog}}"."lh_compat"."app_companies" c
     ON c.id = sfy.company_id
 
   WHERE

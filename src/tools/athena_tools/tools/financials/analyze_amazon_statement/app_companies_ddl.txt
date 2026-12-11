@@ -1,4 +1,4 @@
-CREATE TABLE neonpanel_iceberg.app_companies (
+CREATE TABLE lh_compat.app_companies (
   id bigint,
   uuid string,
   name string,
@@ -28,7 +28,7 @@ CREATE TABLE neonpanel_iceberg.app_companies (
   created_at timestamp,
   updated_at timestamp,
   partition_name string)
-LOCATION 's3://etl-glue-amazon-ads-prod-preprocessbucketreports6-1w0usrm0kq0j7/aws_etl/neonpanel_iceberg/neonpanel_iceberg/app_companies'
+LOCATION 's3://etl-glue-amazon-ads-prod-preprocessbucketreports6-1w0usrm0kq0j7/aws_etl/lh_compat/lh_compat/app_companies'
 TBLPROPERTIES (
   'table_type'='iceberg',
   'compression_level'='3',

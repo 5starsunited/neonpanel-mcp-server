@@ -20,12 +20,12 @@ statement_marketplace AS (
     s.company_id,
     COALESCE(m.code, m_cur.code)                                           AS marketplace_code
   FROM "{{catalog}}"."sp_api_iceberg"."amazon_statements" s
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."amazon_marketplaces" m
+  LEFT JOIN "{{catalog}}"."lh_compat"."amazon_marketplaces" m
     ON m.name = s.marketplace_name
   LEFT JOIN (
     SELECT currency_iso,
            MIN(code) AS code
-    FROM "{{catalog}}"."neonpanel_iceberg"."amazon_marketplaces"
+    FROM "{{catalog}}"."lh_compat"."amazon_marketplaces"
     WHERE currency_iso IS NOT NULL AND currency_iso <> 'EUR'
     GROUP BY currency_iso
   ) m_cur

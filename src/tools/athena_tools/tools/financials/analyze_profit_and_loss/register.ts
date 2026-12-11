@@ -146,7 +146,7 @@ export function registerFinancialsAnalyzeProfitAndLossTool(registry: ToolRegistr
 
       // ── Extract parameters ────────────────────────────────────────────────
       const catalog = config.athena.catalog;
-      const database = 'neonpanel_iceberg';
+      const database = 'lh_compat';
 
       const periodicity = query.periodicity ?? 'month';
       const groupByCompany = query.group_by_company ?? 0;

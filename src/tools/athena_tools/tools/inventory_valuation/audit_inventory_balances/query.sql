@@ -23,7 +23,7 @@ selected_warehouses AS (
   SELECT
     w.id AS warehouse_id,
     lower(trim(w.name)) AS warehouse_name_lower
-  FROM "{{catalog}}"."neonpanel_iceberg"."inventory_warehouses" w
+  FROM "{{catalog}}"."lh_compat"."inventory_warehouses" w
   CROSS JOIN params p
   WHERE (cardinality(p.warehouse_ids) = 0 OR contains(p.warehouse_ids, w.id))
     AND (
@@ -45,11 +45,11 @@ actual_pre_date AS (
     w.name AS warehouse_name,
     ib.balance_quantity,
     ib.updated_at
-  FROM "{{catalog}}"."neonpanel_iceberg"."inventory_balances" ib
+  FROM "{{catalog}}"."lh_compat"."inventory_balances" ib
   CROSS JOIN params p
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."inventory_warehouses" w
+  LEFT JOIN "{{catalog}}"."lh_compat"."inventory_warehouses" w
     ON w.id = ib.warehouse_id
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."app_companies" c
+  LEFT JOIN "{{catalog}}"."lh_compat"."app_companies" c
     ON c.id = ib.company_id
   WHERE contains(p.company_ids, ib.company_id)
     AND (cardinality(p.skus) = 0 OR contains(p.skus, ib.sku))
@@ -121,7 +121,7 @@ ranked_calculated_transactions AS (
       PARTITION BY ft.company_id, d.audit_date, ft.inventory_id, ft.destination_warehouse, ft.batch_document_id
       ORDER BY ft.transaction_id DESC
     ) AS rn
-  FROM "{{catalog}}"."neonpanel_iceberg"."fifo_transactions_snapshot" ft
+  FROM "{{catalog}}"."lh_compat"."fifo_transactions_snapshot" ft
   INNER JOIN audit_dates d
     ON d.company_id = ft.company_id
     AND ft.document_date <= CAST(d.audit_date AS DATE)

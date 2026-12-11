@@ -161,7 +161,7 @@ export function registerFinancialsGetBookkeepingSyncRegisterTool(registry: ToolR
 
       // ── Extract filter values ─────────────────────────────────────────────
       const catalog = config.athena.catalog;
-      const database = 'neonpanel_iceberg';
+      const database = 'lh_compat';
 
       const syncStatuses = (query.filters.sync_statuses ?? [])
         .map((s) => syncStatusMap[s])

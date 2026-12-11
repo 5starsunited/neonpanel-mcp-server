@@ -70,13 +70,13 @@ SELECT
   c.name                               AS company_name,
   qr.company_id
 
-FROM "{{catalog}}"."neonpanel_iceberg"."qbo_register" qr
+FROM "{{catalog}}"."lh_compat"."qbo_register" qr
 
-LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."journal_entries" je
+LEFT JOIN "{{catalog}}"."lh_compat"."journal_entries" je
   ON je.id = qr.document_id
   AND qr.document_type LIKE '%JournalEntry%'
 
-INNER JOIN "{{catalog}}"."neonpanel_iceberg"."app_companies" c
+INNER JOIN "{{catalog}}"."lh_compat"."app_companies" c
   ON c.id = qr.company_id
 
 CROSS JOIN params p
