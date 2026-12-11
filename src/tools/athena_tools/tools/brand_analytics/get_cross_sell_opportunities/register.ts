@@ -5,14 +5,14 @@ import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
+import { asinClassJoinSql } from '../_clickhouse';
 import {
   asinClassCteSql,
-  asinClassJoinSql,
-  executeBrandAnalyticsQuery,
-  sqlNullableDateExpr,
-  sqlStringArrayExpr,
-  sqlUInt64ArrayExpr,
-} from '../_clickhouse';
+  athenaBigintArray,
+  athenaNullableDateExpr,
+  athenaVarcharArray,
+  executeBrandAnalyticsLakehouseQuery,
+} from '../_lakehouse';
 import { applySelectFields } from '../select-fields';
 
 type CompaniesWithPermissionResponse = {
@@ -178,12 +178,12 @@ export function registerBrandAnalyticsGetCrossSellOpportunitiesTool(registry: To
         asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
         asin_class_join_sql: asinClassJoinSql('a'),
         limit_top_n: Number(limitTopN),
-        start_date_sql: sqlNullableDateExpr(time?.start_date),
-        end_date_sql: sqlNullableDateExpr(time?.end_date),
+        start_date_sql: athenaNullableDateExpr(time?.start_date),
+        end_date_sql: athenaNullableDateExpr(time?.end_date),
         periods_back: Number(periodsBack),
-        company_ids_array: sqlUInt64ArrayExpr(allowedCompanyIds),
-        asins_array: sqlStringArrayExpr(asins),
-        marketplaces_array: sqlStringArrayExpr(marketplaces),
+        company_ids_array: athenaBigintArray(allowedCompanyIds),
+        asins_array: athenaVarcharArray(asins),
+        marketplaces_array: athenaVarcharArray(marketplaces),
         min_combination_pct: Number(minCombinationPct),
         max_rank: Number(maxRank),
 
@@ -192,7 +192,7 @@ export function registerBrandAnalyticsGetCrossSellOpportunitiesTool(registry: To
         sort_direction: sortDirection.toUpperCase(),
       });
 
-      const result = await executeBrandAnalyticsQuery(rendered);
+      const result = await executeBrandAnalyticsLakehouseQuery(rendered);
       return applySelectFields(result.rows ?? [], selectFields);
     },
   });
