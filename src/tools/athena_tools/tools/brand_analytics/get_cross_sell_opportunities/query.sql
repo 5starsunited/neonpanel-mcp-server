@@ -165,7 +165,8 @@ with_consistency AS (
         a.weeks_appearing AS weeks_appearing,
         a.first_seen AS first_seen,
         a.last_seen AS last_seen,
-        lower(a.co_purchased_asin) IN (SELECT asin_lc FROM my_asins) AS co_purchased_is_own,
+        -- 0/1 as ClickHouse returned it (callers may compare with 1)
+        CAST(lower(a.co_purchased_asin) IN (SELECT asin_lc FROM my_asins) AS integer) AS co_purchased_is_own,
         (SELECT total_weeks FROM date_range) AS total_weeks,
         (SELECT window_start FROM date_range) AS window_start,
         (SELECT window_end FROM date_range) AS window_end,
