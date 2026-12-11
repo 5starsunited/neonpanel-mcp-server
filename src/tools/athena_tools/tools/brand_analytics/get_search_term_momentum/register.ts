@@ -6,18 +6,17 @@ import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { applySelectFields } from '../select-fields';
+import { allowListedSql, asinClassJoinSql } from '../_clickhouse';
 import {
-  allowListedSql,
   asinClassCteSql,
-  asinClassJoinSql,
-  executeBrandAnalyticsQuery,
+  athenaBigintArray,
+  athenaNullableDateExpr,
+  athenaVarcharArray,
+  executeBrandAnalyticsLakehouseQuery,
   intentTermsFilterClauseSql,
-  sqlNullableDateExpr,
   searchTermsSourceScopeSql,
-  sqlStringArrayExpr,
-  sqlUInt64ArrayExpr,
   termIntentsCteSql,
-} from '../_clickhouse';
+} from '../_lakehouse';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{
@@ -33,7 +32,7 @@ type CompaniesWithPermissionResponse = {
 // ── Schemas ────────────────────────────────────────────────────────────────────
 
 // `category` is intentionally absent: it was the Amazon department of the
-// leading competitor ASIN, which the ClickHouse contract does not carry. See
+// leading competitor ASIN, which the Top Search Terms data does not carry. See
 // the header of query.sql.
 const groupBySchema = z.enum(['intent', 'search_term', 'marketplace', 'company', 'brand', 'product_family', 'asin']);
 
@@ -107,12 +106,12 @@ const inputSchema = z
 type DimensionConfig = { expression: string; alias: string };
 
 const dimensionMap: Record<GroupByField, DimensionConfig> = {
-  intent: { expression: "ifNull(aw.primary_intent_id, '__UNCLASSIFIED__')", alias: 'intent_id' },
+  intent: { expression: "coalesce(aw.primary_intent_id, '__UNCLASSIFIED__')", alias: 'intent_id' },
   search_term: { expression: 'aw.search_term', alias: 'search_term' },
   marketplace: { expression: 'aw.marketplace', alias: 'marketplace' },
   company: { expression: 'aw.company_id', alias: 'company_id' },
-  brand: { expression: "ifNull(aw.my_brand, '__UNKNOWN__')", alias: 'my_brand' },
-  product_family: { expression: "ifNull(aw.product_family, '__UNKNOWN__')", alias: 'product_family' },
+  brand: { expression: "coalesce(aw.my_brand, '__UNKNOWN__')", alias: 'my_brand' },
+  product_family: { expression: "coalesce(aw.product_family, '__UNKNOWN__')", alias: 'product_family' },
   asin: { expression: 'aw.asin', alias: 'asin' },
 };
 
@@ -130,7 +129,7 @@ function buildDimensionClauses(groupBy: GroupByField[]) {
 }
 
 /**
- * match_type picks between three ClickHouse predicates instead of being
+ * match_type picks between three Athena predicates instead of being
  * interpolated as a value, so the mode itself never reaches the SQL text.
  */
 function searchTermMatchSql(
@@ -141,9 +140,9 @@ function searchTermMatchSql(
   return allowListedSql<'exact' | 'starts_with' | 'contains'>(
     matchType,
     {
-      exact: `arrayExists(term -> lower(term) = lower(${column}), ${arrayExpr})`,
-      starts_with: `arrayExists(term -> startsWith(lower(${column}), lower(term)), ${arrayExpr})`,
-      contains: `arrayExists(term -> position(lower(${column}), lower(term)) > 0, ${arrayExpr})`,
+      exact: `any_match(${arrayExpr}, term -> lower(term) = lower(${column}))`,
+      starts_with: `any_match(${arrayExpr}, term -> starts_with(lower(${column}), lower(term)))`,
+      contains: `any_match(${arrayExpr}, term -> strpos(lower(${column}), lower(term)) > 0)`,
     },
     'exact',
   );
@@ -259,60 +258,52 @@ export function registerBrandAnalyticsGetSearchTermMomentumTool(registry: ToolRe
       const sortDirection = query.sort?.direction ?? 'desc';
 
       // ── Render & execute SQL ──────────────────────────────────────────────
-      const searchTermsArray = sqlStringArrayExpr(searchTerms);
+      const searchTermsArray = athenaVarcharArray(searchTerms);
+      const companyIdsArray = athenaBigintArray(allowedCompanyIds);
       const sqlPath = path.join(__dirname, isGrouped ? 'query_grouped.sql' : 'query.sql');
       const template = await loadTextFile(sqlPath);
-      // Restricts the competitor top-3 lookup to the requested terms (see the query comment).
-      const top3TermFilterSql =
-        searchTerms.length > 0 || intentIds.length > 0
-          ? `search_term IN (
-              SELECT sq.search_query
-              FROM etl.ba_search_query_performance_current AS sq
-              WHERE has(${sqlUInt64ArrayExpr(allowedCompanyIds)}, sq.company_id)
-                AND sq.week_start >= addYears(today(), -3)
-                AND (length(${searchTermsArray}) = 0
-                     OR ${searchTermMatchSql(matchType, searchTermsArray, 'sq.search_query')})
-                AND (${intentTermsFilterClauseSql(allowedCompanyIds, intentIds, 'sq.search_query')})
-            )`
-          : // No term filter: still restrict top3 to terms the company has SQP rows for in
-            // that week. top3 is only LEFT JOINed onto those rows, so this is lossless, but
-            // unrestricted it holds every term of the latest week (millions for a large
-            // seller) and the query hit the ClickHouse memory limit.
-            `search_term IN (
-              SELECT DISTINCT sq.search_query
-              FROM staging.ba_search_query_performance AS sq
-              WHERE has(${sqlUInt64ArrayExpr(allowedCompanyIds)}, sq.company_id)
-                AND sq.is_deleted = 0
-                AND sq.week_start = (SELECT max(week_start) FROM staging.ba_search_terms)
+      const intentTermsFilterSql = await intentTermsFilterClauseSql(
+        allowedCompanyIds,
+        intentIds,
+        'sqp.search_query',
+      );
+      // Restricts the competitor top-3 lookup to the terms the caller's SQP rows of the
+      // newest Top Search Terms week can join to (top3 is only LEFT JOINed onto those rows,
+      // so this is lossless), plus the requested terms / intents. Unrestricted, top3 would
+      // aggregate every term of the marketplace (millions of rows).
+      const top3TermFilterSql = `src.search_term IN (
+              SELECT sqp.search_query
+              FROM lh_marts.ba_search_query_performance_current AS sqp
+              WHERE contains(${companyIdsArray}, sqp.company_id)
+                AND sqp.week_start = (SELECT max(week_start) FROM lh_marts.ba_search_terms_current)
+                AND (cardinality(${searchTermsArray}) = 0
+                     OR ${searchTermMatchSql(matchType, searchTermsArray)})
+                AND (${intentTermsFilterSql})
             )`;
       const rendered = renderSqlTemplate(template, {
         top3_term_filter_sql: top3TermFilterSql,
-        st_source_scope_sql: searchTermsSourceScopeSql(allowedCompanyIds, sqlStringArrayExpr(marketplaces), 'src'),
+        st_source_scope_sql: searchTermsSourceScopeSql(allowedCompanyIds, athenaVarcharArray(marketplaces), 'src'),
         asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
         asin_class_join_sql: asinClassJoinSql('sqp'),
-        term_intents_cte_sql: termIntentsCteSql(allowedCompanyIds),
+        term_intents_cte_sql: await termIntentsCteSql(allowedCompanyIds),
         limit_top_n: Number(limitTopN),
         // Cap on the number of terms carried into the window functions.
         top_terms_limit: Math.max(limitTopN * 10, 2000),
-        start_date_sql: sqlNullableDateExpr(time?.start_date),
-        end_date_sql: sqlNullableDateExpr(time?.end_date),
+        start_date_sql: athenaNullableDateExpr(time?.start_date),
+        end_date_sql: athenaNullableDateExpr(time?.end_date),
         periods_back: Number(periodsBack),
-        company_ids_array: sqlUInt64ArrayExpr(allowedCompanyIds),
+        company_ids_array: companyIdsArray,
         search_terms_array: searchTermsArray,
         search_term_match_sql: searchTermMatchSql(matchType, searchTermsArray),
-        intent_terms_filter_sql: intentTermsFilterClauseSql(
-          allowedCompanyIds,
-          intentIds,
-          'sqp.search_query',
-        ),
-        asins_array: sqlStringArrayExpr(asins),
-        competitor_asins_array: sqlStringArrayExpr(competitorAsins),
-        marketplaces_array: sqlStringArrayExpr(marketplaces),
-        brands_array: sqlStringArrayExpr(brands),
-        revenue_abcd_class_array: sqlStringArrayExpr(revenueClass),
-        pareto_abc_class_array: sqlStringArrayExpr(paretoClass),
-        product_families_array: sqlStringArrayExpr(productFamilies),
-        momentum_signals_array: sqlStringArrayExpr(momentumSignals),
+        intent_terms_filter_sql: intentTermsFilterSql,
+        asins_array: athenaVarcharArray(asins),
+        competitor_asins_array: athenaVarcharArray(competitorAsins),
+        marketplaces_array: athenaVarcharArray(marketplaces),
+        brands_array: athenaVarcharArray(brands),
+        revenue_abcd_class_array: athenaVarcharArray(revenueClass),
+        pareto_abc_class_array: athenaVarcharArray(paretoClass),
+        product_families_array: athenaVarcharArray(productFamilies),
+        momentum_signals_array: athenaVarcharArray(momentumSignals),
         weak_leader_max_conversion_share: Number(weakLeaderMax),
         weak_leader_min_search_volume: Number(weakLeaderMinVolume),
         min_click_share: Number(minClickShare),
@@ -327,7 +318,7 @@ export function registerBrandAnalyticsGetSearchTermMomentumTool(registry: ToolRe
         sort_direction: sortDirection.toUpperCase(),
       });
 
-      const result = await executeBrandAnalyticsQuery(rendered);
+      const result = await executeBrandAnalyticsLakehouseQuery(rendered);
       const rows = result.rows ?? [];
       return applySelectFields(rows, selectFields);
     },
