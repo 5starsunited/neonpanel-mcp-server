@@ -13,11 +13,16 @@ export { athenaBigintArray, athenaVarcharArray } from '../supply_chain/lakehouse
  * analytics.ba_* until it moves to the NeonPanel API; tools that join it read it there and pass the rows
  * into the Athena query with clickHouseRowsAsValues.
  */
+// The Athena client returns 200 rows unless told otherwise; ClickHouse returned everything. The queries
+// carry their own LIMIT, so read up to the client's ceiling.
+const MAX_ROWS = 10000;
+
 export async function executeBrandAnalyticsLakehouseQuery(
   query: string,
+  maxRows: number = MAX_ROWS,
 ): Promise<{ rows: Array<Record<string, unknown>> }> {
   const t0 = Date.now();
-  const result = await runLakehouseQuery(query);
+  const result = await runLakehouseQuery(query, maxRows);
   logger.info(
     { brandAnalytics: { rows: result.rows.length, elapsedMs: Date.now() - t0, engine: 'athena' } },
     'Brand Analytics lakehouse query completed',
