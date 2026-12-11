@@ -1,13 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import {
-  insertClickHouseJsonEachRow,
-  runClickHouseQuery,
-} from '../../../../../clients/clickhouse';
+import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import { isAppError } from '../../../../../lib/errors';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
+import { resolveCompanyUuid } from '../../supply_chain/planning-rest';
+import { upsertForecastRows, type ForecastRow } from './forecast-api';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{ company_id?: number; companyId?: number; id?: number }>;
@@ -27,38 +26,6 @@ function sqlStringLiteral(value: string): string {
 
 function sqlUInt64Array(values: number[]): string {
   return `[${values.map((value) => `toUInt64(${Math.trunc(value)})`).join(', ')}]`;
-}
-
-function pickFirstNonEmptyString(...candidates: Array<unknown>): string | null {
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string') {
-      const trimmed = candidate.trim();
-      if (trimmed.length > 0) return trimmed;
-    }
-  }
-  return null;
-}
-
-function deriveAuthorName(
-  authorNameInput: string | undefined,
-  context: ToolExecutionContext,
-): { value: string; source: string } {
-  const fromInput = pickFirstNonEmptyString(authorNameInput);
-  if (fromInput) return { value: fromInput, source: 'author.name' };
-
-  const payload = (context.payload ?? {}) as Record<string, unknown>;
-  const fromJwt = pickFirstNonEmptyString(
-    payload.name,
-    payload.preferred_username,
-    payload.email,
-    payload.upn,
-    payload.nickname,
-  );
-  if (fromJwt) return { value: fromJwt, source: 'jwt' };
-
-  const fromSub = pickFirstNonEmptyString(context.subject);
-  if (fromSub) return { value: fromSub, source: 'sub' };
-  return { value: 'unknown', source: 'unknown' };
 }
 
 const authorSchema = z
@@ -203,26 +170,6 @@ FORMAT JSON`,
   return resolved;
 }
 
-const CLICKHOUSE_FORECAST_COLUMNS = [
-  'amazon_marketplace_id',
-  'currency',
-  'sku',
-  'company_id',
-  'inventory_id',
-  'forecast_period',
-  'units_sold',
-  'sales_amount',
-  'dataset',
-  'scenario_uuid',
-  'calc_period',
-  'data_type',
-  'author_name',
-  'updated_at',
-  'sales_channel',
-  'country_code',
-  'origin',
-] as const;
-
 export function registerForecastingWriteSalesForecastTool(registry: ToolRegistry) {
   const toolJsonPath = path.join(__dirname, 'tool.json');
   let specJson: ToolSpecJson | undefined;
@@ -236,7 +183,7 @@ export function registerForecastingWriteSalesForecastTool(registry: ToolRegistry
 
   registry.register({
     name: 'forecasting_write_sales_forecast',
-    description: 'Validate and write forecast overrides directly to ClickHouse.',
+    description: 'Validate and write manual forecast overrides through the NeonPanel Forecast API.',
     isConsequential: true,
     inputSchema,
     outputSchema: specJson?.outputSchema ?? { type: 'object', additionalProperties: true },
@@ -255,15 +202,24 @@ export function registerForecastingWriteSalesForecastTool(registry: ToolRegistry
         };
       }
 
+      if ((parsed.data_type ?? 'forecast') === 'actual') {
+        return {
+          dry_run: true,
+          accepted: 0,
+          written: 0,
+          items: [],
+          meta: {
+            warnings: [
+              'data_type=actual is not supported: sales actuals are published by the forecasting pipeline. Only manual forecast overrides (data_type=forecast) can be written.',
+            ],
+          },
+        };
+      }
+
       const dryRun = parsed.dry_run ?? true;
       const writeMode = parsed.write_mode ?? 'append';
-      const author = parsed.author ?? { type: 'user' as const };
-      const derivedAuthor = deriveAuthorName(author.name, context);
-      if (derivedAuthor.source !== 'author.name') {
-        warnings.push(`author.name not provided; using ${derivedAuthor.source} for author_name.`);
-      }
       warnings.push(
-        'Audit metadata (reason, note, author_type, author_id, idempotency_key) is not persisted in the forecast table; author_name and updated_at are persisted.',
+        'Audit metadata (author, reason, note, idempotency_key) is not persisted: the NeonPanel Forecast API stores no author. Downstream readers see origin=mcp.',
       );
 
       const inventoryIds = [...new Set(
@@ -326,56 +282,46 @@ export function registerForecastingWriteSalesForecastTool(registry: ToolRegistry
       }
       if (dryRun) return { dry_run: true, accepted, written: 0, items, meta: { warnings } };
 
-      const updatedAt = new Date().toISOString();
-      const calcPeriod = updatedAt.slice(0, 7);
-      const isActual = (parsed.data_type ?? 'forecast') === 'actual';
-      const rows = parsed.writes.map((write, index) => {
+      const rows: ForecastRow[] = parsed.writes.map((write, index) => {
         const resolved = resolvedWrites[index]!;
         return {
-          amazon_marketplace_id: resolved.amazonMarketplaceId,
-          currency: write.currency.toUpperCase(),
+          scenario: write.scenario_uuid,
+          marketplaceCode: resolved.countryCode,
+          salesChannel: write.sales_channel?.trim() || 'Amazon',
           sku: resolved.sku,
-          company_id: companyId,
-          inventory_id: resolved.inventoryId,
-          forecast_period: write.forecast_period,
-          units_sold: write.units_sold,
-          sales_amount: write.sales_amount,
-          dataset: isActual ? 'actual' : 'manual',
-          scenario_uuid: isActual ? 'actual' : write.scenario_uuid,
-          calc_period: calcPeriod,
-          data_type: isActual ? 'actual' : 'forecast',
-          author_name: derivedAuthor.value,
-          updated_at: updatedAt,
-          sales_channel: write.sales_channel?.trim() || 'Amazon',
-          country_code: resolved.countryCode,
-          origin: 'mcp',
+          period: write.forecast_period,
+          units: write.units_sold,
+          salesAmount: write.sales_amount,
+          currency: write.currency.toUpperCase(),
         };
       });
 
+      let upsert;
       try {
-        await insertClickHouseJsonEachRow({
-          table: 'analytics.sales_forecast',
-          columns: [...CLICKHOUSE_FORECAST_COLUMNS],
-          rows,
-        });
+        const companyUuid = await resolveCompanyUuid({ company_id: companyId }, context.userToken);
+        upsert = await upsertForecastRows(context.userToken, companyUuid, rows);
       } catch (error) {
-        const message = error instanceof Error ? error.message : 'Unknown ClickHouse error.';
+        const message = error instanceof Error ? error.message : 'Unknown NeonPanel API error.';
         const details = isAppError(error) ? { code: error.code, details: error.details } : undefined;
         return {
           dry_run: false,
           accepted,
           written: 0,
           items,
-          meta: { warnings, error: { message, ...(details ? { details } : {}) } },
+          meta: {
+            warnings: [...warnings, 'The write may be partial: items stored before the error stay; repeat the call to finish (it updates, never duplicates).'],
+            error: { message, ...(details ? { details } : {}) },
+          },
         };
       }
 
+      warnings.push('Visible to readers after the next hourly refresh (Aurora -> ClickHouse/lakehouse).');
       return {
         dry_run: false,
         accepted,
         written: rows.length,
         items: items.map((item) => ({ ...item, message: `Written (${writeMode}).` })),
-        meta: { warnings },
+        meta: { warnings, api: upsert },
       };
     },
   });

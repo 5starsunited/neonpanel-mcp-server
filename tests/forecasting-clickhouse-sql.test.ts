@@ -41,13 +41,13 @@ test('forecast catalog reads analytics.sales_forecast from ClickHouse', () => {
   assert.doesNotMatch(sql, /\{\{catalog\}\}|\{\{forecasting_database\}\}|\{\{sales_forecast_table\}\}/);
 });
 
-test('manual forecast writes validate and persist only through ClickHouse', () => {
+test('manual forecast writes validate in ClickHouse and persist only through the NeonPanel Forecast API', () => {
   const register = readForecastingAsset('write_sales_forecast', 'register.ts');
 
   assert.match(register, /runClickHouseQuery/);
-  assert.match(register, /insertClickHouseJsonEachRow/);
   assert.match(register, /FROM etl\.sku_dimensions/);
-  assert.doesNotMatch(register, /runAthenaQuery|config\.athena|Iceberg write/);
+  assert.match(register, /upsertForecastRows/);
+  assert.doesNotMatch(register, /insertClickHouseJsonEachRow|analytics\.sales_forecast|runAthenaQuery|Iceberg write/);
 
   for (const obsoleteAsset of ['query.sql', 'insert.sql', 'delete.sql', 'audit_insert.sql']) {
     assert.equal(
