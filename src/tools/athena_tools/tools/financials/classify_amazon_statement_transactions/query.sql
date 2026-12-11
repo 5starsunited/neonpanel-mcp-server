@@ -4,9 +4,9 @@
 --         + financial_accounting.settlement_flat_mapping (classification + service_name rules)
 --         + financial_accounting.settlement_subclasses / settlement_classes (lookups)
 --         + sp_api_iceberg.amazon_statements (marketplace_name per settlement)
---         + neonpanel_iceberg.amazon_marketplaces (marketplace code/country lookup)
---         + neonpanel_iceberg.currency_rates (FX conversion)
---         + neonpanel_iceberg.app_companies (main currency)
+--         + lh_compat.amazon_marketplaces (marketplace code/country lookup)
+--         + lh_compat.currency_rates (FX conversion)
+--         + lh_compat.app_companies (main currency)
 
 WITH params AS (
   SELECT
@@ -41,12 +41,12 @@ statement_marketplace AS (
     COALESCE(m.country, m_cur.country,
              CASE WHEN s.currency = 'EUR' THEN 'Europe' END)              AS marketplace_country
   FROM "{{catalog}}"."sp_api_iceberg"."amazon_statements" s
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."amazon_marketplaces" m
+  LEFT JOIN "{{catalog}}"."lh_compat"."amazon_marketplaces" m
     ON m.name = s.marketplace_name
   LEFT JOIN (
     SELECT currency_iso,
            MIN(name) AS name, MIN(code) AS code, MIN(country) AS country
-    FROM "{{catalog}}"."neonpanel_iceberg"."amazon_marketplaces"
+    FROM "{{catalog}}"."lh_compat"."amazon_marketplaces"
     WHERE currency_iso IS NOT NULL AND currency_iso <> 'EUR'
     GROUP BY currency_iso
   ) m_cur
@@ -214,14 +214,14 @@ filtered AS (
     ON sm.settlement_id = cv.settlement_id
     AND sm.company_id = cv.company_id
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."app_companies" comp
+  LEFT JOIN "{{catalog}}"."lh_compat"."app_companies" comp
     ON comp.id = CAST(cv.company_id AS BIGINT)
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."currency_rates" cr
+  LEFT JOIN "{{catalog}}"."lh_compat"."currency_rates" cr
     ON cr.currency = COALESCE(sm.marketplace_currency, cv.currency)
     AND cr.date = cv.transaction_date_tz
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."currency_rates" crm
+  LEFT JOIN "{{catalog}}"."lh_compat"."currency_rates" crm
     ON crm.currency = comp.currency
     AND crm.date = cv.transaction_date_tz
 

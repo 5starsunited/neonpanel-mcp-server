@@ -1,6 +1,6 @@
 -- Tool: inventory_valuation_analyze_inventory_value
 -- Purpose: Analyze current inventory value using FIFO batch balances
--- Data source: neonpanel_iceberg.fifo_transactions_snapshot
+-- Data source: lh_compat.fifo_transactions_snapshot
 -- Method: Rank by transaction_id DESC to get latest balance for each warehouse/batch
 
 WITH params AS (
@@ -69,7 +69,7 @@ ranked_transactions AS (
       ORDER BY ft.transaction_id DESC
     ) AS rn
     
-  FROM awsdatacatalog.neonpanel_iceberg.fifo_transactions_snapshot ft
+  FROM awsdatacatalog.lh_compat.fifo_transactions_snapshot ft
   CROSS JOIN params p
   WHERE 1=1
     -- REQUIRED: company filter (partition pruning)

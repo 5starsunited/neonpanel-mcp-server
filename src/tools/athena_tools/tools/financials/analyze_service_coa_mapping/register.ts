@@ -140,7 +140,7 @@ export function registerFinancialsAnalyzeServiceCoaMappingTool(registry: ToolReg
 
       // ── Extract filter values ─────────────────────────────────────────────
       const catalog = config.athena.catalog;
-      const database = 'neonpanel_iceberg';
+      const database = 'lh_compat';
 
       const mappingStatus = query.filters.mapping_status ?? null;
       const serviceNameSearch = query.filters.service_name_search?.trim() || null;

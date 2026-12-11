@@ -1,4 +1,4 @@
-CREATE TABLE neonpanel_iceberg.amazon_sellers (
+CREATE TABLE lh_compat.amazon_sellers (
   id bigint,
   status int,
   name string,
@@ -9,7 +9,7 @@ CREATE TABLE neonpanel_iceberg.amazon_sellers (
   start_date date,
   deleted_at timestamp,
   partition_name string)
-LOCATION 's3://etl-glue-amazon-ads-prod-preprocessbucketreports6-1w0usrm0kq0j7/aws_etl/neonpanel_iceberg/neonpanel_iceberg/amazon_sellers'
+LOCATION 's3://etl-glue-amazon-ads-prod-preprocessbucketreports6-1w0usrm0kq0j7/aws_etl/lh_compat/lh_compat/amazon_sellers'
 TBLPROPERTIES (
   'table_type'='iceberg',
   'compression_level'='3',

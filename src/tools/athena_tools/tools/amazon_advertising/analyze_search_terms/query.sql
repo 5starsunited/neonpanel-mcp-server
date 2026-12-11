@@ -58,7 +58,7 @@ marketplaces_dim AS (
     CAST(amazon_marketplace_id AS VARCHAR) AS amazon_marketplace_id,
     lower(country) AS country,
     lower(code) AS country_code
-  FROM "{{catalog}}"."neonpanel_iceberg"."amazon_marketplaces"
+  FROM "{{catalog}}"."lh_compat"."amazon_marketplaces"
 ),
 
 -- ─── Seller → marketplace mapping ──────────────────────────────────────────
@@ -66,12 +66,12 @@ sellers_dim AS (
   SELECT
     amazon_seller_id,
     marketplace_id
-  FROM "{{catalog}}"."neonpanel_iceberg"."amazon_sellers"
+  FROM "{{catalog}}"."lh_compat"."amazon_sellers"
 ),
 -- ─── Currency rates (USD is base; no row for USD → COALESCE to 1.0) ─────────
 currency_rates AS (
   SELECT currency, date, rate
-  FROM "{{catalog}}"."neonpanel_iceberg"."currency_rates"
+  FROM "{{catalog}}"."lh_compat"."currency_rates"
 ),
 -- ─── Campaign → advertised ASIN (+ brand / product family): one row per campaign ───────────
 campaign_asin_map AS (

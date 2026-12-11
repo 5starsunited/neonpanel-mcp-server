@@ -8,7 +8,7 @@ SELECT
   SUM(-1 * ft.transaction_amount) AS cogs_amount,
   SUM(-1 * ft.quantity) AS units_sold,
   COUNT(*) AS transactions_count
-FROM awsdatacatalog.neonpanel_iceberg.fifo_transactions_snapshot ft
+FROM awsdatacatalog.lh_compat.fifo_transactions_snapshot ft
 WHERE ft.company_id = 106
   AND ft.document_type = 'Invoice'
   AND ft.country = 'US'
@@ -23,7 +23,7 @@ console.log('Running query...\n');
 
 runAthenaQuery({
   query: queryString,
-  database: 'neonpanel_iceberg',
+  database: 'lh_compat',
   outputLocation: 's3://etl-glue-amazon-ads-prod-preprocessbucketreports6-1w0usrm0kq0j7/athena-query-results/',
   maxRows: 10
 })

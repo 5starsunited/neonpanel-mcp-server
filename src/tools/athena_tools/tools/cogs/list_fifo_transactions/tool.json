@@ -1,6 +1,6 @@
 {
   "name": "cogs_list_fifo_transactions",
-  "description": "List raw FIFO transactions from neonpanel_iceberg.fifo_transactions_snapshot. Use this when the user asks for FIFO transaction rows, not aggregated COGS. Requires company_id and a bounded period (start_date/end_date). Optional filters support inventory, SKU, marketplace, warehouse, IO/source batch, final batch, document, document type, document reference, and transaction ID.",
+  "description": "List raw FIFO transactions from lh_compat.fifo_transactions_snapshot. Use this when the user asks for FIFO transaction rows, not aggregated COGS. Requires company_id and a bounded period (start_date/end_date). Optional filters support inventory, SKU, marketplace, warehouse, IO/source batch, final batch, document, document type, document reference, and transaction ID.",
   "isConsequential": false,
   "inputSchema": {
     "type": "object",

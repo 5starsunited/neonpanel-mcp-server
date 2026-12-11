@@ -24,14 +24,14 @@ SELECT
         IF(ap1.name IS NOT NULL, CONCAT(ap1.name, ': '), ''),
         a.name
     ) AS "Account Path"
-FROM neonpanel_iceberg.accounts a
-LEFT JOIN neonpanel_iceberg.account_types at 
+FROM lh_compat.accounts a
+LEFT JOIN lh_compat.account_types at 
     ON a.account_type_id = at.id 
-LEFT JOIN neonpanel_iceberg.account_type_details atd 
+LEFT JOIN lh_compat.account_type_details atd 
     ON atd.account_type_id = at.id 
 -- Self-joins for hierarchy
-LEFT JOIN neonpanel_iceberg.accounts ap1 
+LEFT JOIN lh_compat.accounts ap1 
     ON a.parent_id = ap1.id
-LEFT JOIN neonpanel_iceberg.accounts ap2 
+LEFT JOIN lh_compat.accounts ap2 
     ON ap1.parent_id = ap2.id
 ORDER BY a.company_id, a.number;

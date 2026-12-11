@@ -25,7 +25,7 @@ ref_cost_inventory AS (
     ft.company_id,
     ft.inventory_id,
     SUM(ABS(ft.quantity) * ft.item_landed_cost) / NULLIF(SUM(ABS(ft.quantity)), 0) AS ref_unit_cost
-  FROM neonpanel_iceberg.fifo_transactions_snapshot ft
+  FROM lh_compat.fifo_transactions_snapshot ft
   WHERE ft.company_id IN ({{company_id_list}})
     AND COALESCE(ft.item_landed_cost, 0) > 0
     AND COALESCE(ft.quantity, 0) <> 0
@@ -38,7 +38,7 @@ ref_cost_sku AS (
     ft.company_id,
     ft.sku,
     SUM(ABS(ft.quantity) * ft.item_landed_cost) / NULLIF(SUM(ABS(ft.quantity)), 0) AS ref_unit_cost
-  FROM neonpanel_iceberg.fifo_transactions_snapshot ft
+  FROM lh_compat.fifo_transactions_snapshot ft
   WHERE ft.company_id IN ({{company_id_list}})
     AND COALESCE(ft.item_landed_cost, 0) > 0
     AND COALESCE(ft.quantity, 0) <> 0
@@ -84,7 +84,7 @@ flagged AS (
       WHEN rcs.ref_unit_cost IS NOT NULL THEN 'sku_avg'
       ELSE 'none'
     END AS estimate_basis
-  FROM neonpanel_iceberg.fifo_transactions_snapshot ft
+  FROM lh_compat.fifo_transactions_snapshot ft
   CROSS JOIN date_range dr
   LEFT JOIN ref_cost_inventory rci
     ON rci.company_id = ft.company_id AND rci.inventory_id = ft.inventory_id

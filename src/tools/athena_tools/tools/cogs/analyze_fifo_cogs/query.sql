@@ -1,6 +1,6 @@
 -- Tool: cogs_analyze_fifo_cogs
 -- Purpose: Analyze FIFO Cost of Goods Sold from invoice transactions
--- Data source: neonpanel_iceberg.fifo_transactions_snapshot
+-- Data source: lh_compat.fifo_transactions_snapshot
 -- Transaction filter: document_type = 'Invoice' (sales only)
 -- COGS calculation: ABS(transaction_amount) to convert negative invoice amounts
 
@@ -65,7 +65,7 @@ ref_cost_inventory AS (
     ft.company_id,
     ft.inventory_id,
     SUM(ft.transaction_amount) / NULLIF(SUM(ft.quantity), 0) AS ref_unit_cost
-  FROM awsdatacatalog.neonpanel_iceberg.fifo_transactions_snapshot ft
+  FROM awsdatacatalog.lh_compat.fifo_transactions_snapshot ft
   CROSS JOIN params p
   WHERE contains(p.company_ids, ft.company_id)
     AND ft.document_type = 'Invoice'
@@ -81,7 +81,7 @@ ref_cost_sku AS (
     ft.company_id,
     ft.sku,
     SUM(ft.transaction_amount) / NULLIF(SUM(ft.quantity), 0) AS ref_unit_cost
-  FROM awsdatacatalog.neonpanel_iceberg.fifo_transactions_snapshot ft
+  FROM awsdatacatalog.lh_compat.fifo_transactions_snapshot ft
   CROSS JOIN params p
   WHERE contains(p.company_ids, ft.company_id)
     AND ft.document_type = 'Invoice'
@@ -157,7 +157,7 @@ base_transactions AS (
 
     1 AS transaction_count
 
-  FROM awsdatacatalog.neonpanel_iceberg.fifo_transactions_snapshot ft
+  FROM awsdatacatalog.lh_compat.fifo_transactions_snapshot ft
   CROSS JOIN params p
   LEFT JOIN ref_cost_inventory rci
     ON rci.company_id = ft.company_id AND rci.inventory_id = ft.inventory_id

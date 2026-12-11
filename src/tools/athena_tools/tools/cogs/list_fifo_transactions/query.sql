@@ -1,6 +1,6 @@
 -- Tool: cogs_list_fifo_transactions
 -- Purpose: List raw FIFO transactions with bounded period and optional item, warehouse, batch, and document filters.
--- Data source: neonpanel_iceberg.fifo_transactions_snapshot
+-- Data source: lh_compat.fifo_transactions_snapshot
 
 WITH params AS (
   SELECT
@@ -70,7 +70,7 @@ filtered_transactions AS (
     ft.item_purchase_price,
     ft.item_landed_cost,
     ft.transaction_amount
-  FROM awsdatacatalog.neonpanel_iceberg.fifo_transactions_snapshot ft
+  FROM awsdatacatalog.lh_compat.fifo_transactions_snapshot ft
   CROSS JOIN params p
   WHERE contains(p.company_ids, ft.company_id)
     AND ft.document_date >= p.start_date

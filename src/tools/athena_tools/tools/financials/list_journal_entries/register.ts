@@ -153,7 +153,7 @@ export function registerFinancialsListJournalEntriesTool(registry: ToolRegistry)
 
       // ── Extract filter values ─────────────────────────────────────────────
       const catalog = config.athena.catalog;
-      const database = 'neonpanel_iceberg';
+      const database = 'lh_compat';
 
       const jeNames = (query.filters.je_names ?? []).map((s) => s.trim()).filter(Boolean);
       const jeNameMatchType = query.filters.je_name_match_type ?? 'contains';

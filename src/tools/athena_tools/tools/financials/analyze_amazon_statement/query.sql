@@ -3,7 +3,7 @@
 -- Source tables:
 --   sp_api_iceberg.amazon_statement_details  (transaction-level detail lines)
 --   sp_api_iceberg.amazon_statements          (settlement-level header: dates, deposit, totals)
---   neonpanel_iceberg.amazon_marketplaces     (marketplace code, country, currency_iso)
+--   lh_compat.amazon_marketplaces     (marketplace code, country, currency_iso)
 -- Join chain:
 --   amazon_statement_details D
 --     → amazon_statements      S   ON S.settlement_id = D.settlement_id AND S.company_id = D.company_id
@@ -58,7 +58,7 @@ WITH params AS (
 -- ─── Currency rates (USD is base; no row for USD → COALESCE to 1.0) ─────────
 currency_rates AS (
   SELECT lower(currency) AS currency_key, date, max(rate) AS rate
-  FROM "{{catalog}}"."neonpanel_iceberg"."currency_rates"
+  FROM "{{catalog}}"."lh_compat"."currency_rates"
   GROUP BY lower(currency), date
 ),
 
@@ -82,7 +82,7 @@ marketplaces_by_name AS (
     MIN(code) AS code,
     MIN(country) AS country,
     MIN(currency_iso) AS currency_iso
-  FROM "{{catalog}}"."neonpanel_iceberg"."amazon_marketplaces"
+  FROM "{{catalog}}"."lh_compat"."amazon_marketplaces"
   GROUP BY name
 ),
 
@@ -143,7 +143,7 @@ enriched AS (
     ON s.settlement_id = d.settlement_id
     AND s.company_id = d.company_id
 
-  INNER JOIN "{{catalog}}"."neonpanel_iceberg"."app_companies" c
+  INNER JOIN "{{catalog}}"."lh_compat"."app_companies" c
     ON CAST(c.id AS VARCHAR) = d.company_id
 
   LEFT JOIN marketplaces_by_name m
@@ -156,7 +156,7 @@ enriched AS (
            MIN(name) AS name,
            MIN(code) AS code,
            MIN(country) AS country
-    FROM "{{catalog}}"."neonpanel_iceberg"."amazon_marketplaces"
+    FROM "{{catalog}}"."lh_compat"."amazon_marketplaces"
     WHERE currency_iso IS NOT NULL AND currency_iso <> 'EUR'
     GROUP BY currency_iso
   ) m_cur

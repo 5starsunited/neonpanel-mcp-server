@@ -240,16 +240,16 @@ export function buildTemplateData(
     const ids = skuInventoryIds.length > 0 ? skuInventoryIds.join(', ') : 'NULL';
     templateData.sku_filter = `s.shipment_id IN (
       SELECT isi.shipment_id
-      FROM neonpanel_iceberg.inventory_shipment_items isi
+      FROM lh_compat.inventory_shipment_items isi
       WHERE isi.original_inventory_id IN (${ids}) OR isi.destination_inventory_id IN (${ids})
     )`;
   } else if (skus.length > 0) {
     templateData.sku_filter = `s.shipment_id IN (
       SELECT isi.shipment_id
-      FROM neonpanel_iceberg.inventory_shipment_items isi
-      JOIN neonpanel_iceberg.inventory_items ii
+      FROM lh_compat.inventory_shipment_items isi
+      JOIN lh_compat.inventory_items ii
         ON ii.id = isi.original_inventory_id OR ii.id = isi.destination_inventory_id
-      JOIN neonpanel_iceberg.app_products ap ON ap.id = ii.product_id
+      JOIN lh_compat.app_products ap ON ap.id = ii.product_id
       WHERE ap.sku IN (${toSqlStringList(skus)})
     )`;
   }

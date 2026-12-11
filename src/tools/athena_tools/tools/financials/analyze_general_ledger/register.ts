@@ -200,7 +200,7 @@ export function registerFinancialsAnalyzeGeneralLedgerTool(registry: ToolRegistr
 
       // ── Extract filter values ─────────────────────────────────────────────
       const catalog = config.athena.catalog;
-      const database = 'neonpanel_iceberg';
+      const database = 'lh_compat';
 
       const accountTypes = (query.filters.account_types ?? []).map((s) => s.trim()).filter(Boolean);
       const classifications = (query.filters.classifications ?? []).map((s) => s.trim()).filter(Boolean);

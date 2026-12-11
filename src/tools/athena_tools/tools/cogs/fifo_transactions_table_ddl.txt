@@ -1,1 +1,1 @@
-SELECT * FROM "neonpanel_iceberg"."fifo_transactions_snapshot"
+SELECT * FROM "lh_compat"."fifo_transactions_snapshot"

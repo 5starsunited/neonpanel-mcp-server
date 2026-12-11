@@ -36,7 +36,7 @@ line_agg AS (
     COUNT(*)                          AS line_count,
     COALESCE(SUM(jed.debit),  0)      AS total_debit,
     COALESCE(SUM(jed.credit), 0)      AS total_credit
-  FROM "{{catalog}}"."neonpanel_iceberg"."journal_entry_details" jed
+  FROM "{{catalog}}"."lh_compat"."journal_entry_details" jed
   GROUP BY jed.journal_entry_id
 ),
 
@@ -45,7 +45,7 @@ attachment_agg AS (
   SELECT
     jea.journal_entry_id,
     COUNT(*) AS attachment_count
-  FROM "{{catalog}}"."neonpanel_iceberg"."journal_entry_attachments" jea
+  FROM "{{catalog}}"."lh_compat"."journal_entry_attachments" jea
   GROUP BY jea.journal_entry_id
 )
 
@@ -70,9 +70,9 @@ SELECT
   c.name                              AS company_name,
   je.company_id
 
-FROM "{{catalog}}"."neonpanel_iceberg"."journal_entries" je
+FROM "{{catalog}}"."lh_compat"."journal_entries" je
 
-INNER JOIN "{{catalog}}"."neonpanel_iceberg"."app_companies" c
+INNER JOIN "{{catalog}}"."lh_compat"."app_companies" c
   ON c.id = je.company_id
 
 LEFT JOIN line_agg la

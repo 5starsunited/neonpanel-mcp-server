@@ -1,4 +1,4 @@
-CREATE TABLE neonpanel_iceberg.inventory_shipments_snapshot (
+CREATE TABLE lh_compat.inventory_shipments_snapshot (
   company_id bigint,
   company string,
   shipment_id bigint,
@@ -21,7 +21,7 @@ CREATE TABLE neonpanel_iceberg.inventory_shipments_snapshot (
   p80_eta date,
   p95_eta date)
 PARTITIONED BY (`company_id`)
-LOCATION 's3://etl-glue-amazon-ads-prod-preprocessbucketreports6-1w0usrm0kq0j7/aws_etl/neonpanel_iceberg/neonpanel_iceberg/inventory_shipments_snapshot'
+LOCATION 's3://etl-glue-amazon-ads-prod-preprocessbucketreports6-1w0usrm0kq0j7/aws_etl/lh_compat/lh_compat/inventory_shipments_snapshot'
 TBLPROPERTIES (
   'table_type'='iceberg',
   'compression_level'='3',

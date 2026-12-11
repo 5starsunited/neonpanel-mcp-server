@@ -30,7 +30,7 @@ await q('Q2 any data for company 106 (last 30 days):',
 await q('Q3 after seller join:',
   `SELECT COUNT(*) AS cnt
    FROM "${catalog}"."amazon_ads_reports_iceberg"."sp_search_term" st
-   INNER JOIN "${catalog}"."neonpanel_iceberg"."amazon_sellers" s
+   INNER JOIN "${catalog}"."lh_compat"."amazon_sellers" s
      ON CAST(s.id AS VARCHAR) = st.ingest_seller_id
    WHERE st.ingest_company_id = '106'
      AND lower(st.searchterm) = lower('ring sizers for loose rings')`);
@@ -43,6 +43,6 @@ await q('Q4 sample ingest_seller_id values:',
 
 await q('Q5 seller IDs for company 106:',
   `SELECT CAST(s.id AS VARCHAR) AS seller_id, s.name
-   FROM "${catalog}"."neonpanel_iceberg"."amazon_sellers" s
+   FROM "${catalog}"."lh_compat"."amazon_sellers" s
    WHERE s.company_id = 106
    LIMIT 5`);

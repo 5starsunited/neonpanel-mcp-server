@@ -23,7 +23,7 @@ filtered_transactions AS (
     (ft.item_landed_cost - ft.item_purchase_price) AS logistics_cost,
     ft.item_landed_cost AS landed_cost,
     ft.transaction_id
-  FROM neonpanel_iceberg.fifo_transactions_snapshot ft
+  FROM lh_compat.fifo_transactions_snapshot ft
   CROSS JOIN date_range dr
   WHERE 1=1
     -- Partition pruning (REQUIRED for performance)

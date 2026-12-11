@@ -2,8 +2,8 @@
 -- Purpose: List Amazon statements – one row per statement (header row from amazon_statements).
 -- Source tables:
 --   sp_api_iceberg.amazon_statements   (statement-level header: dates, deposit, totals, marketplace_name)
---   neonpanel_iceberg.app_companies    (company name, shortname, main currency)
---   neonpanel_iceberg.amazon_marketplaces (marketplace code, country, currency_iso)
+--   lh_compat.app_companies    (company name, shortname, main currency)
+--   lh_compat.amazon_marketplaces (marketplace code, country, currency_iso)
 -- Join chain:
 --   amazon_statements S
 --     → app_companies       C    ON CAST(C.id AS VARCHAR) = S.company_id
@@ -55,10 +55,10 @@ SELECT
 
 FROM "{{catalog}}"."sp_api_iceberg"."amazon_statements" s
 
-INNER JOIN "{{catalog}}"."neonpanel_iceberg"."app_companies" c
+INNER JOIN "{{catalog}}"."lh_compat"."app_companies" c
   ON CAST(c.id AS VARCHAR) = s.company_id
 
-LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."amazon_marketplaces" m
+LEFT JOIN "{{catalog}}"."lh_compat"."amazon_marketplaces" m
   ON m.name = s.marketplace_name
 
 -- Fallback: resolve marketplace by currency when marketplace_name is NULL
@@ -68,7 +68,7 @@ LEFT JOIN (
          MIN(name) AS name,
          MIN(code) AS code,
          MIN(country) AS country
-  FROM "{{catalog}}"."neonpanel_iceberg"."amazon_marketplaces"
+  FROM "{{catalog}}"."lh_compat"."amazon_marketplaces"
   WHERE currency_iso IS NOT NULL AND currency_iso <> 'EUR'
   GROUP BY currency_iso
 ) m_cur

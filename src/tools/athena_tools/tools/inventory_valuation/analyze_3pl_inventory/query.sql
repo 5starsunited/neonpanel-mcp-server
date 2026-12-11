@@ -1,6 +1,6 @@
 -- Tool: inventory_valuation_analyze_3pl_inventory
 -- Purpose: Analyze actual/source inventory balances loaded from 3PL and marketplace systems.
--- Data source: neonpanel_iceberg.inventory_balances
+-- Data source: lh_compat.inventory_balances
 
 WITH params AS (
   SELECT
@@ -41,11 +41,11 @@ filtered_pre_date AS (
     ib.company_id,
     c.name AS company_name,
     ib.partition_name
-  FROM "{{catalog}}"."neonpanel_iceberg"."inventory_balances" ib
+  FROM "{{catalog}}"."lh_compat"."inventory_balances" ib
   CROSS JOIN params p
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."inventory_warehouses" w
+  LEFT JOIN "{{catalog}}"."lh_compat"."inventory_warehouses" w
     ON w.id = ib.warehouse_id
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."app_companies" c
+  LEFT JOIN "{{catalog}}"."lh_compat"."app_companies" c
     ON c.id = ib.company_id
   WHERE contains(p.company_ids, ib.company_id)
     AND (cardinality(p.skus) = 0 OR contains(p.skus, ib.sku))

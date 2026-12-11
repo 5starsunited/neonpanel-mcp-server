@@ -70,23 +70,23 @@ t_base AS (
     oe.currency AS event_currency,
     w.name AS warehouse_name
 
-  FROM "{{catalog}}"."neonpanel_iceberg"."shopify_orders" o
+  FROM "{{catalog}}"."lh_compat"."shopify_orders" o
   CROSS JOIN params p
 
-  INNER JOIN "{{catalog}}"."neonpanel_iceberg"."shopify_sellers" sl
+  INNER JOIN "{{catalog}}"."lh_compat"."shopify_sellers" sl
     ON sl.id = o.seller_id
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."app_companies" c
+  LEFT JOIN "{{catalog}}"."lh_compat"."app_companies" c
     ON c.id = sl.company_id
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."shopify_order_items" oi
+  LEFT JOIN "{{catalog}}"."lh_compat"."shopify_order_items" oi
     ON oi.order_id = o.id
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."shopify_order_events" oe
+  LEFT JOIN "{{catalog}}"."lh_compat"."shopify_order_events" oe
     ON oe.order_id = o.id
     AND oe.item_id = oi.id
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."inventory_warehouses" w
+  LEFT JOIN "{{catalog}}"."lh_compat"."inventory_warehouses" w
     ON w.id = oe.warehouse_id
 
   WHERE

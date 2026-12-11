@@ -93,18 +93,18 @@ enriched AS (
     je.source_doc_type                      AS source_doc_type,
     je.target_doc_type                      AS target_doc_type
 
-  FROM "{{catalog}}"."neonpanel_iceberg"."journal_entry_details" jed
+  FROM "{{catalog}}"."lh_compat"."journal_entry_details" jed
 
-  INNER JOIN "{{catalog}}"."neonpanel_iceberg"."journal_entries" je
+  INNER JOIN "{{catalog}}"."lh_compat"."journal_entries" je
     ON je.id = jed.journal_entry_id
 
-  INNER JOIN "{{catalog}}"."neonpanel_iceberg"."accounts" a
+  INNER JOIN "{{catalog}}"."lh_compat"."accounts" a
     ON a.id = jed.account_id
 
-  INNER JOIN "{{catalog}}"."neonpanel_iceberg"."app_companies" c
+  INNER JOIN "{{catalog}}"."lh_compat"."app_companies" c
     ON c.id = je.company_id
 
-  LEFT JOIN "{{catalog}}"."neonpanel_iceberg"."customers" cust
+  LEFT JOIN "{{catalog}}"."lh_compat"."customers" cust
     ON cust.id = je.customer_id
 
   CROSS JOIN params p
