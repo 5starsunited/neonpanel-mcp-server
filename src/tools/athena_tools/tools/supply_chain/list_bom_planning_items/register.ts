@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
-import { canReadSupplyChainCompany, sqlStringArray, sqlUInt64Array } from '../bom-planning';
+import { canReadSupplyChainCompany } from '../bom-planning';
+import { athenaBigintArray, athenaVarcharArray, runLakehouseQuery } from '../lakehouse';
 
 const inputSchema = z
   .object({
@@ -45,10 +45,10 @@ export function registerSupplyChainListBomPlanningItemsTool(registry: ToolRegist
       const template = await loadTextFile(path.join(__dirname, 'query.sql'));
       const query = renderSqlTemplate(template, {
         company_id: input.company_id,
-        skus_array: sqlStringArray(input.skus ?? []),
-        inventory_ids_array: sqlUInt64Array(input.inventory_ids ?? []),
-        marketplaces_array: sqlStringArray(input.marketplaces ?? []),
-        planning_sources_array: sqlStringArray(input.planning_source ?? []),
+        skus_array: athenaVarcharArray(input.skus ?? []),
+        inventory_ids_array: athenaBigintArray(input.inventory_ids ?? []),
+        marketplaces_array: athenaVarcharArray(input.marketplaces ?? []),
+        planning_sources_array: athenaVarcharArray(input.planning_source ?? []),
         components_only: input.components_only ? 'TRUE' : 'FALSE',
         min_shortfall: input.min_assembly_shortfall_units ?? 0,
         apply_min_shortfall: input.min_assembly_shortfall_units === undefined ? 'FALSE' : 'TRUE',
@@ -56,14 +56,14 @@ export function registerSupplyChainListBomPlanningItemsTool(registry: ToolRegist
         sort_direction: input.sort_direction ?? 'desc',
         limit: input.limit ?? 100,
       });
-      const result = await runClickHouseQuery({ query });
+      const result = await runLakehouseQuery(query);
 
       return {
         items: result.rows,
         meta: {
           warnings: [],
           grain: 'company x marketplace x inventory item',
-          source: 'etl.inventory_planning_bom',
+          source: 'lh_marts.inventory_planning_bom',
         },
       };
     },

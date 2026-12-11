@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
+import { athenaBigintArray, runLakehouseQuery } from '../lakehouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
@@ -88,15 +88,11 @@ function sqlStringLiteral(value: string): string {
 }
 
 function sqlInt64ArrayExpr(values: number[]): string {
-  // ClickHouse: compared against toInt64(pil.inventory_id).
-  if (values.length === 0) return "CAST([], 'Array(Int64)')";
-  return `CAST([${values.map((n) => String(Math.trunc(n))).join(',')}], 'Array(Int64)')`;
+  return athenaBigintArray(values);
 }
 
 function sqlCompanyIdArrayExpr(values: number[]): string {
-  // ClickHouse: compared against toUInt64(pil.company_id).
-  if (values.length === 0) return "CAST([], 'Array(UInt64)')";
-  return `CAST([${values.map((n) => String(Math.trunc(n))).join(',')}], 'Array(UInt64)')`;
+  return athenaBigintArray(values);
 }
 
 export function registerSupplyChainListProductLogisticsParametersTool(registry: ToolRegistry) {
@@ -181,7 +177,7 @@ export function registerSupplyChainListProductLogisticsParametersTool(registry: 
         limit_top_n: Number(effectiveLimit),
       });
 
-      const result = await runClickHouseQuery({ query });
+      const result = await runLakehouseQuery(query);
 
       const items = (result.rows ?? []).map((row) => {
         const record = row;

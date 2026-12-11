@@ -7,13 +7,14 @@ import { buildOrderByClause } from '../src/tools/athena_tools/tools/supply_chain
 const root = path.join(process.cwd(), 'src/tools/athena_tools/tools/supply_chain');
 const read = (tool: string, file: string) => fs.readFileSync(path.join(root, tool, file), 'utf8');
 
-test('stock risk tool reads the ClickHouse snapshot, not the stale Athena copy', () => {
+test('stock risk tool reads the lakehouse planning snapshot, not a stale copy', () => {
   const register = read('list_stock_replenishment_risk_items', 'register.ts');
   const sql = read('list_stock_replenishment_risk_items', 'query.sql');
-  assert.match(register, /runClickHouseQuery/);
-  assert.doesNotMatch(register, /runAthenaQuery|config\.athena/);
-  assert.match(sql, /FROM etl\.inventory_planning_snapshot AS pil/);
-  assert.doesNotMatch(sql, /inventory_planning_snapshot_iceberg|\{\{catalog\}\}|\bUNNEST\b|\bcontains\s*\(|\bCARDINALITY\b/i);
+  assert.match(register, /runLakehouseQuery/);
+  assert.doesNotMatch(register, /runClickHouseQuery/);
+  assert.match(sql, /FROM lh_marts\.inventory_planning_core AS pil/);
+  assert.match(sql, /contains\(p\.company_ids, CAST\(pil\.company_id AS bigint\)\)/);
+  assert.doesNotMatch(sql, /inventory_planning_snapshot_iceberg|\{\{catalog\}\}|\bmultiIf\b|\barrayMap\b|\bJSONExtract/);
   assert.match(sql, /ORDER BY \{\{order_by_clause\}\}/);
 });
 
@@ -67,13 +68,12 @@ test('FBA replenishment: on hand excludes Amazon inbound; priority follows recom
 test('stock risk days of supply count inbound arriving after days already in transit', () => {
   const sql = read('list_stock_replenishment_risk_items', 'query.sql');
   // p50_days in fba_shipments_json is the lane lead time from the ship date, not days left.
-  assert.match(sql, /dateDiff\('day', toDateOrNull\(JSONExtractString\(x, 'shipped'\)\), today\(\)\)/);
+  assert.match(sql, /date_diff\('day', try_cast\(substr\(json_extract_scalar\(e\.x, '\$\.shipped'\), 1, 10\) AS date\), current_date\)/);
   // units-weighted median wait over entries not yet past their p95 lead time
-  assert.doesNotMatch(sql, /arrayMin\(/);
-  assert.match(sql, /arrayFilter\(t -> t\.1 <= greatest\(t\.3, t\.4\), timed_entries\) AS fresh_entries/);
-  assert.match(sql, /arrayCumSum\(arrayMap\(t -> t\.2, ia\.waits_p80\)\)/);
+  assert.match(sql, /t\.days_since_shipped <= greatest\(t\.p80, t\.p95\) AS is_fresh/);
+  assert.match(sql, /running_units \* 2 >= fresh_units/);
   assert.match(sql, /AS inbound_overdue_units/);
-  assert.match(sql, /\(v\.current_fba_stock \+ v\.inbound_units\) \/ v\.weighted_velocity\) AS days_of_supply_p80/);
+  assert.match(sql, /ELSE \(v\.current_fba_stock \+ v\.inbound_units\) \/ v\.weighted_velocity END AS days_of_supply_p80/);
 });
 
 test('arrival oracle: sku filter and prefix-only ref search', async () => {
@@ -88,5 +88,5 @@ test('arrival oracle: sku filter and prefix-only ref search', async () => {
 
 test('stock risk tier filters apply on their own (one empty filter no longer passes every row)', () => {
   const sql = read('list_stock_replenishment_risk_items', 'query.sql');
-  assert.match(sql, /WHERE \(empty\(p\.stockout_risk_filter\) AND empty\(p\.supply_buffer_risk_filter\)\)/);
+  assert.match(sql, /WHERE \(cardinality\(p\.stockout_risk_filter\) = 0 AND cardinality\(p\.supply_buffer_risk_filter\) = 0\)/);
 });
