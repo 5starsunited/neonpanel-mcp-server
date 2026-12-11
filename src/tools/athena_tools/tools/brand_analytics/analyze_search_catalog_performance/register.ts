@@ -5,14 +5,15 @@ import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
+import { asinClassJoinSql } from '../_clickhouse';
 import {
   asinClassCteSql,
-  asinClassJoinSql,
-  executeBrandAnalyticsQuery,
-  sqlNullableDateExpr,
-  sqlStringArrayExpr,
-  sqlUInt64ArrayExpr,
-} from '../_clickhouse';
+  athenaBigintArray,
+  athenaNullableDateExpr,
+  athenaVarcharArray,
+  clickHouseRowsAsValues,
+  executeBrandAnalyticsLakehouseQuery,
+} from '../_lakehouse';
 import { applySelectFields } from '../select-fields';
 
 type CompaniesWithPermissionResponse = {
@@ -71,6 +72,43 @@ const querySchema = z
   .strict();
 
 type QueryInput = z.infer<typeof querySchema>;
+
+/**
+ * The RYG thresholds this query uses, pivoted into one row. They are MCP state kept in ClickHouse
+ * (etl.ba_ryg_thresholds_current), so they are read there and inlined into the Athena query.
+ * Company-specific overrides win over system defaults (company_id IS NULL). toNullable keeps a
+ * missing threshold NULL (maxIf over no match would return 0, which reads as "threshold met").
+ */
+function rygThresholdsSql(rygCompanyId: number): string {
+  const pick = (group: string, metric: string, color: string, alias: string) =>
+    `maxIf(toNullable(threshold_value), signal_group = '${group}' AND metric = '${metric}' AND color = '${color}') AS ${alias}`;
+  return `SELECT
+  ${pick('strength', 'click_rate', 'green', 'str_click_rate_g')},
+  ${pick('strength', 'purchase_rate', 'green', 'str_purchase_rate_g')},
+  ${pick('strength', 'click_rate', 'yellow', 'str_click_rate_y')},
+  ${pick('strength', 'purchase_rate', 'yellow', 'str_purchase_rate_y')},
+  ${pick('opportunity', 'cvr_ratio', 'green', 'opp_cvr_ratio_g')},
+  ${pick('trend', 'delta', 'green', 'trend_delta_g')},
+  ${pick('trend', 'delta', 'red', 'trend_delta_r')}
+FROM (
+  SELECT signal_group, metric, color, threshold_value,
+    row_number() OVER (PARTITION BY tool, signal_group, metric, color ORDER BY if(isNotNull(company_id), 0, 1)) AS rn
+  FROM etl.ba_ryg_thresholds_current
+  WHERE (company_id = ${Math.trunc(rygCompanyId)} OR company_id IS NULL)
+    AND tool IN ('scp', 'global')
+)
+WHERE rn = 1`;
+}
+
+const THRESHOLD_COLUMNS = [
+  'str_click_rate_g',
+  'str_purchase_rate_g',
+  'str_click_rate_y',
+  'str_purchase_rate_y',
+  'opp_cvr_ratio_g',
+  'trend_delta_g',
+  'trend_delta_r',
+].map((name) => [name, 'double'] as [string, 'double']);
 
 const inputSchema = z
   .object({
@@ -167,29 +205,34 @@ export function registerBrandAnalyticsAnalyzeSearchCatalogPerformanceTool(regist
       const rendered = renderSqlTemplate(template, {
         asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
         asin_class_join_sql: asinClassJoinSql('scp'),
+        thresholds_relation_sql: await clickHouseRowsAsValues(
+          rygThresholdsSql(Number(rygCompanyId)),
+          THRESHOLD_COLUMNS,
+          'ryg',
+        ),
         ryg_company_id: Number(rygCompanyId),
         limit_top_n: Number(limitTopN),
-        start_date_sql: sqlNullableDateExpr(time?.start_date),
-        end_date_sql: sqlNullableDateExpr(time?.end_date),
+        start_date_sql: athenaNullableDateExpr(time?.start_date),
+        end_date_sql: athenaNullableDateExpr(time?.end_date),
         periods_back: Number(periodsBack),
-        company_ids_array: sqlUInt64ArrayExpr(allowedCompanyIds),
-        marketplaces_array: sqlStringArrayExpr(marketplaces),
-        parent_asins_array: sqlStringArrayExpr(parentAsins),
-        asins_array: sqlStringArrayExpr(asins),
-        product_families_array: sqlStringArrayExpr(productFamilies),
-        row_types_array: sqlStringArrayExpr(rowTypes),
-        revenue_abcd_class_array: sqlStringArrayExpr(revenueClass),
-        pareto_abc_class_array: sqlStringArrayExpr(paretoClass),
-        strength_colors_array: sqlStringArrayExpr(strengthColors),
-        weakness_colors_array: sqlStringArrayExpr(weaknessColors),
-        opportunity_colors_array: sqlStringArrayExpr(opportunityColors),
-        threshold_colors_array: sqlStringArrayExpr(thresholdColors),
-        click_trend_colors_array: sqlStringArrayExpr(clickTrendColors),
-        cart_add_trend_colors_array: sqlStringArrayExpr(cartAddTrendColors),
-        purchase_trend_colors_array: sqlStringArrayExpr(purchaseTrendColors),
+        company_ids_array: athenaBigintArray(allowedCompanyIds),
+        marketplaces_array: athenaVarcharArray(marketplaces),
+        parent_asins_array: athenaVarcharArray(parentAsins),
+        asins_array: athenaVarcharArray(asins),
+        product_families_array: athenaVarcharArray(productFamilies),
+        row_types_array: athenaVarcharArray(rowTypes),
+        revenue_abcd_class_array: athenaVarcharArray(revenueClass),
+        pareto_abc_class_array: athenaVarcharArray(paretoClass),
+        strength_colors_array: athenaVarcharArray(strengthColors),
+        weakness_colors_array: athenaVarcharArray(weaknessColors),
+        opportunity_colors_array: athenaVarcharArray(opportunityColors),
+        threshold_colors_array: athenaVarcharArray(thresholdColors),
+        click_trend_colors_array: athenaVarcharArray(clickTrendColors),
+        cart_add_trend_colors_array: athenaVarcharArray(cartAddTrendColors),
+        purchase_trend_colors_array: athenaVarcharArray(purchaseTrendColors),
       });
 
-      const result = await executeBrandAnalyticsQuery(rendered);
+      const result = await executeBrandAnalyticsLakehouseQuery(rendered);
       const rows = result.rows ?? [];
       return applySelectFields(rows, selectFields);
     },
