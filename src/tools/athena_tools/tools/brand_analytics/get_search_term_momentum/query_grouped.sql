@@ -384,7 +384,7 @@ filtered AS (
 )
 
 -- The window ORDER BY and the final ORDER BY must be identical and total.
--- With only {{sort_column}} to order by, ties are broken independently by the
+-- With only the sort column to order by, ties are broken independently by the
 -- window and by the final sort, so a LIMITed "top N" can come back carrying
 -- arbitrary rank values. Ordering the result by the computed rank, and giving
 -- both sorts the group-by dimensions as tiebreakers, keeps the two in lockstep.
