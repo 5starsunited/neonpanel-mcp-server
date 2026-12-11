@@ -23,7 +23,7 @@ test('ClickHouse errors keep the exception text, minus the version suffix', () =
 
 test('SQP detail query bounds its scan before the raw_payload extraction', () => {
   const sql = read('brand_analytics/analyze_search_query_performance/query.sql');
-  const baseChild = sql.slice(sql.indexOf('FROM etl.ba_search_query_performance AS sqp'), sql.indexOf('date_bounds AS ('));
+  const baseChild = sql.slice(sql.indexOf('FROM lh_marts.ba_search_query_performance AS sqp'), sql.indexOf('date_bounds AS ('));
   assert.match(baseChild, /AND sqp\.week_start >= \(/, 'base_child must have a week_start lower bound');
   assert.match(baseChild, /sqp\.week_start <= \{\{end_date_sql\}\}/, 'base_child must honour end_date');
 });
@@ -55,11 +55,11 @@ test('SQP child rows convert Amazon percentages to fractions', () => {
     'total_click_rate', 'total_cart_add_rate', 'total_purchase_rate',
   ]) {
     assert.ok(
-      !sql.includes(`CAST(sqp.${col} AS Nullable(Float64))`),
+      !new RegExp(`sqp\\.${col} AS `).test(sql),
       `${col} is read without the /100 percentage-to-fraction conversion`,
     );
   }
-  assert.match(sql, /CAST\(sqp\.asin_click_share \/ 100 AS Nullable\(Float64\)\) AS kpi_click_share/);
+  assert.match(sql, /sqp\.asin_click_share \/ 100 AS kpi_click_share/);
 });
 
 test("a placeholder 'undefined' parent ASIN is treated as missing", () => {
@@ -70,6 +70,7 @@ test("a placeholder 'undefined' parent ASIN is treated as missing", () => {
   ] as const) {
     const sql = read(rel);
     assert.ok(!sql.includes(`ifNull(nullIf(${alias}.parent_asin, ''), ${alias}.asin)`), `${rel} still only treats '' as missing`);
+    assert.ok(!sql.includes(`coalesce(nullif(${alias}.parent_asin, ''), ${alias}.asin)`), `${rel} still only treats '' as missing`);
     assert.ok(sql.includes("'undefined'"), `${rel} does not handle the 'undefined' placeholder`);
   }
 });
