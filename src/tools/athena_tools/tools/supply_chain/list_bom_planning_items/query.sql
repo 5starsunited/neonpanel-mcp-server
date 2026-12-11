@@ -1,13 +1,6 @@
--- BOM calculations are owned by etl.inventory_planning_bom. Do not recompute
+-- Source: lakehouse lh_marts.inventory_planning_bom (Athena, rebuilt hourly).
+-- BOM calculations are owned by inventory_planning_bom. Do not recompute
 -- cumulative lead time, shared component claims, or WIP availability here.
-WITH params AS (
-  SELECT
-    toUInt64({{company_id}}) AS company_id,
-    {{skus_array}} AS skus,
-    {{inventory_ids_array}} AS inventory_ids,
-    {{marketplaces_array}} AS marketplaces,
-    {{planning_sources_array}} AS planning_sources
-)
 SELECT
   b.company_id,
   b.inventory_id,
@@ -23,7 +16,7 @@ SELECT
   b.bom_depth,
   b.planning_source,
   b.actual_daily_units,
-  b.plan_units_arr,
+  CAST(b.plan_units_arr AS JSON) AS plan_units_arr,
   b.warehouse_units,
   b.fba_units,
   b.in_transit_units,
@@ -45,18 +38,17 @@ SELECT
   b.moq,
   b.box_quantity,
   b.item_cost
-FROM etl.inventory_planning_bom AS b
-CROSS JOIN params AS p
-WHERE b.company_id = p.company_id
-  AND (empty(p.skus) OR has(p.skus, b.sku))
-  AND (empty(p.inventory_ids) OR has(p.inventory_ids, b.inventory_id))
-  AND (empty(p.marketplaces) OR has(p.marketplaces, b.country_code))
-  AND (empty(p.planning_sources) OR has(p.planning_sources, b.planning_source))
+FROM lh_marts.inventory_planning_bom AS b
+WHERE b.company_id = {{company_id}}
+  AND (cardinality({{skus_array}}) = 0 OR contains({{skus_array}}, b.sku))
+  AND (cardinality({{inventory_ids_array}}) = 0 OR contains({{inventory_ids_array}}, b.inventory_id))
+  AND (cardinality({{marketplaces_array}}) = 0 OR contains({{marketplaces_array}}, b.country_code))
+  AND (cardinality({{planning_sources_array}}) = 0 OR contains({{planning_sources_array}}, b.planning_source))
   AND (NOT {{components_only}} OR b.is_component = 1)
   AND (NOT {{apply_min_shortfall}} OR b.assembly_shortfall_units_actual >= {{min_shortfall}})
 ORDER BY
-  if('{{sort_by}}' = 'assembly_shortfall_units_actual', b.assembly_shortfall_units_actual, NULL) {{sort_direction}},
-  if('{{sort_by}}' = 'days_of_cover_incl_components', b.days_of_cover_incl_components, NULL) {{sort_direction}},
-  if('{{sort_by}}' = 'sku', b.sku, '') {{sort_direction}},
+  CASE WHEN '{{sort_by}}' = 'assembly_shortfall_units_actual' THEN b.assembly_shortfall_units_actual END {{sort_direction}},
+  CASE WHEN '{{sort_by}}' = 'days_of_cover_incl_components' THEN b.days_of_cover_incl_components END {{sort_direction}},
+  CASE WHEN '{{sort_by}}' = 'sku' THEN b.sku ELSE '' END {{sort_direction}},
   b.inventory_id ASC
 LIMIT {{limit}}

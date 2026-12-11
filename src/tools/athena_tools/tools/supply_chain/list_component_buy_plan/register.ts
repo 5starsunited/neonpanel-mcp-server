@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
-import { canReadSupplyChainCompany, sqlStringArray } from '../bom-planning';
+import { canReadSupplyChainCompany } from '../bom-planning';
+import { athenaVarcharArray, runLakehouseQuery } from '../lakehouse';
 
 const inputSchema = z
   .object({
@@ -37,13 +37,13 @@ export function registerSupplyChainListComponentBuyPlanTool(registry: ToolRegist
       const template = await loadTextFile(path.join(__dirname, 'query.sql'));
       const query = renderSqlTemplate(template, {
         company_id: input.company_id,
-        component_skus_array: sqlStringArray(input.component_skus ?? []),
+        component_skus_array: athenaVarcharArray(input.component_skus ?? []),
         stock_record: input.stock_record ?? 'all',
         requirement_basis: input.requirement_basis ?? 'actual',
         min_net_requirement: input.min_net_requirement_units ?? 0,
         limit: input.limit ?? 100,
       });
-      const result = await runClickHouseQuery({ query });
+      const result = await runLakehouseQuery(query);
       const missingStockRecords = result.rows.filter((row) => Number(row.has_inventory_item) === 0).length;
 
       return {
@@ -54,7 +54,7 @@ export function registerSupplyChainListComponentBuyPlanTool(registry: ToolRegist
               ? [`${missingStockRecords} component(s) have demand but no active inventory stock record.`]
               : [],
           grain: 'company x component product',
-          source: 'etl.inventory_planning_component_plan',
+          source: 'lh_marts.inventory_planning_component_plan',
           requirement_basis: input.requirement_basis ?? 'actual',
         },
       };

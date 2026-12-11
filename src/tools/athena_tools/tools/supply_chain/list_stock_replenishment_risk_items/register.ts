@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
+import { athenaBigintArray, athenaVarcharArray, runLakehouseQuery } from '../lakehouse';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{
@@ -24,13 +24,11 @@ function sqlStringLiteral(value: string): string {
 }
 
 function sqlVarcharArrayExpr(values: string[]): string {
-  if (values.length === 0) return "CAST([], 'Array(String)')";
-  return `[${values.map(sqlStringLiteral).join(',')}]`;
+  return athenaVarcharArray(values);
 }
 
 function sqlCompanyIdArrayExpr(values: number[]): string {
-  if (values.length === 0) return "CAST([], 'Array(UInt64)')";
-  return `[${values.map((n) => String(Math.trunc(n))).join(',')}]`;
+  return athenaBigintArray(values);
 }
 
 function sqlBooleanLiteral(value: boolean): string {
@@ -292,7 +290,7 @@ export function registerSupplyChainListStockReplenishmentRiskItemsTool(registry:
         });
 
         // Execute query
-        const results = await runClickHouseQuery({ query: renderedSql });
+        const results = await runLakehouseQuery(renderedSql);
 
         if (!results?.rows || results.rows.length === 0) {
           return {

@@ -56,7 +56,7 @@ for (const tool of migratedTools) {
 const bomTools = [
   {
     name: 'list_bom_planning_items',
-    source: 'etl.inventory_planning_bom',
+    source: 'lh_marts.inventory_planning_bom',
     requiredFields: [
       'planning_source',
       'buildable_from_components_units',
@@ -69,7 +69,7 @@ const bomTools = [
   },
   {
     name: 'list_component_buy_plan',
-    source: 'etl.inventory_planning_component_plan',
+    source: 'lh_marts.inventory_planning_component_plan',
     requiredFields: [
       'has_inventory_item',
       'dependent_actual_daily_units',
@@ -87,7 +87,8 @@ for (const tool of bomTools) {
     const register = fs.readFileSync(path.join(supplyChainRoot, tool.name, 'register.ts'), 'utf8');
     const sql = fs.readFileSync(path.join(supplyChainRoot, tool.name, 'query.sql'), 'utf8');
 
-    assert.match(register, /runClickHouseQuery/);
+    assert.match(register, /runLakehouseQuery/);
+    assert.doesNotMatch(register, /runClickHouseQuery/);
     assert.match(sql, new RegExp(tool.source.replaceAll('.', '\\.')));
     for (const field of tool.requiredFields) assert.match(sql, new RegExp(`\\b${field}\\b`));
     assert.doesNotMatch(sql, /lead_time_days\s*\+\s*component/i);

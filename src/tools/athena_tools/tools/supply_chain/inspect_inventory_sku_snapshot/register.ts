@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
+import { athenaBigintArray, runLakehouseStringQuery } from '../lakehouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
@@ -69,30 +69,12 @@ function sqlStringLiteral(value: string): string {
 }
 
 function sqlCompanyIdArrayExpr(values: number[]): string {
-  // ClickHouse: compared against toUInt64(pil.company_id).
-  if (values.length === 0) return "CAST([], 'Array(UInt64)')";
-  return `CAST([${values.map((n) => String(Math.trunc(n))).join(',')}], 'Array(UInt64)')`;
+  return athenaBigintArray(values);
 }
 
-/**
- * ClickHouse returns typed JSON (numbers, nulls). The Athena-backed version of this tool
- * returned every snapshot column as a string (or null), and that is the shape callers rely
- * on, so scalar values are stringified to keep the output contract unchanged.
- */
-function toAthenaShapedRow(row: Record<string, unknown>): Record<string, string | null> {
-  const out: Record<string, string | null> = {};
-  for (const [key, value] of Object.entries(row)) {
-    if (value === null || value === undefined) out[key] = null;
-    else if (typeof value === 'string') out[key] = value;
-    else if (typeof value === 'object') out[key] = JSON.stringify(value);
-    else out[key] = String(value);
-  }
-  return out;
-}
-
+/** Snapshot columns come back as strings (or null), the shape callers of this tool rely on. */
 async function runSnapshotQuery(query: string): Promise<Array<Record<string, string | null>>> {
-  const result = await runClickHouseQuery({ query });
-  return (result.rows ?? []).map(toAthenaShapedRow);
+  return runLakehouseStringQuery(query);
 }
 
 const inputSchema = z.object({
@@ -202,10 +184,10 @@ export function registerSupplyChainInspectInventorySkuSnapshotTool(registry: Too
         // 1) Determine selected snapshot partition for these allowed companies.
         const latestSnapshotQuery = renderSqlTemplate(
           `SELECT pil.year AS year, pil.month AS month, pil.day AS day
-FROM etl.inventory_planning_snapshot AS pil
-WHERE has({{company_ids_array}}, toUInt64(pil.company_id))
+FROM lh_marts.inventory_planning_core AS pil
+WHERE contains({{company_ids_array}}, CAST(pil.company_id AS bigint))
 GROUP BY pil.year, pil.month, pil.day
-ORDER BY toInt32(pil.year) DESC, toInt32(pil.month) DESC, toInt32(pil.day) DESC
+ORDER BY CAST(pil.year AS integer) DESC, CAST(pil.month AS integer) DESC, CAST(pil.day AS integer) DESC
 LIMIT 1`,
           {
             company_ids_array: sqlCompanyIdArrayExpr(allowedCompanyIds),
@@ -227,9 +209,9 @@ LIMIT 1`,
         if (selected_snapshot_partition?.year && selected_snapshot_partition?.month && selected_snapshot_partition?.day) {
           const sampleRowQuery = renderSqlTemplate(
             `SELECT pil.country AS country
-FROM etl.inventory_planning_snapshot AS pil
+FROM lh_marts.inventory_planning_core AS pil
 WHERE
-  has({{company_ids_array}}, toUInt64(pil.company_id))
+  contains({{company_ids_array}}, CAST(pil.company_id AS bigint))
   AND pil.year = {{year_sql}} AND pil.month = {{month_sql}} AND pil.day = {{day_sql}}
 LIMIT 1`,
             {
@@ -255,12 +237,12 @@ LIMIT 1`,
         ) {
           const skuCountriesQuery = renderSqlTemplate(
             `SELECT DISTINCT pil.country AS country
-FROM etl.inventory_planning_snapshot AS pil
+FROM lh_marts.inventory_planning_core AS pil
 WHERE
-  has({{company_ids_array}}, toUInt64(pil.company_id))
+  contains({{company_ids_array}}, CAST(pil.company_id AS bigint))
   AND pil.year = {{year_sql}} AND pil.month = {{month_sql}} AND pil.day = {{day_sql}}
-  AND upper(trimBoth(replaceRegexpAll(coalesce(pil.sku, ''), '[‐‑‒–—−]', '-')))
-      = upper(trimBoth(replaceRegexpAll({{sku_sql}}, '[‐‑‒–—−]', '-')))
+  AND upper(trim(regexp_replace(coalesce(pil.sku, ''), '[‐‑‒–—−]', '-')))
+      = upper(trim(regexp_replace({{sku_sql}}, '[‐‑‒–—−]', '-')))
 LIMIT 50`,
             {
               company_ids_array: sqlCompanyIdArrayExpr(allowedCompanyIds),

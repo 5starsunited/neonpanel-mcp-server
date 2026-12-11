@@ -1,7 +1,7 @@
 -- Tool: supply_chain_inspect_inventory_sku_snapshot
 -- Purpose: return the raw inventory_planning_snapshot row(s) for a specific SKU + marketplace.
--- Source: ClickHouse etl.inventory_planning_snapshot (a view over etl.inventory_planning_core,
--- rebuilt daily at 08:00 UTC). The Athena copy of the snapshot is no longer refreshed.
+-- Source: lakehouse lh_marts.inventory_planning_core (Athena), rebuilt hourly by the lakehouse MERGE
+-- service; it replaces ClickHouse etl.inventory_planning_snapshot (a view over etl.inventory_planning_core).
 -- Notes:
 -- - company_id filtering is REQUIRED for authorization.
 -- - This query always filters to the latest (year,month,day) partition for the permitted company_ids.
@@ -9,10 +9,10 @@
 
 WITH latest_snapshot AS (
   SELECT pil.year AS year, pil.month AS month, pil.day AS day
-  FROM etl.inventory_planning_snapshot AS pil
-  WHERE has({{company_ids_array}}, toUInt64(pil.company_id))
+  FROM lh_marts.inventory_planning_core AS pil
+  WHERE contains({{company_ids_array}}, CAST(pil.company_id AS bigint))
   GROUP BY pil.year, pil.month, pil.day
-  ORDER BY toInt32(pil.year) DESC, toInt32(pil.month) DESC, toInt32(pil.day) DESC
+  ORDER BY CAST(pil.year AS integer) DESC, CAST(pil.month AS integer) DESC, CAST(pil.day AS integer) DESC
   LIMIT 1
 )
 
@@ -26,7 +26,7 @@ SELECT
   -- Standardized aliases for MCP output parsing/beautification
   pil.inventory_id AS item_ref_inventory_id,
   pil.sku AS item_ref_sku,
-  CAST(NULL AS Nullable(String)) AS item_ref_asin,
+  CAST(NULL AS varchar) AS item_ref_asin,
   pil.country_code AS item_ref_marketplace,
   pil.product_name AS item_ref_item_name,
   pil.asin_img_path AS item_ref_item_icon_url,
@@ -35,21 +35,21 @@ SELECT
   pil.month AS snapshot_month,
   pil.day AS snapshot_day
 
-FROM etl.inventory_planning_snapshot AS pil
+FROM lh_marts.inventory_planning_core AS pil
 
 WHERE
-  has({{company_ids_array}}, toUInt64(pil.company_id))
+  contains({{company_ids_array}}, CAST(pil.company_id AS bigint))
 
-  AND (pil.year, pil.month, pil.day) IN (SELECT year, month, day FROM latest_snapshot)
+  AND EXISTS (SELECT 1 FROM latest_snapshot ls WHERE ls.year = pil.year AND ls.month = pil.month AND ls.day = pil.day)
 
   AND (
     NOT {{apply_sku_filter_sql}}
-    OR upper(trimBoth(replaceRegexpAll(coalesce(pil.sku, ''), '[‐‑‒–—−]', '-')))
-       = upper(trimBoth(replaceRegexpAll({{sku_sql}}, '[‐‑‒–—−]', '-')))
+    OR upper(trim(regexp_replace(coalesce(pil.sku, ''), '[‐‑‒–—−]', '-')))
+       = upper(trim(regexp_replace({{sku_sql}}, '[‐‑‒–—−]', '-')))
   )
   AND (
     NOT {{apply_marketplace_filter_sql}}
-    OR upper(trimBoth(coalesce(pil.country_code, ''))) = upper(trimBoth({{marketplace_sql}}))
+    OR upper(trim(coalesce(pil.country_code, ''))) = upper(trim({{marketplace_sql}}))
   )
 
 LIMIT {{limit_top_n}}
