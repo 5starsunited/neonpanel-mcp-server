@@ -6,17 +6,17 @@ import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { applySelectFields } from '../select-fields';
+import { asinClassJoinSql } from '../_clickhouse';
 import {
   asinClassCteSql,
-  asinClassJoinSql,
-  executeBrandAnalyticsQuery,
+  athenaBigintArray,
+  athenaNullableDateExpr,
+  athenaStringLiteral,
+  athenaVarcharArray,
+  executeBrandAnalyticsLakehouseQuery,
   intentTermsFilterClauseSql,
-  sqlNullableDateExpr,
-  sqlStringArrayExpr,
-  sqlStringLiteral,
-  sqlUInt64ArrayExpr,
   termIntentsCteSql,
-} from '../_clickhouse';
+} from '../_lakehouse';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{
@@ -212,8 +212,9 @@ export function registerBrandAnalyticsGetKeywordFunnelMetricsTool(registry: Tool
           company:     { select: 'w.company_id AS company_id',                  group: 'w.company_id' },
           marketplace: { select: 'w.marketplace_country_code AS marketplace',   group: 'w.marketplace_country_code' },
           keyword:     { select: 'w.keyword AS keyword',                        group: 'w.keyword' },
-          week:        { select: 'toStartOfWeek(w.week_start, 0) AS week',      group: 'toStartOfWeek(w.week_start, 0)' },
-          month:       { select: 'toStartOfMonth(w.week_start) AS month',       group: 'toStartOfMonth(w.week_start)' },
+          // Sunday-start weeks (Amazon's SQP week); day_of_week is 1 = Monday .. 7 = Sunday.
+          week:        { select: "date_add('day', -(day_of_week(w.week_start) % 7), w.week_start) AS week", group: "date_add('day', -(day_of_week(w.week_start) % 7), w.week_start)" },
+          month:       { select: "date_trunc('month', w.week_start) AS month",  group: "date_trunc('month', w.week_start)" },
         };
         const selects: string[] = [];
         const groups: string[] = [];
@@ -228,32 +229,32 @@ export function registerBrandAnalyticsGetKeywordFunnelMetricsTool(registry: Tool
         const renderedGrouped = renderSqlTemplate(groupedTemplate, {
           asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
           asin_class_join_sql: asinClassJoinSql('sqp'),
-          term_intents_cte_sql: termIntentsCteSql(allowedCompanyIds),
+          term_intents_cte_sql: await termIntentsCteSql(allowedCompanyIds),
           limit_top_n: Number(limitTopN),
-          start_date_sql: sqlNullableDateExpr(time?.start_date),
-          end_date_sql: sqlNullableDateExpr(time?.end_date),
+          start_date_sql: athenaNullableDateExpr(time?.start_date),
+          end_date_sql: athenaNullableDateExpr(time?.end_date),
           periods_back: Number(periodsBack),
-          company_ids_array: sqlUInt64ArrayExpr(allowedCompanyIds),
-          keywords_array: sqlStringArrayExpr(keywords),
-          intent_terms_filter_sql: intentTermsFilterClauseSql(
+          company_ids_array: athenaBigintArray(allowedCompanyIds),
+          keywords_array: athenaVarcharArray(keywords),
+          intent_terms_filter_sql: await intentTermsFilterClauseSql(
             allowedCompanyIds,
             intentIds,
             'sqp.search_query',
           ),
-          match_type_sql: sqlStringLiteral(matchType),
-          marketplaces_array: sqlStringArrayExpr(marketplaces),
-          asins_array: sqlStringArrayExpr(asins),
-          brands_array: sqlStringArrayExpr(brands),
-          product_families_array: sqlStringArrayExpr(productFamilies),
-          revenue_abcd_class_array: sqlStringArrayExpr(revenueClass),
-          pareto_abc_class_array: sqlStringArrayExpr(paretoClass),
+          match_type_sql: athenaStringLiteral(matchType),
+          marketplaces_array: athenaVarcharArray(marketplaces),
+          asins_array: athenaVarcharArray(asins),
+          brands_array: athenaVarcharArray(brands),
+          product_families_array: athenaVarcharArray(productFamilies),
+          revenue_abcd_class_array: athenaVarcharArray(revenueClass),
+          pareto_abc_class_array: athenaVarcharArray(paretoClass),
           min_search_frequency_rank: Number(minSfr),
           min_impressions: Number(minImpressions),
           group_by_select_clause: selects.join(',\n        '),
           group_by_clause: groups.join(', '),
         });
 
-        const groupedResult = await executeBrandAnalyticsQuery(renderedGrouped);
+        const groupedResult = await executeBrandAnalyticsLakehouseQuery(renderedGrouped);
 
         const aggregations = groupedResult.rows ?? [];
         return {
@@ -268,25 +269,25 @@ export function registerBrandAnalyticsGetKeywordFunnelMetricsTool(registry: Tool
       const rendered = renderSqlTemplate(template, {
         asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
         asin_class_join_sql: asinClassJoinSql('sqp'),
-        term_intents_cte_sql: termIntentsCteSql(allowedCompanyIds),
+        term_intents_cte_sql: await termIntentsCteSql(allowedCompanyIds),
         limit_top_n: Number(limitTopN),
-        start_date_sql: sqlNullableDateExpr(time?.start_date),
-        end_date_sql: sqlNullableDateExpr(time?.end_date),
+        start_date_sql: athenaNullableDateExpr(time?.start_date),
+        end_date_sql: athenaNullableDateExpr(time?.end_date),
         periods_back: Number(periodsBack),
-        company_ids_array: sqlUInt64ArrayExpr(allowedCompanyIds),
-        keywords_array: sqlStringArrayExpr(keywords),
-        intent_terms_filter_sql: intentTermsFilterClauseSql(
+        company_ids_array: athenaBigintArray(allowedCompanyIds),
+        keywords_array: athenaVarcharArray(keywords),
+        intent_terms_filter_sql: await intentTermsFilterClauseSql(
           allowedCompanyIds,
           intentIds,
           'sqp.search_query',
         ),
-        match_type_sql: sqlStringLiteral(matchType),
-        marketplaces_array: sqlStringArrayExpr(marketplaces),
-        asins_array: sqlStringArrayExpr(asins),
-        brands_array: sqlStringArrayExpr(brands),
-        product_families_array: sqlStringArrayExpr(productFamilies),
-        revenue_abcd_class_array: sqlStringArrayExpr(revenueClass),
-        pareto_abc_class_array: sqlStringArrayExpr(paretoClass),
+        match_type_sql: athenaStringLiteral(matchType),
+        marketplaces_array: athenaVarcharArray(marketplaces),
+        asins_array: athenaVarcharArray(asins),
+        brands_array: athenaVarcharArray(brands),
+        product_families_array: athenaVarcharArray(productFamilies),
+        revenue_abcd_class_array: athenaVarcharArray(revenueClass),
+        pareto_abc_class_array: athenaVarcharArray(paretoClass),
         min_search_frequency_rank: Number(minSfr),
         min_impressions: Number(minImpressions),
 
@@ -295,7 +296,7 @@ export function registerBrandAnalyticsGetKeywordFunnelMetricsTool(registry: Tool
         sort_direction: sortDirection.toUpperCase(),
       });
 
-      const result = await executeBrandAnalyticsQuery(rendered);
+      const result = await executeBrandAnalyticsLakehouseQuery(rendered);
 
       // The window columns are constant per result: report them once in meta
       // so callers can see which week the data is "as of" (SQP lags ~2 weeks).
