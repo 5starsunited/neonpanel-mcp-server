@@ -29,11 +29,11 @@ const common = {
 };
 
 const cases: Array<{ tool: string; vars: Record<string, string | number>; table: RegExp }> = [
-  { tool: 'analyze_sales_performance', vars: { ...common }, table: /analytics\.order_details_v2026_current/ },
+  { tool: 'analyze_sales_performance', vars: { ...common }, table: /lh_marts\.order_details_current/ },
   {
     tool: 'list_orders',
     vars: { ...common, order_ids_array: sqlVarcharArrayExpr(["112-1'; DROP"]) },
-    table: /analytics\.order_details_v2026_current/,
+    table: /lh_marts\.order_details_current/,
   },
   {
     tool: 'list_top_products',
@@ -45,7 +45,7 @@ const cases: Array<{ tool: string; vars: Record<string, string | number>; table:
       sort_direction: 'DESC',
       min_orders: 0,
     },
-    table: /analytics\.order_details_v2026_current/,
+    table: /lh_marts\.order_details_current/,
   },
   {
     tool: 'compare_sales_velocity',
@@ -62,29 +62,36 @@ const cases: Array<{ tool: string; vars: Record<string, string | number>; table:
       metric_pivot_columns: 'SUM(CASE WHEN offset_days = 0 THEN units END) AS current_units_sold',
       select_columns: 'current_units_sold',
     },
-    table: /analytics\.order_details_v2026_current/,
+    table: /lh_marts\.order_details_current/,
   },
   {
     tool: 'get_order_details',
     vars: { company_id: 107, order_id_str: sqlStringLiteral('113-7083050-5615467') },
-    table: /analytics\.order_details_v2026\b/,
+    table: /lh_marts\.order_details_current/,
   },
 ];
 
-test('customer_orders queries render against ClickHouse only', () => {
+test('customer_orders queries render against the lakehouse only', () => {
   for (const { tool, vars, table } of cases) {
     const sql = fs.readFileSync(path.join(ordersRoot, tool, 'query.sql'), 'utf8');
-    const rendered = renderSqlTemplate(sql, vars);
+    const rendered = renderSqlTemplate(sql, vars).replace(/--[^\n]*/g, ' ');
     assert.doesNotMatch(rendered, /\{\{.*?\}\}/, `${tool} has an unresolved token`);
-    assert.doesNotMatch(rendered, /iceberg|orders_v2026"|sp_api|AT TIME ZONE|CROSS JOIN UNNEST|DATE_ADD\(/i, `${tool} still uses Athena syntax`);
-    assert.match(rendered, table, `${tool} must read the ClickHouse orders table`);
+    assert.doesNotMatch(
+      rendered,
+      /\b(?:analytics|etl|app|staging)\.\w+|\bFINAL\b|\bSETTINGS\b|\bQUALIFY\b|ASOF|\bifNull\(|\btoDate\(|Array\(String\)|`/,
+      `${tool} still uses ClickHouse tables or syntax`,
+    );
+    assert.match(rendered, table, `${tool} must read the lakehouse orders table`);
+    // An Amazon order can be stored under two companies; the current version must be per company.
+    assert.doesNotMatch(rendered, /order_details_v2026/, `${tool} reads the ClickHouse view that drops shared orders`);
   }
 });
 
-test('no orders tool still talks to Athena', () => {
+test('no orders tool still talks to ClickHouse', () => {
   for (const f of ['_shared.ts', ...cases.map((c) => `${c.tool}/register.ts`)]) {
     const src = fs.readFileSync(path.join(ordersRoot, f), 'utf8');
-    assert.doesNotMatch(src, /runAthenaQuery|config\.athena|sp_api_iceberg/, `${f} still references Athena`);
+    assert.doesNotMatch(src, /runClickHouseQuery|clients\/clickhouse|sp_api_iceberg/, `${f} still references ClickHouse`);
+    if (f !== '_shared.ts') assert.match(src, /runLakehouseQuery\([^)]*,\s*\w+/, `${f} must pass maxRows (the Athena client defaults to 200)`);
   }
 });
 
@@ -95,5 +102,5 @@ test('status and channel inputs are normalised to the stored contract', () => {
     'PENDING_AVAILABILITY',
   ]);
   assert.deepEqual(normalizeFulfillmentChannels(['AMAZON', 'amazon', 'MERCHANT']), ['AFN', 'MFN']);
-  assert.equal(sqlStringLiteral("a'b\\c"), "'a\\'b\\\\c'");
+  assert.equal(sqlStringLiteral("a'b\\c"), "'a''b\\c'");
 });
