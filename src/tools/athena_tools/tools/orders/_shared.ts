@@ -1,5 +1,5 @@
 import { neonPanelRequest } from '../../../../clients/neonpanel-api';
-import { runClickHouseQuery } from '../../../../clients/clickhouse';
+import { runLakehouseQuery } from '../supply_chain/lakehouse';
 
 interface CompaniesWithPermissionResponse {
   companies?: Array<{ company_id?: number; companyId?: number; id?: number } | null>;
@@ -12,7 +12,7 @@ export interface CompanyReportingSettings {
 }
 
 /**
- * Per-company reporting defaults from ClickHouse app.app_companies:
+ * Per-company reporting defaults from lh_aurora.app_companies (the NeonPanel app_companies table):
  * main reporting currency (`currency`) and time zone (`timezone`).
  */
 export async function fetchCompanyReportingSettings(
@@ -21,10 +21,10 @@ export async function fetchCompanyReportingSettings(
   if (companyIds.length === 0) return [];
   const idList = companyIds.map((n) => String(Math.trunc(n))).join(', ');
   const query = `SELECT id AS company_id, currency AS main_currency, timezone AS time_zone
-    FROM app.app_companies
+    FROM lh_aurora.app_companies
     WHERE id IN (${idList})`;
   try {
-    const result = await runClickHouseQuery({ query });
+    const result = await runLakehouseQuery(query, 1000);
     return (result.rows ?? []).map((r: Record<string, unknown>) => ({
       company_id: Number(r.company_id),
       main_currency: (r.main_currency as string) ?? null,
@@ -121,24 +121,34 @@ export async function fetchPermittedCompanyIds(userToken: string): Promise<numbe
 }
 
 export function sqlStringLiteral(value: string): string {
-  return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+  return `'${value.replace(/'/g, "''")}'`;
 }
 
-// ClickHouse literal helpers. Variable names keep the historical `sql*` prefix.
+// Athena literal helpers. Names keep the historical `sql*` prefix. Athena's ARRAY[...] takes at most
+// 254 elements, so longer lists are concatenated from chunks.
+const ARRAY_CHUNK = 250;
+
+function chunkedArray(items: string[], type: string): string {
+  if (items.length === 0) return `CAST(ARRAY[] AS ARRAY(${type}))`;
+  const parts: string[] = [];
+  for (let i = 0; i < items.length; i += ARRAY_CHUNK) {
+    parts.push(`CAST(ARRAY[${items.slice(i, i + ARRAY_CHUNK).join(', ')}] AS ARRAY(${type}))`);
+  }
+  return parts.length === 1 ? parts[0] : `concat(${parts.join(', ')})`;
+}
+
 export function sqlBigintArrayExpr(values: number[]): string {
-  if (values.length === 0) return 'CAST([] AS Array(UInt64))';
-  return `CAST([${values.map((v) => String(Math.trunc(v))).join(', ')}] AS Array(UInt64))`;
+  return chunkedArray(values.map((v) => String(Math.trunc(v))), 'bigint');
 }
 
 export function sqlVarcharArrayExpr(values: string[]): string {
-  if (values.length === 0) return 'CAST([] AS Array(String))';
-  return `CAST([${values.map(sqlStringLiteral).join(', ')}] AS Array(String))`;
+  return chunkedArray(values.map(sqlStringLiteral), 'varchar');
 }
 
 export function sqlDateExpr(value?: string): string {
   const trimmed = value?.trim();
-  if (!trimmed || !/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return 'CAST(NULL AS Nullable(Date))';
-  return `toDate(${sqlStringLiteral(trimmed)})`;
+  if (!trimmed || !/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return 'CAST(NULL AS date)';
+  return `DATE '${trimmed}'`;
 }
 
 /**
