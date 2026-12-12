@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
+import { runLakehouseQuery } from '../../supply_chain/lakehouse';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
@@ -29,7 +29,7 @@ export function registerOrdersGetOrderDetailsTool(registry: ToolRegistry) {
   registry.register({
     name: 'customer_orders_get_amazon_customer_order_details',
     description:
-      'Fetches full details for a single Amazon order from analytics.order_details_v2026_current, including all order items expanded into individual rows.',
+      'Fetches full details for a single Amazon order from lh_marts.order_details_current, including all order items expanded into individual rows.',
     isConsequential: false,
     inputSchema,
     outputSchema: specJson?.outputSchema ?? { type: 'object', additionalProperties: true },
@@ -46,7 +46,7 @@ export function registerOrdersGetOrderDetailsTool(registry: ToolRegistry) {
         order_id_str: sqlStringLiteral(order_id),
       });
 
-      const result = await runClickHouseQuery({ query: rendered });
+      const result = await runLakehouseQuery(rendered, 10000);
 
       return applySelectFields(result.rows ?? [], undefined);
     },

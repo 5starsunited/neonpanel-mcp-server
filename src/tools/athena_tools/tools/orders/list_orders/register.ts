@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
+import { runLakehouseQuery } from '../../supply_chain/lakehouse';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
@@ -53,7 +53,7 @@ export function registerOrdersListOrdersTool(registry: ToolRegistry) {
   registry.register({
     name: 'customer_orders_list_amazon_customer_orders',
     description:
-      'Lists placed orders from analytics.order_details_v2026_current. One row per order with fulfillment status, marketplace, order total, and item count. Supports lookup by order_id.',
+      'Lists placed orders from lh_marts.order_details_current. One row per order with fulfillment status, marketplace, order total, and item count. Supports lookup by order_id.',
     isConsequential: false,
     inputSchema,
     outputSchema: specJson?.outputSchema ?? { type: 'object', additionalProperties: true },
@@ -85,7 +85,7 @@ export function registerOrdersListOrdersTool(registry: ToolRegistry) {
         limit_top_n: Number(limitTopN),
       });
 
-      const result = await runClickHouseQuery({ query: rendered });
+      const result = await runLakehouseQuery(rendered, 10000);
 
       return applySelectFields(result.rows ?? [], undefined);
     },

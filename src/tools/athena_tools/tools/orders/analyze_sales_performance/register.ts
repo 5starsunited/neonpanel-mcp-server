@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
+import { runLakehouseQuery } from '../../supply_chain/lakehouse';
 import { applySelectFields } from '../select-fields';
 import {
   fetchPermittedCompanyIds,
@@ -64,7 +64,7 @@ export function registerOrdersAnalyzeSalesPerformanceTool(registry: ToolRegistry
   registry.register({
     name: 'customer_orders_analyze_amazon_sales_performance',
     description:
-      'Time-series sales performance from placed Amazon orders (analytics.order_details_v2026_current). Revenue, order count, status mix, FBA/FBM split by day/week/month.',
+      'Time-series sales performance from placed Amazon orders (lh_marts.order_details_current). Revenue, order count, status mix, FBA/FBM split by day/week/month.',
     isConsequential: false,
     inputSchema,
     outputSchema: specJson?.outputSchema ?? { type: 'object', additionalProperties: true },
@@ -108,7 +108,7 @@ export function registerOrdersAnalyzeSalesPerformanceTool(registry: ToolRegistry
         limit_top_n: Number(limitTopN),
       });
 
-      const result = await runClickHouseQuery({ query: rendered });
+      const result = await runLakehouseQuery(rendered, 10000);
 
       return applySelectFields(result.rows ?? [], undefined);
     },
