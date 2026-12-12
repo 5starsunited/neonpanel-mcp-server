@@ -1,10 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
+import { runLakehouseQuery } from '../../supply_chain/lakehouse';
 import { applySelectFields } from '../select-fields';
 import {
   fetchPermittedCompanyIds,
@@ -17,12 +17,12 @@ import {
 
 // Maps the group_by dimension to the SQL expression used in the `enriched` CTE.
 const GROUP_DIM_EXPR: Record<string, string> = {
-  inventory_id: 'toString(e.inventory_id)',
+  inventory_id: 'CAST(e.inventory_id AS varchar)',
   sku: 'e.sku',
   asin: 'e.asin',
   product_family: 'e.product_family',
   brand: 'e.brand',
-  company_id: 'toString(e.company_id)',
+  company_id: 'CAST(e.company_id AS varchar)',
 };
 
 const inputSchema = z
@@ -78,7 +78,7 @@ function buildMetricPivotColumns(offsets: number[]): string {
   return cols.join(',\n    ');
 }
 
-/** Builds the final projection: current metrics + each comparison + % deltas vs current. */
+/** Builds the final projection: current metrics + each comparison + % deltas vs current (double math). */
 function buildSelectColumns(offsets: number[]): string {
   const cols: string[] = [
     'current_units_sold',
@@ -93,9 +93,9 @@ function buildSelectColumns(offsets: number[]): string {
       `${p}_sales`,
       `${p}_sales_main`,
       `${p}_avg_price`,
-      `ROUND(100.0 * (current_units_sold - ${p}_units_sold) / NULLIF(${p}_units_sold, 0), 1) AS units_pct_vs_${off}d`,
-      `ROUND(100.0 * (current_sales - ${p}_sales) / NULLIF(${p}_sales, 0), 1) AS sales_pct_vs_${off}d`,
-      `ROUND(100.0 * (current_avg_price - ${p}_avg_price) / NULLIF(${p}_avg_price, 0), 1) AS price_pct_vs_${off}d`,
+      `ROUND(100e0 * (current_units_sold - ${p}_units_sold) / NULLIF(${p}_units_sold, 0), 1) AS units_pct_vs_${off}d`,
+      `ROUND(100e0 * (current_sales - ${p}_sales) / NULLIF(${p}_sales, 0), 1) AS sales_pct_vs_${off}d`,
+      `ROUND(100e0 * (current_avg_price - ${p}_avg_price) / NULLIF(${p}_avg_price, 0), 1) AS price_pct_vs_${off}d`,
     );
   }
   return cols.join(',\n  ');
@@ -172,7 +172,7 @@ export function registerOrdersCompareSalesVelocityTool(registry: ToolRegistry) {
         limit_top_n: Number(limitTopN),
       });
 
-      const result = await runClickHouseQuery({ query: rendered });
+      const result = await runLakehouseQuery(rendered, 10000);
 
       return applySelectFields(result.rows ?? [], undefined);
     },
