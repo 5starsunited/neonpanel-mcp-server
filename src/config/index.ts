@@ -50,6 +50,8 @@ const RawConfigSchema = z.object({
   ATHENA_OUTPUT_LOCATION: z.string().optional(),
   ATHENA_CATALOG: z.string().default('awsdatacatalog'),
   ATHENA_DATABASE: z.string().default('inventory_planning'),
+  ATHENA_LAKEHOUSE_WORKGROUP: z.string().optional(),
+  ATHENA_LAKEHOUSE_DATABASE: z.string().default('lh_marts'),
   ATHENA_TABLE_INVENTORY_PLANNING_SNAPSHOT: z.string().default('inventory_planning_snapshot_iceberg'),
 
   // Financial accounting tables (Athena / Iceberg)
@@ -66,6 +68,14 @@ const RawConfigSchema = z.object({
   ATHENA_TABLE_SALES_FORECAST_WRITES: z.string().default('fc_sales_forecast_iceberg'),
   ATHENA_ASSUME_ROLE_ARN: z.string().optional(),
   ATHENA_ASSUME_ROLE_SESSION_NAME: z.string().default('neonpanel-mcp-athena'),
+
+  // DuckDB reads only prepared Parquet files; it never queries Iceberg tables directly.
+  LAKEHOUSE_PREPARED_S3_ROOT: z.string().optional(),
+  LAKEHOUSE_ASSUME_ROLE_ARN: z.string().optional(),
+  LAKEHOUSE_ASSUME_ROLE_SESSION_NAME: z.string().default('neonpanel-mcp-duckdb'),
+  LAKEHOUSE_DUCKDB_THREADS: z.coerce.number().int().min(1).max(4).default(1),
+  LAKEHOUSE_DUCKDB_MEMORY_LIMIT: z.string().regex(/^\d+(?:MB|GB)$/i).default('512MB'),
+  DUCKDB_EXTENSION_DIRECTORY: z.string().optional(),
 
   // ClickHouse (optional; required only for ClickHouse-backed tools).
   // Credentials live in AWS Secrets Manager (clickhouse/cloud) and are injected as env vars.
@@ -136,6 +146,8 @@ function buildConfig() {
       outputLocation: parsed.ATHENA_OUTPUT_LOCATION,
       catalog: parsed.ATHENA_CATALOG,
       database: parsed.ATHENA_DATABASE,
+      lakehouseWorkgroup: parsed.ATHENA_LAKEHOUSE_WORKGROUP ?? parsed.ATHENA_WORKGROUP,
+      lakehouseDatabase: parsed.ATHENA_LAKEHOUSE_DATABASE,
       tables: {
         inventoryPlanningSnapshot: parsed.ATHENA_TABLE_INVENTORY_PLANNING_SNAPSHOT,
         financialAccountingDatabase: parsed.ATHENA_FINANCIAL_ACCOUNTING_DATABASE,
@@ -148,6 +160,15 @@ function buildConfig() {
       },
       assumeRoleArn: parsed.ATHENA_ASSUME_ROLE_ARN,
       assumeRoleSessionName: parsed.ATHENA_ASSUME_ROLE_SESSION_NAME,
+    },
+    lakehouse: {
+      preparedS3Root: parsed.LAKEHOUSE_PREPARED_S3_ROOT,
+      region: parsed.ATHENA_REGION,
+      assumeRoleArn: parsed.LAKEHOUSE_ASSUME_ROLE_ARN ?? parsed.ATHENA_ASSUME_ROLE_ARN,
+      assumeRoleSessionName: parsed.LAKEHOUSE_ASSUME_ROLE_SESSION_NAME,
+      duckdbThreads: parsed.LAKEHOUSE_DUCKDB_THREADS,
+      duckdbMemoryLimit: parsed.LAKEHOUSE_DUCKDB_MEMORY_LIMIT,
+      duckdbExtensionDirectory: parsed.DUCKDB_EXTENSION_DIRECTORY,
     },
     clickhouse: {
       url: parsed.CLICKHOUSE_URL,

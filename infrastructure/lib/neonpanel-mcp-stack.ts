@@ -95,6 +95,9 @@ export class NeonpanelMcpStack extends cdk.Stack {
           ATHENA_DATABASE: 'inventory_planning',
           // Optional: set these if you use a non-default workgroup or need an explicit results bucket.
           ATHENA_WORKGROUP: 'neonpanel-prod',
+          ATHENA_LAKEHOUSE_WORKGROUP: 'neonpanel-prod',
+          ATHENA_LAKEHOUSE_DATABASE: 'lh_marts',
+          LAKEHOUSE_PREPARED_S3_ROOT: 's3://np-lakehouse-451729026804/prepared/lh_marts',
           // ATHENA_OUTPUT_LOCATION: 's3://your-athena-results-prefix/',
           // Optional: cross-account access (e.g. assume role in aap-prod-administrator account)
           ATHENA_ASSUME_ROLE_ARN: 'arn:aws:iam::451729026804:role/NeonpanelMcpAthenaReadRole',

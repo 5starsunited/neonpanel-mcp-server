@@ -1,0 +1,47 @@
+{
+  "name": "profitability_get_data_coverage",
+  "description": "Check which company-months have Invoice V2 or bills in the Lakehouse, COGS coverage, exclusions, unallocated Ads/storage shares, and the latest model checks. Call before drawing conclusions about missing periods or data completeness.",
+  "isConsequential": false,
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "object",
+        "properties": {
+          "filters": {
+            "type": "object",
+            "properties": {
+              "company_ids": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 1 },
+                "minItems": 1,
+                "maxItems": 100
+              },
+              "months": {
+                "type": "object",
+                "properties": {
+                  "start": { "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])$" },
+                  "end": { "type": "string", "pattern": "^\\d{4}-(0[1-9]|1[0-2])$" }
+                },
+                "required": ["start", "end"],
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "companies": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+      "meta": { "type": "object", "additionalProperties": true }
+    },
+    "required": ["companies", "meta"],
+    "additionalProperties": false
+  }
+}

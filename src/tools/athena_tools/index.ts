@@ -4,6 +4,9 @@ import { registerOrdersCompareSalesVelocityTool } from './tools/orders/compare_s
 import { registerOrdersListTopProductsTool } from './tools/orders/list_top_products/register';
 import { registerOrdersListOrdersTool } from './tools/orders/list_orders/register';
 import { registerOrdersGetOrderDetailsTool } from './tools/orders/get_order_details/register';
+import { registerProfitabilityAnalyzePnlTool } from './tools/profitability/analyze_pnl/register';
+import { registerProfitabilityGetDataCoverageTool } from './tools/profitability/get_data_coverage/register';
+import { registerProfitabilityListProductProfitabilityTool } from './tools/profitability/list_product_profitability/register';
 import { registerSupplyChainInspectInventorySkuSnapshotTool } from './tools/supply_chain/inspect_inventory_sku_snapshot/register';
 import { registerSupplyChainAnalyzeSalesVelocityTool } from './tools/supply_chain/analyze_sales_velocity/register';
 import { registerSupplyChainListProductLogisticsParametersTool } from './tools/supply_chain/list_product_logistics_parameters/register';
@@ -161,5 +164,8 @@ export function registerAthenaTools(registry: ToolRegistry) {
   registerOrdersListTopProductsTool(registry);
   registerOrdersListOrdersTool(registry);
   registerOrdersGetOrderDetailsTool(registry);
+  registerProfitabilityGetDataCoverageTool(registry);
+  registerProfitabilityAnalyzePnlTool(registry);
+  registerProfitabilityListProductProfitabilityTool(registry);
   registerSearchNeonpanelProjectUrl(registry);
 }

@@ -7,8 +7,8 @@ import {
   type GetQueryExecutionCommandOutput,
   type Row,
 } from '@aws-sdk/client-athena';
-import { AssumeRoleCommand, STSClient } from '@aws-sdk/client-sts';
-import type { AwsCredentialIdentity, AwsCredentialIdentityProvider } from '@aws-sdk/types';
+import type { AwsCredentialIdentityProvider } from '@aws-sdk/types';
+import { createAssumeRoleCredentialsProvider } from './aws-credentials';
 import { config } from '../config';
 import { AppError } from '../lib/errors';
 
@@ -181,49 +181,12 @@ export async function runAthenaQuery(options: AthenaQueryOptions): Promise<Athen
 }
 
 function buildCredentialsProvider(region: string): AwsCredentialIdentityProvider | undefined {
-  const roleArn = config.athena.assumeRoleArn;
-  if (!roleArn || roleArn.trim().length === 0) {
-    // Default AWS SDK provider chain (task role, env vars, ~/.aws for local with AWS_PROFILE, etc)
-    return undefined;
-  }
-
-  const sts = new STSClient({ region });
-  let cached: { creds: AwsCredentialIdentity; expiresAt: number } | undefined;
-
-  return async (): Promise<AwsCredentialIdentity> => {
-    const now = Date.now();
-    if (cached && now < cached.expiresAt - 5 * 60_000) {
-      return cached.creds;
-    }
-
-    const assumed = await sts.send(
-      new AssumeRoleCommand({
-        RoleArn: roleArn,
-        RoleSessionName: config.athena.assumeRoleSessionName,
-      }),
-    );
-
-    const c = assumed.Credentials;
-    if (!c?.AccessKeyId || !c?.SecretAccessKey) {
-      throw new AppError('Failed to assume Athena role (missing credentials).', {
-        status: 502,
-        code: 'athena_assume_role_failed',
-        details: { roleArn },
-      });
-    }
-
-    const expiresAt = c.Expiration ? new Date(c.Expiration).getTime() : now + 60 * 60_000;
-    cached = {
-      creds: {
-        accessKeyId: c.AccessKeyId,
-        secretAccessKey: c.SecretAccessKey,
-        sessionToken: c.SessionToken,
-      },
-      expiresAt,
-    };
-
-    return cached.creds;
-  };
+  return createAssumeRoleCredentialsProvider({
+    region,
+    roleArn: config.athena.assumeRoleArn,
+    sessionName: config.athena.assumeRoleSessionName,
+    errorCode: 'athena_assume_role_failed',
+  });
 }
 
 function stripHeaderRow(rows: Row[], columns: Array<{ name: string }>): Row[] {
