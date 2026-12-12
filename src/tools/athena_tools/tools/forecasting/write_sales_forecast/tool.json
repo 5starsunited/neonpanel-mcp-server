@@ -1,6 +1,6 @@
 {
   "name": "forecasting_write_sales_forecast",
-  "description": "Validate and write user/AI-adjusted sales forecast values directly to ClickHouse for downstream planning. Consequential (writes data).\n\nUse cases:\n- Persist manual forecast overrides for specific items and periods\n- Persist AI-recommended adjustments with an explainable reason\n- Store sales history (actuals) for actual-vs-forecast comparison\n\nSafety:\n- Always include company_id and an explicit item selector (inventory_id or sku+marketplace)\n- Always include a reason and an author/source\n- Prefer dry_run=true for validation before writing\n- The full batch is rejected when any item cannot be resolved in the current ClickHouse catalog\n\nWrite behavior:\n- Rows are inserted into analytics.sales_forecast\n- append and replace are retained for API compatibility; both insert a newer version\n- ReplacingMergeTree queries using FINAL select the newest updated_at version for a forecast key\n- No Athena or Iceberg write is performed\n\nAuthor:\n- If author.type=ai, author.name MUST be provided\n\nSales amount:\n- sales_amount is required and should equal units_sold * unit_price\n\nData type:\n- data_type=forecast writes dataset=manual and preserves scenario_uuid\n- data_type=actual forces dataset=actual and scenario_uuid=actual",
+  "description": "Validate and write user/AI-adjusted sales forecast values (manual overrides) for downstream planning through the NeonPanel Forecast API. Consequential (writes data).\n\nUse cases:\n- Persist manual forecast overrides for specific items and periods\n- Persist AI-recommended adjustments with an explainable reason\n\nSafety:\n- Always include company_id and an explicit item selector (inventory_id or sku+marketplace)\n- Always include a reason and an author/source\n- Prefer dry_run=true for validation before writing\n- The full batch is rejected when any item cannot be resolved in the current inventory catalog\n\nWrite behavior:\n- Rows are stored in NeonPanel (Aurora forecasts / forecast_items), the same store as the Data Uploads page: one monthly target forecast per scenario, marketplace and parameter (units_sold, sales_price = sales_amount / units_sold), version \"mcp-<marketplace>\"\n- Writing an existing (scenario, marketplace, sku, period) updates its value; nothing is duplicated, so a failed call can simply be repeated\n- Readers (forecast tools, inventory planning) see the values after their next hourly refresh, as dataset=manual, origin=mcp\n- Author, reason and note are not persisted (the API has no author field)\n\nSales amount:\n- sales_amount is required and should equal units_sold * unit_price\n\nData type:\n- Only data_type=forecast is supported; actuals come from the forecasting pipeline",
   "isConsequential": true,
   "inputSchema": {
     "type": "object",
@@ -12,7 +12,7 @@
       },
       "author": {
         "type": "object",
-        "description": "Who/what is making this change. Only author.name (as author_name) is persisted; type and id are not. If type='ai', name MUST be provided.",
+        "description": "Who/what is making this change. Required for request context; not persisted (the NeonPanel Forecast API stores no author). If type='ai', name MUST be provided.",
         "properties": {
           "type": {
             "type": "string",
@@ -54,16 +54,16 @@
           "replace"
         ],
         "default": "append",
-        "description": "Compatibility mode. Both append and replace insert a newer ClickHouse version; queries using FINAL select the newest updated_at version for the forecast key."
+        "description": "Compatibility mode. Both append and replace upsert: an existing (scenario, marketplace, sku, period) value is updated, a new one is created."
       },
       "idempotency_key": {
         "type": "string",
-        "description": "Accepted for compatibility only; not currently persisted or used to deduplicate writes."
+        "description": "Accepted for compatibility only; writes are idempotent by (scenario, marketplace, sku, period)."
       },
       "debug_sql": {
         "type": "boolean",
         "default": false,
-        "description": "Deprecated compatibility input; ClickHouse validation does not expose rendered SQL."
+        "description": "Deprecated compatibility input; ignored."
       },
       "data_type": {
         "type": "string",
@@ -72,7 +72,7 @@
           "actual"
         ],
         "default": "forecast",
-        "description": "Type of data being written. 'forecast' (default) writes manual forecast adjustments (dataset='manual'). 'actual' writes sales history/actuals data — forces dataset='actual' and scenario_uuid='actual' regardless of per-write scenario_uuid values. Use 'actual' when importing historical sales data."
+        "description": "Only 'forecast' (default) is supported: manual forecast overrides (dataset='manual'). 'actual' is rejected; sales actuals are published by the forecasting pipeline."
       },
       "writes": {
         "type": "array",
