@@ -12,7 +12,7 @@ const instance = await DuckDBInstance.create(':memory:', {
 });
 const connection = await instance.connect();
 try {
-  for (const sql of ['INSTALL httpfs', 'INSTALL aws']) {
+  for (const sql of ['INSTALL httpfs', 'INSTALL aws', 'LOAD httpfs', 'LOAD aws']) {
     const result = await connection.run(sql);
     result.closeSync();
   }

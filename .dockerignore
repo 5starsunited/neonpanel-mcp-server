@@ -16,6 +16,7 @@ keepa-mcp/
 tests/
 scripts/
 !scripts/copy-athena-tool-assets.js
+!scripts/install-duckdb-extensions.mjs
 *.test.ts
 *.test.js
 .DS_Store

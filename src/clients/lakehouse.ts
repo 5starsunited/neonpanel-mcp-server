@@ -38,6 +38,7 @@ const EMPTY_SOURCES: Record<PreparedTable, string> = {
       CAST(NULL AS INTEGER) AS is_profitability,
       CAST(NULL AS DATE) AS transaction_date,
       CAST(NULL AS VARCHAR) AS channel,
+      CAST(NULL AS VARCHAR) AS fulfilment_channel,
       CAST(NULL AS VARCHAR) AS brand,
       CAST(NULL AS VARCHAR) AS product_family,
       CAST(NULL AS VARCHAR) AS sku,
@@ -535,7 +536,7 @@ function buildS3SecretSql(location: S3Location): string {
     : '';
   return `CREATE OR REPLACE SECRET lakehouse_prepared_parquet (
     TYPE s3,
-    PROVIDER credential_chain${roleOptions},
+    PROVIDER credential_chain${roleOptions}, REFRESH auto,
     REGION ${sqlStringLiteral(getAwsRegion())},
     SCOPE ${sqlStringLiteral(`${location.root}/`)}
   )`;
