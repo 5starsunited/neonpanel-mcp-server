@@ -18,10 +18,22 @@ import {
   resolveMonthRange,
 } from '../_shared';
 
+function asinGrouping(first: 'child_asin' | 'parent_asin') {
+  const second = first === 'child_asin' ? 'parent_asin' : 'child_asin';
+  return {
+    value: `CASE WHEN coalesce(f.inventory_id, 0) = 0 THEN '(unallocated)'
+      ELSE coalesce(f.${first}, f.${second}, f.sku, CAST(f.inventory_id AS varchar)) END`,
+    basis: `CASE WHEN coalesce(f.inventory_id, 0) = 0 THEN 'unallocated'
+      WHEN f.${first} IS NOT NULL THEN '${first}'
+      WHEN f.${second} IS NOT NULL THEN '${second}_fallback'
+      WHEN f.sku IS NOT NULL THEN 'sku_fallback' ELSE 'inventory_id_fallback' END`,
+  };
+}
+
 const GROUP_EXPRESSIONS = {
   sku: "CASE WHEN coalesce(f.inventory_id, 0) = 0 THEN '(unallocated)' ELSE concat(CAST(f.inventory_id AS varchar), '|', coalesce(f.sku, ''), '|', coalesce(f.marketplace, '')) END",
-  child_asin: "CASE WHEN coalesce(f.inventory_id, 0) = 0 THEN '(unallocated)' ELSE coalesce(f.child_asin, '(unknown)') END",
-  parent_asin: "CASE WHEN coalesce(f.inventory_id, 0) = 0 THEN '(unallocated)' ELSE coalesce(f.parent_asin, '(unknown)') END",
+  child_asin: asinGrouping('child_asin'),
+  parent_asin: asinGrouping('parent_asin'),
   brand: "CASE WHEN coalesce(f.inventory_id, 0) = 0 THEN '(unallocated)' ELSE coalesce(f.brand, '(unknown)') END",
   product_family: "CASE WHEN coalesce(f.inventory_id, 0) = 0 THEN '(unallocated)' ELSE coalesce(f.product_family, '(unknown)') END",
 } as const;
@@ -47,7 +59,7 @@ const inputSchema = z
     query: z
       .object({
         filters: commonFiltersSchema,
-        group_by: z.enum(['sku', 'child_asin', 'parent_asin', 'brand', 'product_family']).default('sku'),
+        group_by: z.enum(['sku', 'child_asin', 'parent_asin', 'brand', 'product_family']).default('child_asin'),
         sort: z
           .object({
             field: z
@@ -141,6 +153,7 @@ export function buildListProductProfitabilitySql(input: {
           'CASE WHEN coalesce(max(f.inventory_id), 0) = 0 THEN CAST(NULL AS varchar) ELSE max(f.marketplace) END AS marketplace',
         ].join(',\n    ')}`
       : '';
+  const grouping = GROUP_EXPRESSIONS[input.groupBy];
   const sql = renderSqlTemplate(template, {
     profitability_source: profitabilitySource(input),
     snapshot_at: normalizeSnapshotForSql(input.snapshotAt),
@@ -157,7 +170,8 @@ export function buildListProductProfitabilitySql(input: {
       amountView: input.amountView,
       includeUnallocated: input.includeUnallocated,
     }),
-    group_value_expression: GROUP_EXPRESSIONS[input.groupBy],
+    group_value_expression: typeof grouping === 'string' ? grouping : grouping.value,
+    group_basis_expression: typeof grouping === 'string' ? 'NULL' : grouping.basis,
     currency_expression: input.currency === 'usd' ? "'USD'" : "coalesce(f.currency, 'UNKNOWN')",
     key_select_clause: keySelectClause,
     aggregate_expressions: aggregateExpressions.join(',\n    '),
@@ -191,7 +205,7 @@ export function registerProfitabilityListProductProfitabilityTool(registry: Tool
         context.userToken,
         query.filters.company_ids,
       );
-      const coverage = await readProfitabilityCoverage({ companyIds, months });
+      const coverage = await readProfitabilityCoverage({ companyIds, months, includeBreakdown: false });
       const sql = buildListProductProfitabilitySql({
         companyIds,
         months,
@@ -316,6 +330,16 @@ export function normalizeProductRow(
     item.brand = row.brand;
     item.product_family = row.product_family;
     item.marketplace = row.marketplace;
+  } else if (options.groupBy === 'child_asin' || options.groupBy === 'parent_asin') {
+    item.grouping_basis = row.grouping_basis;
+    item.unallocated = row.grouping_basis === 'unallocated';
+    item[options.groupBy] = row.grouping_basis === options.groupBy ? row.group_value : null;
+    if (row.grouping_basis === 'child_asin_fallback') item.child_asin = row.group_value;
+    if (row.grouping_basis === 'parent_asin_fallback') item.parent_asin = row.group_value;
+    if (row.grouping_basis === 'sku_fallback') item.sku = row.group_value;
+    if (row.grouping_basis === 'inventory_id_fallback') {
+      item.inventory_id = parseLakehouseNumber(row.group_value, 'inventory_id');
+    }
   } else {
     item[options.groupBy] = row.group_value === '(unallocated)' ? null : row.group_value;
   }
@@ -337,7 +361,7 @@ export function normalizeProductRow(
     }
   }
 
-  if (row.group_value === '(unallocated)') item.unallocated = true;
+  if (!row.grouping_basis && row.group_value === '(unallocated)') item.unallocated = true;
   return item;
 }
 

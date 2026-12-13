@@ -1,6 +1,6 @@
 {
   "name": "profitability_get_data_coverage",
-  "description": "Check company-month Invoice V2 and bill availability, COGS coverage, exclusions and model checks before interpreting missing data. Unallocated shares cover only Ads and storage, using absolute Allocated amounts tagged allocation_method=unallocated. They are not the P&L or product '(unallocated)' total, which includes all rows with null/zero inventory_id, including operating expenses, revenue and units. Use the P&L tool with include_unallocated=true for company totals.",
+  "description": "Check invoices, bills, COGS coverage and model checks. Company/month allocation_breakdown, Ads and FBA storage use Allocated P&L (USD except units): total = allocated (linked to inventory) + unallocated (null/zero inventory_id), net of credits. Shares use total; null if zero. 3PL is separate. net_income.unallocated is the profit impact of including unlinked rows. amazon_fees includes its components. storage_reconciliation: Original uses posting month; Allocated shifts regular and long-term storage back one month. Late bills can change totals. Investigate nonzero unexplained_difference_usd. method_unallocated_ads_usd is an absolute fee diagnostic.",
   "isConsequential": false,
   "inputSchema": {
     "type": "object",

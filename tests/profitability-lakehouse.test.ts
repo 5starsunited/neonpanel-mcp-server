@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { DuckDBInstance } from '@duckdb/node-api';
+import { ToolRegistry } from '../src/tools/types';
+import { allocationBreakdown, registerProfitabilityGetDataCoverageTool } from '../src/tools/athena_tools/tools/profitability/get_data_coverage/register';
 import {
   assertExpectedSnapshotAt,
   buildPreparedCompanyPrefix,
@@ -20,16 +22,36 @@ import {
 import {
   buildAnalyzePnlSql,
   normalizePnlRow,
+  registerProfitabilityAnalyzePnlTool,
 } from '../src/tools/athena_tools/tools/profitability/analyze_pnl/register';
 import {
   buildListProductProfitabilitySql,
   normalizeProductRow,
+  registerProfitabilityListProductProfitabilityTool,
 } from '../src/tools/athena_tools/tools/profitability/list_product_profitability/register';
 
 const profitabilityRoot = path.join(
   process.cwd(),
   'src/tools/athena_tools/tools/profitability',
 );
+
+test('tools/list preserves profitability mode and exclusion guidance in client descriptions', () => {
+  const registry = new ToolRegistry();
+  registerProfitabilityAnalyzePnlTool(registry);
+  registerProfitabilityListProductProfitabilityTool(registry);
+  registerProfitabilityGetDataCoverageTool(registry);
+  const tools = registry.list();
+  assert.equal(tools.length, 3);
+  for (const tool of tools) {
+    assert.doesNotMatch(tool.description, /…$/);
+    if (tool.name === 'profitability_get_data_coverage') {
+      assert.match(tool.description, /allocation_breakdown.*net_income\.unallocated/);
+      continue;
+    }
+    assert.match(tool.description, /Original.*Allocated.*Fully Loaded/);
+    assert.match(tool.description, /include_unallocated.*inventory_id.*partial margin/);
+  }
+});
 
 test('Original without unallocated rows warns against reporting company margin', () => {
   const filters = commonFiltersSchema.parse({
@@ -300,11 +322,45 @@ test('DuckDB executes the coverage SQL and preserves the company/month grid', as
         snapshot_at TIMESTAMP, company_id BIGINT, amount_view VARCHAR, is_profitability INTEGER,
         transaction_date DATE, document_type VARCHAR, document_id VARCHAR, inventory_id BIGINT,
         net_revenue DOUBLE, cogs DOUBLE, channel VARCHAR, fee_type VARCHAR, main_amount DOUBLE,
-        allocation_method VARCHAR
+        allocation_method VARCHAR, amazon_ads DOUBLE
       )`,
       `INSERT INTO lh_marts.amazon_profitability VALUES
         (TIMESTAMP '2026-12-12 18:04:19.679000', 106, 'Original', 1, DATE '2026-11-15',
-         'Invoice V2', '4928', 42, 100, 50, 'Amazon', NULL, 0, NULL)`,
+         'Invoice V2', '4928', 42, 100, 50, 'Amazon', NULL, 0, NULL, 0)`,
+      `INSERT INTO lh_marts.amazon_profitability
+        SELECT TIMESTAMP '2026-12-12 18:04:19.679000', 106, 'Allocated', 1, DATE '2026-11-15',
+          'Bill', '1', id, 0, 0, 'Amazon', fee, -ads, method, ads
+        FROM (VALUES
+          (42, 'advertising', 'report_weighted', 80),
+          (NULL, 'advertising', 'unallocated', 15),
+          (0, 'other', 'not_applicable', 8),
+          (NULL, 'advertising', 'unallocated', -3)
+        ) t(id, fee, method, ads)`,
+      ...['net_sold_units', 'amazon_fees', 'amazon_referral_fees', 'fba_fulfilment_fees',
+        'amazon_other_fees', 'fba_storage_fee', 'three_pl_storage_fee', 'forwarding_services',
+        'operating_expenses_other', 'other_expenses', 'net_income'].map(
+        column => `ALTER TABLE lh_marts.amazon_profitability ADD COLUMN ${column} DOUBLE`,
+      ),
+      `UPDATE lh_marts.amazon_profitability SET net_income = -amazon_ads`,
+      `INSERT INTO lh_marts.amazon_profitability
+        SELECT TIMESTAMP '2026-12-12 18:04:19.679000', 106, basis, 1, CAST(dt AS DATE),
+          'Invoice V2', '4928', IF(kind = 'other', 0, 42), 0, 0, 'Amazon', kind, -fee, NULL, 0,
+          0, 0, 0, 0, 0, fee, 0, 0, 0, 0, 0
+        FROM (VALUES
+          ('Original', '2026-11-02', 'storage', 100),
+          ('Original', '2026-11-03', 'long_term_storage', 5),
+          ('Original', '2026-11-04', 'other', 2),
+          ('Original', '2026-12-02', 'storage', 80),
+          ('Original', '2026-12-03', 'other', 99),
+          ('Allocated', '2026-11-30', 'storage', 79),
+          ('Allocated', '2026-11-04', 'other', 2)
+        ) t(basis, dt, kind, fee)`,
+      `INSERT INTO lh_marts.amazon_profitability
+        (snapshot_at, company_id, amount_view, is_profitability, transaction_date, inventory_id,
+         net_revenue, net_sold_units, operating_expenses_other, net_income)
+        VALUES
+          (TIMESTAMP '2026-12-12 18:04:19.679000', 106, 'Allocated', 1, DATE '2026-11-01', 42, 200, 5, 0, 200),
+          (TIMESTAMP '2026-12-12 18:04:19.679000', 106, 'Allocated', 1, DATE '2026-11-02', NULL, 10, 1, 40, -30)`,
       'CREATE TABLE lh_marts.amazon_profitability_exceptions (company_id BIGINT, issue_date VARCHAR)',
       `CREATE TABLE lh_marts.amazon_profitability_checks (
         snapshot_at TIMESTAMP, violations BIGINT
@@ -327,6 +383,31 @@ test('DuckDB executes the coverage SQL and preserves the company/month grid', as
       assert.equal(rows[1]?.row_type, 'month');
       assert.equal(rows[1]?.month, '2026-11');
       assert.equal(rows[1]?.coverage_status, 'invoice_present');
+      for (const row of rows) {
+        assert.equal(row.total_ads_usd, 100);
+        assert.equal(row.allocated_ads_usd, 80);
+        assert.equal(row.unallocated_ads_usd, 20);
+        assert.equal(row.unallocated_ads_share, 0.2);
+        assert.equal(row.method_unallocated_ads_usd, 18);
+        assert.equal(row.total_storage_usd, 81);
+        assert.equal(row.allocated_storage_usd, 79);
+        assert.equal(row.unallocated_storage_usd, 2);
+        assert.equal(row.unallocated_storage_share, 2 / 81);
+        assert.equal(Number(row.posted_storage_usd), 107);
+        assert.equal(Number(row.shifted_to_previous_month_usd), 105);
+        assert.equal(Number(row.received_from_next_month_usd), 80);
+        assert.equal(Number(row.service_month_storage_usd), 81);
+        assert.equal(Number(row.timing_difference_usd), -26);
+        assert.equal(Number(row.unexplained_difference_usd), -1);
+        const breakdown = allocationBreakdown(row);
+        assert.equal(breakdown.net_revenue.unallocated, 10);
+        assert.equal(breakdown.net_sold_units.unallocated, 1);
+        assert.equal(breakdown.operating_expenses_other.unallocated, 40);
+        assert.equal(breakdown.net_income.unallocated, -50);
+        assert.equal(breakdown.net_income.allocated, 120);
+        assert.equal(breakdown.other_expenses.unallocated_share, null);
+        assert.equal('cogs' in breakdown, false);
+      }
     } finally {
       result.closeSync();
     }
@@ -521,6 +602,39 @@ test('P&L and product ranking SQL execute on DuckDB', async () => {
     assert.equal(sku.net_income, 265);
     const [native] = await read(buildAnalyzePnlSql({ ...filtered, currency: 'native' }));
     assert.equal(native.net_income, 255);
+
+    const variants = await connection.run(`INSERT INTO lh_marts.amazon_profitability
+      (snapshot_at, company_id, amount_view, is_profitability, transaction_date, inventory_id,
+       sku, child_asin, parent_asin, net_revenue)
+      SELECT TIMESTAMP '2026-12-12 18:04:19.679000', 108, 'Allocated', 1, DATE '2026-11-01',
+        id, sku, child, parent, revenue
+      FROM (VALUES
+        (1, 'A', 'C1', 'P', 10), (2, 'B', 'C2', 'P', 20),
+        (3, 'C', 'C3', 'undefined', 30), (4, 'D', ' ', 'P4', 40),
+        (5, 'C1', NULL, '', 50), (6, NULL, 'UNDEFINED', NULL, 60),
+        (0, 'Z', 'C1', 'P', 70)
+      ) t(id, sku, child, parent, revenue)`);
+    variants.closeSync();
+    for (const groupBy of ['child_asin', 'parent_asin'] as const) {
+      const rows = await read(buildListProductProfitabilitySql({
+        ...loaded, companyIds: [108], amountView: 'Allocated', groupBy, sortField: 'net_revenue',
+        sortDirection: 'desc', minUnitsForPerUnit: 1, snapshotAt: '2026-12-12 18:04:19.679000',
+      }));
+      const groups = rows.map(row => normalizeProductRow(row, {
+        groupBy, currency: 'usd', measureBasis: 'total', minUnitsForPerUnit: 1,
+      }));
+      assert.equal(groups[0].unallocated, true);
+      assert.equal(groups[1].inventory_id, 6);
+      assert.equal(groups[2].sku, 'C1');
+      assert.equal(groups[2][groupBy], null);
+      assert.equal(groups.length, groupBy === 'child_asin' ? 7 : 6);
+      assert.equal(groups.find(g => g.group_value === 'P4')?.parent_asin, 'P4');
+      assert.equal(groups.find(g => g.group_value === 'C3')?.child_asin, 'C3');
+      if (groupBy === 'parent_asin') {
+        assert.equal(groups.find(g => g.parent_asin === 'P')?.net_revenue, 30);
+        assert.equal(groups.find(g => g.child_asin === 'C3')?.parent_asin, null);
+      }
+    }
   } finally {
     connection.disconnectSync();
     instance.closeSync();

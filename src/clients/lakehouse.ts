@@ -10,6 +10,7 @@ export type LakehouseQueryOptions = {
   query: string;
   companyIds: number[];
   months: LakehouseMonthRange;
+  includeNextPostingMonth?: boolean;
   expectedSnapshotAt?: string;
   maxWaitMs?: number;
   maxRows?: number;
@@ -119,6 +120,7 @@ export async function runLakehouseQuery(
     companyIds,
     months,
     options.query,
+    options.includeNextPostingMonth,
   );
   const query = rewriteSources(options.query, sources);
   const instance = await getDuckDBInstance(location);
@@ -251,6 +253,7 @@ async function resolveSources(
   companyIds: number[],
   months: string[],
   query: string,
+  includeNextPostingMonth = false,
 ): Promise<Record<PreparedTable, string>> {
   const references = {
     amazon_profitability: /\blh_marts\.amazon_profitability\b/.test(query),
@@ -260,12 +263,15 @@ async function resolveSources(
   const sources = { ...EMPTY_SOURCES };
 
   if (references.amazon_profitability) {
+    // Storage is billed in arrears. Only the facts need one extra partition.
+    const [year, month] = months[months.length - 1].split('-').map(Number);
+    const nextMonth = month === 12 ? `${year + 1}-01` : `${year}-${String(month + 1).padStart(2, '0')}`;
     const files = await listCompanyMonthFiles(
       location,
       snapshot.snapshotId,
       'amazon_profitability',
       companyIds,
-      months,
+      includeNextPostingMonth ? [...months, nextMonth] : months,
     );
     sources.amazon_profitability = parquetSource(files, EMPTY_SOURCES.amazon_profitability);
   }

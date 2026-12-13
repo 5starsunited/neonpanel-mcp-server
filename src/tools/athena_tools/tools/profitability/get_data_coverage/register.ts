@@ -43,12 +43,42 @@ type CoverageRequest = {
   companyIds: number[];
   months: MonthRange;
   snapshotAt?: string;
+  includeBreakdown?: boolean;
 };
+
+export function allocationBreakdown(row: Record<string, unknown>) {
+  const measures = {
+    net_revenue: 'net_revenue',
+    net_sold_units: 'net_sold_units',
+    amazon_ads: 'ads_usd',
+    amazon_fees: 'amazon_fees',
+    referral_fees: 'amazon_referral_fees',
+    fba_fulfilment_fees: 'fba_fulfilment_fees',
+    other_amazon_fees: 'amazon_other_fees',
+    fba_storage_fees: 'fba_storage_fee',
+    three_pl_storage_fees: 'three_pl_storage_fee',
+    forwarding: 'forwarding_services',
+    operating_expenses_other: 'operating_expenses_other',
+    other_expenses: 'other_expenses',
+    net_income: 'net_income',
+  };
+  return Object.fromEntries(Object.entries(measures).map(([name, column]) => {
+    const total = parseLakehouseNumber(row[`total_${column}`], `total_${column}`);
+    const unallocated = parseLakehouseNumber(row[`unallocated_${column}`], `unallocated_${column}`);
+    return [name, {
+      total,
+      allocated: total - unallocated,
+      unallocated,
+      unallocated_share: total === 0 ? null : unallocated / total,
+    }];
+  }));
+}
 
 export async function readProfitabilityCoverage({
   companyIds,
   months,
   snapshotAt,
+  includeBreakdown = true,
 }: CoverageRequest) {
   if (companyIds.length > 100) {
     throw new AppError('Specify at most 100 companies for a coverage request.', {
@@ -72,6 +102,7 @@ export async function readProfitabilityCoverage({
     query,
     companyIds,
     months,
+    includeNextPostingMonth: includeBreakdown,
     expectedSnapshotAt: snapshotAt,
     maxRows: companyIds.length * monthCount(months) + companyIds.length + 1,
     maxWaitMs: 120_000,
@@ -117,6 +148,24 @@ export async function readProfitabilityCoverage({
       companies.set(companyId, company);
     }
 
+    const allocation = {
+      ...(includeBreakdown ? {
+        allocation_breakdown: allocationBreakdown(row),
+        storage_reconciliation: Object.fromEntries([
+          'posted_storage_usd', 'shifted_to_previous_month_usd', 'received_from_next_month_usd',
+          'service_month_storage_usd', 'timing_difference_usd', 'unexplained_difference_usd',
+        ].map(field => [field, parseLakehouseNumber(row[field], field)])),
+      } : {}),
+      allocated_ads_usd: parseLakehouseNumber(row.allocated_ads_usd, 'allocated_ads_usd'),
+      method_unallocated_ads_usd: parseLakehouseNumber(row.method_unallocated_ads_usd, 'method_unallocated_ads_usd'),
+      total_ads_usd: parseLakehouseNumber(row.total_ads_usd, 'total_ads_usd'),
+      unallocated_ads_usd: parseLakehouseNumber(row.unallocated_ads_usd, 'unallocated_ads_usd'),
+      unallocated_ads_share: nullableNumber(row.unallocated_ads_share, 'unallocated_ads_share'),
+      total_storage_usd: parseLakehouseNumber(row.total_storage_usd, 'total_storage_usd'),
+      allocated_storage_usd: parseLakehouseNumber(row.allocated_storage_usd, 'allocated_storage_usd'),
+      unallocated_storage_usd: parseLakehouseNumber(row.unallocated_storage_usd, 'unallocated_storage_usd'),
+      unallocated_storage_share: nullableNumber(row.unallocated_storage_share, 'unallocated_storage_share'),
+    };
     if (row.row_type === 'company') {
       const channels = parseChannelMap(row.channels_json);
       Object.assign(company, {
@@ -127,15 +176,7 @@ export async function readProfitabilityCoverage({
         cogs_coverage_pct: nullableNumber(row.cogs_coverage_pct, 'cogs_coverage_pct'),
         exceptions_count: parseLakehouseNumber(row.exceptions_count, 'exceptions_count'),
         channels,
-        allocated_ads_usd: parseLakehouseNumber(row.allocated_ads_usd, 'allocated_ads_usd'),
-        unallocated_ads_usd: parseLakehouseNumber(row.unallocated_ads_usd, 'unallocated_ads_usd'),
-        unallocated_ads_share: nullableNumber(row.unallocated_ads_share, 'unallocated_ads_share'),
-        allocated_storage_usd: parseLakehouseNumber(row.allocated_storage_usd, 'allocated_storage_usd'),
-        unallocated_storage_usd: parseLakehouseNumber(row.unallocated_storage_usd, 'unallocated_storage_usd'),
-        unallocated_storage_share: nullableNumber(
-          row.unallocated_storage_share,
-          'unallocated_storage_share',
-        ),
+        ...allocation,
       });
       continue;
     }
@@ -148,24 +189,7 @@ export async function readProfitabilityCoverage({
         bills_count: parseLakehouseNumber(row.bill_count, 'bill_count'),
         cogs_coverage_pct: nullableNumber(row.cogs_coverage_pct, 'cogs_coverage_pct'),
         exceptions_count: parseLakehouseNumber(row.exceptions_count, 'exceptions_count'),
-        allocated_ads_usd: parseLakehouseNumber(row.allocated_ads_usd, 'allocated_ads_usd'),
-        unallocated_ads_usd: parseLakehouseNumber(row.unallocated_ads_usd, 'unallocated_ads_usd'),
-        unallocated_ads_share: nullableNumber(
-          row.unallocated_ads_share,
-          'unallocated_ads_share',
-        ),
-        allocated_storage_usd: parseLakehouseNumber(
-          row.allocated_storage_usd,
-          'allocated_storage_usd',
-        ),
-        unallocated_storage_usd: parseLakehouseNumber(
-          row.unallocated_storage_usd,
-          'unallocated_storage_usd',
-        ),
-        unallocated_storage_share: nullableNumber(
-          row.unallocated_storage_share,
-          'unallocated_storage_share',
-        ),
+        ...allocation,
       });
     }
   }
@@ -185,9 +209,9 @@ export async function readProfitabilityCoverage({
   const companiesWithInvoices = companyResults.filter(
     (company) => Number(company.invoice_count ?? 0) > 0,
   ).length;
-  const totalAds = sumNumberProperty(companyResults, 'allocated_ads_usd');
+  const totalAds = sumNumberProperty(companyResults, 'total_ads_usd');
   const unallocatedAds = sumNumberProperty(companyResults, 'unallocated_ads_usd');
-  const totalStorage = sumNumberProperty(companyResults, 'allocated_storage_usd');
+  const totalStorage = sumNumberProperty(companyResults, 'total_storage_usd');
   const unallocatedStorage = sumNumberProperty(companyResults, 'unallocated_storage_usd');
   const checkCount = parseLakehouseNumber(rows[0]?.check_count, 'check_count');
   const checkViolations = parseLakehouseNumber(rows[0]?.check_violations, 'check_violations');
@@ -196,6 +220,7 @@ export async function readProfitabilityCoverage({
     companies: companyResults,
     meta: {
       snapshot_at: actualSnapshot,
+      ...(includeBreakdown ? { allocation_basis: { amount_view: 'Allocated', currency: 'USD' } } : {}),
       data_through: rows[0]?.data_through ?? null,
       coverage_status:
         companiesWithInvoices === 0

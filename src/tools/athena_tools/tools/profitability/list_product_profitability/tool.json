@@ -1,6 +1,6 @@
 {
   "name": "profitability_list_product_profitability",
-  "description": "Rank products by profitability, total or per unit. Explain the basis. Original shows amounts as booked, without redistribution. Allocated (default) spreads eligible Ads/storage by reports and promotions by discounts or sales; storage may shift to its service month. For SKU profit after overhead use Fully Loaded: Allocated plus unlinked, zero-unit operating_expenses_other (including last-mile) spread by positive product sales across all channels per company/month before filters, pooled in USD or separately per native currency. Open months can change. No sales leaves overhead unallocated; Ads/storage residuals stay unchanged. Show operating_expenses_other when explaining net income. include_unallocated=true keeps null/zero inventory_id in '(unallocated)', distinct from missing ASIN labels; filters or ranking limits can hide it. False drops their revenue, units and expenses; Original may lose all Ads/storage. Warn that this is partial margin, not company margin.",
+  "description": "Rank products by total or per-unit profit. Default Child ASIN; Parent reverses priority. Missing ASINs fall back to SKU then inventory ID (see grouping_basis). Explain amount_view: Original keeps postings as booked. Allocated (default) spreads Ads/storage by reports and promotions by discounts or sales; storage may shift to service month. Fully Loaded adds unlinked zero-unit operating overhead by positive sales per company/month before filters (USD or per native currency). include_unallocated=true keeps null/zero inventory_id in '(unallocated)'. False drops revenue, units and costs, possibly all Ads/storage in Original. Warn: partial margin, not company margin.",
   "isConsequential": false,
   "inputSchema": {
     "type": "object",
@@ -43,7 +43,8 @@
           "group_by": {
             "type": "string",
             "enum": ["sku", "child_asin", "parent_asin", "brand", "product_family"],
-            "default": "sku"
+            "default": "child_asin",
+            "description": "Child ASIN → Parent ASIN → SKU → Inventory ID. For parent_asin, try Parent before Child. Missing inventory stays unallocated."
           },
           "sort": {
             "type": "object",
