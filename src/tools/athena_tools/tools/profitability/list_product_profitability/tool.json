@@ -1,6 +1,6 @@
 {
   "name": "profitability_list_product_profitability",
-  "description": "Rank products by Lakehouse profitability for authorized companies and a calendar-month range. Includes unallocated costs as a separate group, reports direct COGS gaps, and supports total, per-unit, or both measures.",
+  "description": "Rank products by profitability, total or per unit. Explain the basis. Original shows amounts as booked, without redistribution. Allocated (default) spreads eligible Ads/storage by reports and promotions by discounts or sales; storage may shift to its service month. For SKU profit after overhead use Fully Loaded: Allocated plus unlinked, zero-unit operating_expenses_other (including last-mile) spread by positive product sales across all channels per company/month before filters, pooled in USD or separately per native currency. Open months can change. No sales leaves overhead unallocated; Ads/storage residuals stay unchanged. Show operating_expenses_other when explaining net income. include_unallocated=true keeps null/zero inventory_id in '(unallocated)', distinct from missing ASIN labels; filters or ranking limits can hide it. False drops their revenue, units and expenses; Original may lose all Ads/storage. Warn that this is partial margin, not company margin.",
   "isConsequential": false,
   "inputSchema": {
     "type": "object",
@@ -34,8 +34,8 @@
               "child_asins": { "type": "array", "items": { "type": "string" } },
               "parent_asins": { "type": "array", "items": { "type": "string" } },
               "currency": { "type": "string", "enum": ["usd", "native"], "default": "usd" },
-              "amount_view": { "type": "string", "enum": ["Allocated", "Original"], "default": "Allocated" },
-              "include_unallocated": { "type": "boolean", "default": true }
+              "amount_view": { "type": "string", "enum": ["Allocated", "Original", "Fully Loaded"], "default": "Allocated", "description": "Original: as booked. Allocated: report-based allocations. Fully Loaded: Allocated plus monthly sales-weighted operating overhead." },
+              "include_unallocated": { "type": "boolean", "default": true, "description": "Keep rows with null or zero inventory_id. False excludes their revenue, units and costs, not just Ads/storage." }
             },
             "required": ["company_ids"],
             "additionalProperties": false

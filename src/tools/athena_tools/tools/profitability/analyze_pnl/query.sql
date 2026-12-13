@@ -38,7 +38,7 @@ filtered AS (
     f.refunded_units,
     f.ppc_sales,
     f.organic_sales
-  FROM lh_marts.amazon_profitability AS f
+  FROM {{profitability_source}} AS f
   CROSS JOIN latest_snapshot AS latest
   WHERE f.snapshot_at = latest.snapshot_at
     AND {{where_clause}}

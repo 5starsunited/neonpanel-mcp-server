@@ -29,8 +29,10 @@ export const commonFiltersSchema = z
     child_asins: z.array(z.string().trim().min(1)).max(100).optional(),
     parent_asins: z.array(z.string().trim().min(1)).max(100).optional(),
     currency: z.enum(['usd', 'native']).default('usd'),
-    amount_view: z.enum(['Allocated', 'Original']).default('Allocated'),
-    include_unallocated: z.boolean().default(true),
+    amount_view: z.enum(['Allocated', 'Original', 'Fully Loaded']).default('Allocated')
+      .describe('Original: as booked. Allocated: report-based allocations. Fully Loaded: Allocated plus monthly sales-weighted operating overhead.'),
+    include_unallocated: z.boolean().default(true)
+      .describe('Keep rows with null or zero inventory_id. False excludes their revenue, units and costs, not just Ads/storage.'),
   })
   .strict();
 
@@ -126,7 +128,7 @@ export function sqlNumberList(values: number[]): string {
   return values.map((value) => String(Math.trunc(value))).join(', ');
 }
 
-export function buildReportFilters(input: {
+type ReportFilters = {
   companyIds: number[];
   months: MonthRange;
   channels?: string[];
@@ -136,13 +138,15 @@ export function buildReportFilters(input: {
   skus?: string[];
   childAsins?: string[];
   parentAsins?: string[];
-  amountView: 'Allocated' | 'Original';
+  amountView: z.infer<typeof commonFiltersSchema>['amount_view'];
   includeUnallocated: boolean;
-}): string {
+};
+
+export function buildReportFilters(input: ReportFilters): string {
   const endExclusive = nextMonth(input.months.end);
   const conditions = [
     'f.is_profitability = 1',
-    `f.amount_view = ${sqlStringLiteral(input.amountView)}`,
+    `f.amount_view = ${sqlStringLiteral(input.amountView === 'Fully Loaded' ? 'Allocated' : input.amountView)}`,
     `f.company_id IN (${sqlNumberList(input.companyIds)})`,
     `f.transaction_date >= DATE '${input.months.start}-01'`,
     `f.transaction_date < DATE '${endExclusive}-01'`,
@@ -180,6 +184,54 @@ export function buildReportFilters(input: {
   }
 
   return conditions.join('\n    AND ');
+}
+
+export function profitabilitySource(input: ReportFilters & { currency: 'usd' | 'native' }): string {
+  if (input.amountView !== 'Fully Loaded') return 'lh_marts.amazon_profitability';
+  const scope = buildReportFilters({
+    companyIds: input.companyIds, months: input.months, amountView: 'Allocated', includeUnallocated: true,
+  });
+  const native = input.currency === 'native';
+  // Pool in reporting currency, then translate each delta back to the USD serving columns.
+  const rate = native ? 'nullif(CAST(currency_rate AS DOUBLE), 0)' : '1e0';
+  return `(
+    WITH basis AS (
+      SELECT f.*, ${rate} AS fx,
+        CASE WHEN coalesce(inventory_id, 0) <> 0 AND sales_product > 0 AND fx IS NOT NULL
+          THEN sales_product / fx ELSE 0e0 END AS weight_sales,
+        CASE WHEN coalesce(inventory_id, 0) = 0 AND coalesce(net_sold_units, 0) = 0
+          AND coalesce(sold_units, 0) = 0 AND coalesce(refunded_units, 0) = 0 AND fx IS NOT NULL
+          THEN coalesce(operating_expenses_other, 0) ELSE 0e0 END AS overhead_usd
+      FROM lh_marts.amazon_profitability AS f
+      WHERE ${scope}
+    ), pools AS (
+      SELECT *, sum(weight_sales) OVER pool AS total_sales,
+        sum(overhead_usd / fx) OVER pool AS total_overhead
+      FROM basis
+      WINDOW pool AS (PARTITION BY snapshot_at, company_id, date_trunc('month', transaction_date)${native ? ', currency' : ''})
+    ), adjustments AS (
+      SELECT *, CASE WHEN total_sales > 0 AND fx IS NOT NULL
+        THEN total_overhead * (weight_sales / total_sales) * fx - overhead_usd
+        ELSE 0e0 END AS delta
+      FROM pools
+    )
+    SELECT * REPLACE (
+      coalesce(operating_expenses_other, 0) + delta AS operating_expenses_other,
+      coalesce(net_income, 0) - delta AS net_income,
+      coalesce(margin_before_ads, 0) - delta AS margin_before_ads
+    ) FROM adjustments
+  )`;
+}
+
+export function allocationMetadata(filters: z.infer<typeof commonFiltersSchema>) {
+  return {
+    include_unallocated: filters.include_unallocated,
+    ...(!filters.include_unallocated ? {
+      allocation_warning: (filters.amount_view === 'Original'
+        ? 'Original excludes unlinked bills here, potentially all Ads and storage. '
+        : '') + 'Rows without inventory IDs are excluded, including revenue, units and expenses. Margin may be overstated; do not present as company profitability.',
+    } : {}),
+  };
 }
 
 export function parseLakehouseNumber(value: unknown, fieldName: string): number {
