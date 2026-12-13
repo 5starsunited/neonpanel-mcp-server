@@ -3,9 +3,9 @@ WITH filtered AS (
     f.snapshot_at,
     f.company_id,
     f.inventory_id,
-    f.sku,
-    f.child_asin,
-    f.parent_asin,
+    CASE WHEN lower(trim(f.sku)) NOT IN ('', 'undefined') THEN trim(f.sku) END AS sku,
+    CASE WHEN lower(trim(f.child_asin)) NOT IN ('', 'undefined') THEN trim(f.child_asin) END AS child_asin,
+    CASE WHEN lower(trim(f.parent_asin)) NOT IN ('', 'undefined') THEN trim(f.parent_asin) END AS parent_asin,
     f.title,
     f.brand,
     f.product_family,
@@ -34,19 +34,20 @@ WITH filtered AS (
 grouped AS (
   SELECT
     {{group_value_expression}} AS group_value,
+    {{group_basis_expression}} AS grouping_basis,
     {{currency_expression}} AS currency{{key_select_clause}},
     {{aggregate_expressions}},
     sum(coalesce(CAST(f.net_revenue AS double), 0e0)) AS _net_revenue_usd,
     sum(coalesce(CAST(f.cogs AS double), 0e0)) AS _cogs_usd
   FROM filtered AS f
-  GROUP BY {{group_value_expression}}, {{currency_expression}}
+  GROUP BY group_value, grouping_basis, {{currency_expression}}
   HAVING {{having_clause}}
 ),
 ranked AS (
   SELECT
     row_number() OVER (
       PARTITION BY currency
-      ORDER BY {{sort_expression}} {{sort_direction}} NULLS LAST, group_value ASC
+      ORDER BY {{sort_expression}} {{sort_direction}} NULLS LAST, group_value ASC, grouping_basis ASC
     ) AS rank,
     grouped.*
   FROM grouped

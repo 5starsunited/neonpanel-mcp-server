@@ -208,6 +208,7 @@ export function registerProfitabilityAnalyzePnlTool(registry: ToolRegistry) {
         }),
       );
       const coverage = await readProfitabilityCoverage({
+        includeBreakdown: false,
         companyIds: permittedCompanyIds,
         months: monthRange,
         snapshotAt,
