@@ -1,6 +1,6 @@
 {
   "name": "profitability_analyze_pnl",
-  "description": "Analyze monthly or range-level Amazon/Shopify profitability from Lakehouse Invoice V2 and bills. Returns fact-based P&L measures from one Lakehouse snapshot; allocated amounts are the default. Use this for closed-period profit, margins, and unit economics, not live order velocity.",
+  "description": "Analyze monthly or range P&L, margins and unit economics from Invoice V2 and bills, not live orders. Explain the chosen basis. For booked totals use Original (posting month, no redistribution). Allocated (default) spreads eligible Ads and storage using reports and promotions by discounts or sales; storage can move to its service month, changing monthly totals. For profitability after overhead use Fully Loaded: Allocated plus unlinked, zero-unit operating_expenses_other (including last-mile) spread by positive product sales across all channels per company/month before filters, pooled in USD or separately per native currency. Open months can change. No sales leaves overhead unallocated; Ads/storage residuals stay unchanged. For company totals keep include_unallocated=true and avoid dimension filters. False excludes ALL rows with null/zero inventory_id, including revenue and units; Original can lose all Ads/storage. Warn that this is partial margin, not company margin.",
   "isConsequential": false,
   "inputSchema": {
     "type": "object",
@@ -34,8 +34,8 @@
               "child_asins": { "type": "array", "items": { "type": "string" } },
               "parent_asins": { "type": "array", "items": { "type": "string" } },
               "currency": { "type": "string", "enum": ["usd", "native"], "default": "usd" },
-              "amount_view": { "type": "string", "enum": ["Allocated", "Original"], "default": "Allocated" },
-              "include_unallocated": { "type": "boolean", "default": true }
+              "amount_view": { "type": "string", "enum": ["Allocated", "Original", "Fully Loaded"], "default": "Allocated", "description": "Original: as booked. Allocated: report-based allocations. Fully Loaded: Allocated plus monthly sales-weighted operating overhead." },
+              "include_unallocated": { "type": "boolean", "default": true, "description": "Keep rows with null or zero inventory_id. False excludes their revenue, units and costs, not just Ads/storage." }
             },
             "required": ["company_ids"],
             "additionalProperties": false

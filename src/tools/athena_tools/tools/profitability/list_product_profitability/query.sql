@@ -19,12 +19,15 @@ WITH filtered AS (
     f.amazon_other_fees,
     f.amazon_ads,
     f.fba_storage_fee,
+    f.three_pl_storage_fee,
+    f.forwarding_services,
+    f.operating_expenses_other,
     f.other_expenses,
     f.net_income,
     f.margin_before_ads,
     f.net_sold_units,
     f.transaction_date
-  FROM lh_marts.amazon_profitability AS f
+  FROM {{profitability_source}} AS f
   WHERE f.snapshot_at = TIMESTAMP '{{snapshot_at}}'
     AND {{where_clause}}
 ),

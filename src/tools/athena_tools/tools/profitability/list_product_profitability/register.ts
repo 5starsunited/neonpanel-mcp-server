@@ -8,6 +8,8 @@ import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { readProfitabilityCoverage } from '../get_data_coverage/register';
 import {
+  allocationMetadata,
+  profitabilitySource,
   buildReportFilters,
   commonFiltersSchema,
   getAuthorizedCompanyIds,
@@ -32,6 +34,9 @@ const MONEY_COLUMNS = {
   other_amazon_fees: 'amazon_other_fees',
   amazon_ads: 'amazon_ads',
   fba_storage_fees: 'fba_storage_fee',
+  three_pl_storage_fees: 'three_pl_storage_fee',
+  forwarding: 'forwarding_services',
+  operating_expenses_other: 'operating_expenses_other',
   other_expenses: 'other_expenses',
   net_income: 'net_income',
   margin_before_ads: 'margin_before_ads',
@@ -82,7 +87,7 @@ export function buildListProductProfitabilitySql(input: {
   skus?: string[];
   childAsins?: string[];
   parentAsins?: string[];
-  amountView: 'Allocated' | 'Original';
+  amountView: Input['query']['filters']['amount_view'];
   includeUnallocated: boolean;
   groupBy: keyof typeof GROUP_EXPRESSIONS;
   currency: 'usd' | 'native';
@@ -137,6 +142,7 @@ export function buildListProductProfitabilitySql(input: {
         ].join(',\n    ')}`
       : '';
   const sql = renderSqlTemplate(template, {
+    profitability_source: profitabilitySource(input),
     snapshot_at: normalizeSnapshotForSql(input.snapshotAt),
     where_clause: buildReportFilters({
       companyIds: input.companyIds,
@@ -231,6 +237,7 @@ export function registerProfitabilityListProductProfitabilityTool(registry: Tool
         meta: {
           snapshot_at: coverage.meta.snapshot_at,
           amount_view: query.filters.amount_view,
+          ...allocationMetadata(query.filters),
           currency: query.filters.currency,
           group_by: query.group_by,
           sort: query.sort,
@@ -266,18 +273,7 @@ type ProductNormalizationOptions = {
   groupBy: keyof typeof GROUP_EXPRESSIONS;
 };
 
-const PRODUCT_MONEY_FIELDS = [
-  'net_revenue',
-  'cogs',
-  'referral_fees',
-  'fba_fulfilment_fees',
-  'other_amazon_fees',
-  'amazon_ads',
-  'fba_storage_fees',
-  'other_expenses',
-  'net_income',
-  'margin_before_ads',
-] as const;
+const PRODUCT_MONEY_FIELDS = Object.keys(MONEY_COLUMNS);
 
 export function normalizeProductRow(
   row: Record<string, unknown>,

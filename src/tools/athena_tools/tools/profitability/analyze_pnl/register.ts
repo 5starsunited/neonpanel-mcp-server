@@ -8,6 +8,8 @@ import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { readProfitabilityCoverage } from '../get_data_coverage/register';
 import {
+  allocationMetadata,
+  profitabilitySource,
   buildReportFilters,
   commonFiltersSchema,
   getAuthorizedCompanyIds,
@@ -103,7 +105,7 @@ export function buildAnalyzePnlSql(input: {
   skus?: string[];
   childAsins?: string[];
   parentAsins?: string[];
-  amountView: 'Allocated' | 'Original';
+  amountView: Input['query']['filters']['amount_view'];
   includeUnallocated: boolean;
   groupBy: keyof typeof GROUP_EXPRESSIONS;
   periodicity: 'month' | 'none';
@@ -130,6 +132,7 @@ export function buildAnalyzePnlSql(input: {
   ];
 
   return renderSqlTemplate(template, {
+    profitability_source: profitabilitySource(input),
     period_expression:
       input.periodicity === 'month' ? "strftime(f.transaction_date, '%Y-%m')" : "'range'",
     group_expression: GROUP_EXPRESSIONS[input.groupBy],
@@ -215,6 +218,7 @@ export function registerProfitabilityAnalyzePnlTool(registry: ToolRegistry) {
         meta: {
           snapshot_at: snapshotAt,
           amount_view: query.filters.amount_view,
+          ...allocationMetadata(query.filters),
           currency: query.filters.currency,
           group_by: query.group_by,
           periodicity: query.periodicity,

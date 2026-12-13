@@ -11,6 +11,8 @@ import {
 import { expandMarketplaces } from '../src/tools/athena_tools/runtime/marketplaces';
 import { renderSqlTemplate } from '../src/tools/athena_tools/runtime/render-sql';
 import {
+  allocationMetadata,
+  commonFiltersSchema,
   buildReportFilters,
   normalizeLakehouseTimestamp,
   resolveMonthRange,
@@ -28,6 +30,14 @@ const profitabilityRoot = path.join(
   process.cwd(),
   'src/tools/athena_tools/tools/profitability',
 );
+
+test('Original without unallocated rows warns against reporting company margin', () => {
+  const filters = commonFiltersSchema.parse({
+    company_ids: [106], amount_view: 'Original', include_unallocated: false,
+  });
+  assert.match(allocationMetadata(filters).allocation_warning ?? '', /all Ads and storage/);
+  assert.equal(allocationMetadata({ ...filters, include_unallocated: true }).allocation_warning, undefined);
+});
 
 test('default profitability range is the last full month and bounded to 25 months', () => {
   assert.deepEqual(
@@ -457,6 +467,60 @@ test('P&L and product ranking SQL execute on DuckDB', async () => {
         result.closeSync();
       }
     }
+
+    const insert = await connection.run(`INSERT INTO lh_marts.amazon_profitability
+      (snapshot_at, amount_view, is_profitability, company_id, transaction_date, inventory_id,
+       sku, channel, currency, currency_rate, sales_product, net_revenue, operating_expenses_other,
+       amazon_ads, net_income, margin_before_ads, net_sold_units)
+      SELECT TIMESTAMP '2026-12-12 18:04:19.679000', 'Allocated', 1, company, CAST(dt AS DATE),
+        id, sku, channel, currency, fx, sales, sales, expense, ads, sales-expense-ads, sales-expense, units
+      FROM (VALUES
+        (106,'2026-11-01',1,'A','Amazon','USD',1,300,0,0,3),
+        (106,'2026-11-02',2,'B','Shopify','EUR',2,100,0,0,1),
+        (106,'2026-11-03',NULL,NULL,NULL,'USD',1,0,40,0,0),
+        (106,'2026-11-04',0,NULL,NULL,'USD',1,0,0,9,0),
+        (106,'2026-11-05',0,NULL,NULL,'USD',1,0,7,0,1),
+        (106,'2026-11-06',1,'A','Amazon','USD',1,0,5,0,0),
+        (106,'2026-10-01',NULL,NULL,NULL,'USD',1,0,11,0,0),
+        (107,'2026-11-01',NULL,NULL,NULL,'USD',1,0,12,0,0)
+      ) t(company,dt,id,sku,channel,currency,fx,sales,expense,ads,units)`);
+    insert.closeSync();
+    const loaded = {
+      months: { start: '2026-10', end: '2026-11' },
+      amountView: 'Fully Loaded', includeUnallocated: true, currency: 'usd', limit: 20,
+    } as const;
+    const read = async (sql: string) => {
+      const result = await connection.run(sql);
+      try {
+        return await result.getRowObjectsJson();
+      } finally {
+        result.closeSync();
+      }
+    };
+    const products = await read(buildListProductProfitabilitySql({
+      ...loaded, companyIds: [106, 107], groupBy: 'sku', sortField: 'net_income',
+      sortDirection: 'desc', minUnitsForPerUnit: 1, snapshotAt: '2026-12-12 18:04:19.679000',
+    }));
+    const items = products.map(row => normalizeProductRow(row, {
+      groupBy: 'sku', currency: 'usd', measureBasis: 'both', minUnitsForPerUnit: 1,
+    }));
+    assert.deepEqual(items.map(i => [i.sku, i.operating_expenses_other, i.net_income, i.amazon_ads]),
+      [['A', 35, 265, 0], ['B', 10, 90, 0], [null, 30, -39, 9]]);
+    assert.equal(items[1].operating_expenses_other_per_unit, 10);
+    const pnl: Parameters<typeof buildAnalyzePnlSql>[0] = {
+      ...loaded, companyIds: [106, 107], groupBy: 'none', periodicity: 'none',
+      includeRevenueBreakdown: false,
+    };
+    const [allocated] = await read(buildAnalyzePnlSql({ ...pnl, amountView: 'Allocated' }));
+    const [total] = await read(buildAnalyzePnlSql(pnl));
+    assert.deepEqual(total, allocated);
+    assert.equal(total.net_income, 316);
+    assert.equal(total.margin_before_ads, 325);
+    const filtered = { ...pnl, includeUnallocated: false, skus: ['A'], channels: ['Amazon'] };
+    const [sku] = await read(buildAnalyzePnlSql(filtered));
+    assert.equal(sku.net_income, 265);
+    const [native] = await read(buildAnalyzePnlSql({ ...filtered, currency: 'native' }));
+    assert.equal(native.net_income, 255);
   } finally {
     connection.disconnectSync();
     instance.closeSync();

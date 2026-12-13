@@ -1,6 +1,6 @@
 {
   "name": "profitability_get_data_coverage",
-  "description": "Check which company-months have Invoice V2 or bills in the Lakehouse, COGS coverage, exclusions, unallocated Ads/storage shares, and the latest model checks. Call before drawing conclusions about missing periods or data completeness.",
+  "description": "Check company-month Invoice V2 and bill availability, COGS coverage, exclusions and model checks before interpreting missing data. Unallocated shares cover only Ads and storage, using absolute Allocated amounts tagged allocation_method=unallocated. They are not the P&L or product '(unallocated)' total, which includes all rows with null/zero inventory_id, including operating expenses, revenue and units. Use the P&L tool with include_unallocated=true for company totals.",
   "isConsequential": false,
   "inputSchema": {
     "type": "object",
