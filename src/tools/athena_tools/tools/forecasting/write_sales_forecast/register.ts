@@ -1,227 +1,105 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
+import { NeonPanelApiError } from '../../../../../clients/neonpanel-api';
+import type { ToolRegistry, ToolSpecJson } from '../../../../types';
+import { resolveCompanyUuid } from '../../supply_chain/planning-rest';
 import {
-  insertClickHouseJsonEachRow,
-  runClickHouseQuery,
-} from '../../../../../clients/clickhouse';
-import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
-import { isAppError } from '../../../../../lib/errors';
-import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
-
-type CompaniesWithPermissionResponse = {
-  companies?: Array<{ company_id?: number; companyId?: number; id?: number }>;
-};
-
-type ResolvedItem = {
-  inventoryId: number;
-  sku: string;
-  marketplace: string;
-  amazonMarketplaceId: string;
-  countryCode: string;
-};
-
-function sqlStringLiteral(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`;
-}
-
-function sqlUInt64Array(values: number[]): string {
-  return `[${values.map((value) => `toUInt64(${Math.trunc(value)})`).join(', ')}]`;
-}
-
-function pickFirstNonEmptyString(...candidates: Array<unknown>): string | null {
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string') {
-      const trimmed = candidate.trim();
-      if (trimmed.length > 0) return trimmed;
-    }
-  }
-  return null;
-}
-
-function deriveAuthorName(
-  authorNameInput: string | undefined,
-  context: ToolExecutionContext,
-): { value: string; source: string } {
-  const fromInput = pickFirstNonEmptyString(authorNameInput);
-  if (fromInput) return { value: fromInput, source: 'author.name' };
-
-  const payload = (context.payload ?? {}) as Record<string, unknown>;
-  const fromJwt = pickFirstNonEmptyString(
-    payload.name,
-    payload.preferred_username,
-    payload.email,
-    payload.upn,
-    payload.nickname,
-  );
-  if (fromJwt) return { value: fromJwt, source: 'jwt' };
-
-  const fromSub = pickFirstNonEmptyString(context.subject);
-  if (fromSub) return { value: fromSub, source: 'sub' };
-  return { value: 'unknown', source: 'unknown' };
-}
+  itemErrorsByIndex,
+  listScenarios,
+  resolveScenarioNames,
+  toApiItem,
+  upsertForecasts,
+  type ForecastWrite,
+} from './forecast-api';
 
 const authorSchema = z
   .object({
-    type: z.enum(['user', 'ai', 'system']).default('user'),
+    type: z.enum(['user', 'ai']).default('ai'),
     name: z.string().optional(),
-    id: z.string().optional(),
   })
-  .strict()
-  .superRefine((author, context) => {
-    if (author.type === 'ai' && (author.name ?? '').trim().length === 0) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'author.name is required when author.type is "ai" (ask the user what name to record).',
-      });
-    }
-  });
+  .strict();
 
 const writeItemSchema = z
   .object({
     inventory_id: z.coerce.number().int().min(1).optional(),
     sku: z.string().optional(),
-    marketplace: z.string().optional(),
+    marketplace: z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z]{2}$/, 'marketplace must be a two-letter country code (US, DE, UK, ...).')
+      .refine((code) => code.toUpperCase() !== 'EU', 'EU is not a marketplace: use the country code (DE, FR, IT, ES, ...).'),
     sales_channel: z.string().optional(),
-    scenario_uuid: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+    scenario_id: z.coerce.number().int().min(1).optional(),
+    scenario: z.string().trim().min(1).optional(),
     forecast_period: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
     units_sold: z.coerce.number().finite().min(0),
     sales_amount: z.coerce.number().finite().min(0),
-    currency: z.string().length(3),
+    currency: z.string().length(3).optional(),
     note: z.string().optional(),
   })
   .strict()
-  .refine((write) => Boolean(write.inventory_id || (write.sku && write.marketplace)), {
-    message: 'Each write must include inventory_id OR (sku + marketplace).',
+  .refine((write) => Boolean(write.inventory_id || write.sku?.trim()), {
+    message: 'Each write must include inventory_id or sku.',
+  })
+  .refine((write) => Boolean(write.scenario_id || write.scenario), {
+    message: 'Each write must include scenario_id or scenario (name).',
   });
 
 const inputSchema = z
   .object({
     company_id: z.coerce.number().int().min(1),
     author: authorSchema.optional(),
-    reason: z.string().min(10),
+    reason: z.string().trim().min(10),
     dry_run: z.boolean().default(true).optional(),
-    write_mode: z.enum(['append', 'replace']).default('append').optional(),
-    data_type: z.enum(['forecast', 'actual']).default('forecast').optional(),
-    idempotency_key: z.string().optional(),
-    debug_sql: z.boolean().optional(),
     writes: z.array(writeItemSchema).min(1).max(500),
   })
-  .strict();
-
-async function isAuthorizedForCompany(
-  companyId: number,
-  context: ToolExecutionContext,
-): Promise<boolean> {
-  const permission = 'view:quicksight_group.sales_and_marketing_new';
-  const permissionResponse = await neonPanelRequest<CompaniesWithPermissionResponse>({
-    token: context.userToken,
-    path: `/api/v1/permissions/${encodeURIComponent(permission)}/companies`,
+  .strict()
+  .superRefine((input, context) => {
+    const author = input.author ?? { type: 'ai' };
+    if (author.type === 'ai' && !(author.name ?? '').trim()) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['author', 'name'],
+        message: 'author.name is required for AI-authored writes (author.type defaults to "ai"): pass the agent name, or author.type="user" when the user entered the values.',
+      });
+    }
   });
-  return (permissionResponse.companies ?? [])
-    .map((company) => company.company_id ?? company.companyId ?? company.id)
-    .some((id) => id === companyId);
-}
 
-function resolvedItemFromRow(row: Record<string, unknown>): ResolvedItem | null {
-  const inventoryId = Number(row.inventory_id);
-  const sku = String(row.sku ?? '').trim();
-  const marketplace = String(row.requested_marketplace ?? row.marketplace ?? '').trim();
-  const amazonMarketplaceId = String(row.amazon_marketplace_id ?? '').trim();
-  const countryCode = String(row.country_code ?? '').trim();
-  if (!Number.isFinite(inventoryId) || inventoryId <= 0) return null;
-  if (!sku || !marketplace || !amazonMarketplaceId || !countryCode) return null;
+type WriteResult = {
+  index: number;
+  status: 'created' | 'updated' | 'unchanged' | 'error';
+  uuid: string | null;
+  inventory_id?: number;
+  sku?: string;
+  marketplace: string;
+  forecast_period: string;
+  scenario_id: number | null;
+  message?: string;
+};
+
+function describeRow(write: ForecastWrite, index: number, scenarioId: number | null): WriteResult {
   return {
-    inventoryId: Math.trunc(inventoryId),
-    sku,
-    marketplace,
-    amazonMarketplaceId,
-    countryCode,
+    index,
+    status: 'error',
+    uuid: null,
+    ...(write.inventory_id !== undefined ? { inventory_id: write.inventory_id } : {}),
+    ...(write.sku ? { sku: write.sku.trim() } : {}),
+    marketplace: write.marketplace.trim().toUpperCase(),
+    forecast_period: write.forecast_period,
+    scenario_id: scenarioId,
   };
 }
 
-async function resolveItemsByInventoryId(
-  companyId: number,
-  inventoryIds: number[],
-): Promise<Map<number, ResolvedItem>> {
-  if (inventoryIds.length === 0) return new Map();
-  const result = await runClickHouseQuery({
-    query: `
-SELECT
-  inventory_id,
-  sku,
-  market_country_code AS marketplace,
-  amazon_marketplace_id,
-  market_country_code AS country_code
-FROM etl.sku_dimensions
-WHERE company_id = toUInt64(${companyId})
-  AND has(${sqlUInt64Array(inventoryIds)}, inventory_id)
-FORMAT JSON`,
-  });
-  const resolved = new Map<number, ResolvedItem>();
-  for (const row of result.rows) {
-    const item = resolvedItemFromRow(row);
-    if (item) resolved.set(item.inventoryId, item);
-  }
-  return resolved;
+function rejected(items: WriteResult[], warnings: string[], errors?: unknown) {
+  return {
+    dry_run: true,
+    accepted: 0,
+    written: 0,
+    items,
+    meta: { warnings: [...warnings, 'Nothing was written: the whole batch is rejected when any row fails validation.'], ...(errors ? { errors } : {}) },
+  };
 }
-
-async function resolveItemsBySku(
-  companyId: number,
-  pairs: Array<{ sku: string; marketplace: string }>,
-): Promise<Map<string, ResolvedItem>> {
-  if (pairs.length === 0) return new Map();
-  const values = pairs
-    .map((pair) => `(${sqlStringLiteral(pair.sku)}, ${sqlStringLiteral(pair.marketplace)})`)
-    .join(',\n    ');
-  const result = await runClickHouseQuery({
-    query: `
-SELECT
-  dimensions.inventory_id,
-  dimensions.sku,
-  requested.marketplace AS requested_marketplace,
-  dimensions.amazon_marketplace_id,
-  dimensions.market_country_code AS country_code
-FROM etl.sku_dimensions AS dimensions
-INNER JOIN VALUES(
-  'sku String, marketplace String',
-    ${values}
-) AS requested
-  ON lowerUTF8(trimBoth(dimensions.sku)) = lowerUTF8(trimBoth(requested.sku))
- AND (
-   lowerUTF8(trimBoth(dimensions.market_country_code)) = lowerUTF8(trimBoth(requested.marketplace))
-   OR lowerUTF8(trimBoth(dimensions.amazon_marketplace_id)) = lowerUTF8(trimBoth(requested.marketplace))
- )
-WHERE dimensions.company_id = toUInt64(${companyId})
-FORMAT JSON`,
-  });
-  const resolved = new Map<string, ResolvedItem>();
-  for (const row of result.rows) {
-    const item = resolvedItemFromRow(row);
-    if (item) resolved.set(`${item.sku.toLowerCase()}|${item.marketplace.toLowerCase()}`, item);
-  }
-  return resolved;
-}
-
-const CLICKHOUSE_FORECAST_COLUMNS = [
-  'amazon_marketplace_id',
-  'currency',
-  'sku',
-  'company_id',
-  'inventory_id',
-  'forecast_period',
-  'units_sold',
-  'sales_amount',
-  'dataset',
-  'scenario_uuid',
-  'calc_period',
-  'data_type',
-  'author_name',
-  'updated_at',
-  'sales_channel',
-  'country_code',
-  'origin',
-] as const;
 
 export function registerForecastingWriteSalesForecastTool(registry: ToolRegistry) {
   const toolJsonPath = path.join(__dirname, 'tool.json');
@@ -236,146 +114,83 @@ export function registerForecastingWriteSalesForecastTool(registry: ToolRegistry
 
   registry.register({
     name: 'forecasting_write_sales_forecast',
-    description: 'Validate and write forecast overrides directly to ClickHouse.',
+    description: 'Validate and write manual sales forecast rows through the NeonPanel Forecast API (PUT /forecasts).',
     isConsequential: true,
     inputSchema,
     outputSchema: specJson?.outputSchema ?? { type: 'object', additionalProperties: true },
     specJson,
     execute: async (args, context) => {
       const parsed = inputSchema.parse(args);
-      const companyId = Math.trunc(parsed.company_id);
-      const warnings: string[] = [];
-      if (!(await isAuthorizedForCompany(companyId, context))) {
-        return {
-          dry_run: true,
-          accepted: 0,
-          written: 0,
-          items: [],
-          meta: { warnings: ['Not authorized for requested company_id.'] },
-        };
-      }
-
+      const writes = parsed.writes as ForecastWrite[];
       const dryRun = parsed.dry_run ?? true;
-      const writeMode = parsed.write_mode ?? 'append';
-      const author = parsed.author ?? { type: 'user' as const };
-      const derivedAuthor = deriveAuthorName(author.name, context);
-      if (derivedAuthor.source !== 'author.name') {
-        warnings.push(`author.name not provided; using ${derivedAuthor.source} for author_name.`);
-      }
-      warnings.push(
-        'Audit metadata (reason, note, author_type, author_id, idempotency_key) is not persisted in the forecast table; author_name and updated_at are persisted.',
-      );
+      const author = parsed.author ?? { type: 'ai' as const };
+      const companyUuid = await resolveCompanyUuid({ company_id: parsed.company_id }, context.userToken);
 
-      const inventoryIds = [...new Set(
-        parsed.writes
-          .map((write) => write.inventory_id)
-          .filter((id): id is number => id !== undefined),
-      )];
-      const skuPairs = [...new Map(
-        parsed.writes
-          .filter((write) => !write.inventory_id && write.sku && write.marketplace)
-          .map((write) => {
-            const pair = { sku: write.sku!.trim(), marketplace: write.marketplace!.trim() };
-            return [`${pair.sku.toLowerCase()}|${pair.marketplace.toLowerCase()}`, pair] as const;
+      const names = [...new Set(writes.filter((write) => !write.scenario_id).map((write) => write.scenario!))];
+      let scenarioIds = new Map<string, number>();
+      if (names.length > 0) {
+        const scenarios = await listScenarios(context.userToken, companyUuid);
+        const resolved = resolveScenarioNames(names, scenarios);
+        if (resolved.unknown.length > 0) {
+          const available = scenarios.map((scenario) => `${scenario.id}: ${scenario.name}`).join('; ');
+          const unknown = new Set(resolved.unknown);
+          return rejected(
+            writes.map((write, index) => ({
+              ...describeRow(write, index, write.scenario_id ?? null),
+              ...(write.scenario && unknown.has(write.scenario) ? { message: `scenario: unknown scenario "${write.scenario}".` } : {}),
+            })),
+            [`Unknown scenario name(s): ${resolved.unknown.join(', ')}. Available scenarios: ${available || 'none'}.`],
+          );
+        }
+        scenarioIds = resolved.ids;
+      }
+      const scenarioIdOf = (write: ForecastWrite) => write.scenario_id ?? scenarioIds.get(write.scenario!)!;
+
+      const body = {
+        reason: parsed.reason,
+        origin: 'mcp' as const,
+        author_type: author.type,
+        ...(author.name?.trim() ? { author_name: author.name.trim() } : {}),
+        dry_run: dryRun,
+        items: writes.map((write) => toApiItem(write, scenarioIdOf(write))),
+      };
+
+      let response;
+      try {
+        response = await upsertForecasts(context.userToken, companyUuid, body);
+      } catch (error) {
+        if (!(error instanceof NeonPanelApiError) || error.status !== 422) throw error;
+        const details = (error.details ?? {}) as { message?: unknown; errors?: unknown };
+        const { byIndex, batch } = itemErrorsByIndex(details.errors);
+        return rejected(
+          writes.map((write, index) => {
+            const messages = byIndex.get(index);
+            return { ...describeRow(write, index, scenarioIdOf(write)), ...(messages ? { message: messages.join(' ') } : {}) };
           }),
-      ).values()];
-
-      let byInventoryId: Map<number, ResolvedItem>;
-      let bySku: Map<string, ResolvedItem>;
-      try {
-        [byInventoryId, bySku] = await Promise.all([
-          resolveItemsByInventoryId(companyId, inventoryIds),
-          resolveItemsBySku(companyId, skuPairs),
-        ]);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'Unknown ClickHouse error.';
-        const details = isAppError(error) ? { code: error.code, details: error.details } : undefined;
-        return {
-          dry_run: true,
-          accepted: 0,
-          written: 0,
-          items: [],
-          meta: { warnings, error: { message, ...(details ? { details } : {}) } },
-        };
+          [...batch, ...(batch.length === 0 && typeof details.message === 'string' ? [details.message] : [])],
+          details.errors,
+        );
       }
 
-      const resolvedWrites = parsed.writes.map((write) => {
-        if (write.inventory_id) return byInventoryId.get(write.inventory_id);
-        const key = `${write.sku!.trim().toLowerCase()}|${write.marketplace!.trim().toLowerCase()}`;
-        return bySku.get(key);
-      });
-      const items = parsed.writes.map((write, index) => {
-        const resolved = resolvedWrites[index];
+      const statusByIndex = new Map((response.items ?? []).map((item) => [item.index, item]));
+      const items: WriteResult[] = writes.map((write, index) => {
+        const result = statusByIndex.get(index);
         return {
-          status: resolved ? 'ok' : 'error',
-          inventory_id: resolved?.inventoryId ?? write.inventory_id,
-          sku: resolved?.sku ?? write.sku,
-          marketplace: resolved?.marketplace ?? write.marketplace,
-          forecast_period: write.forecast_period,
-          scenario: { id: null, uuid: write.scenario_uuid, name: null },
-          message: resolved
-            ? dryRun ? 'Validated (dry run).' : 'Validated (ready to write).'
-            : 'Validation failed: item was not found in the current ClickHouse inventory catalog.',
+          ...describeRow(write, index, scenarioIdOf(write)),
+          status: result?.status ?? 'error',
+          uuid: result?.uuid ?? null,
+          ...(result ? {} : { message: 'No result returned for this row.' }),
         };
       });
-      const invalidRows = items.filter((item) => item.status === 'error');
-      const accepted = items.length - invalidRows.length;
-      if (invalidRows.length > 0) {
-        warnings.push(`Refusing to write: ${invalidRows.length} row(s) failed validation.`);
-        return { dry_run: true, accepted, written: 0, items, meta: { warnings } };
-      }
-      if (dryRun) return { dry_run: true, accepted, written: 0, items, meta: { warnings } };
-
-      const updatedAt = new Date().toISOString();
-      const calcPeriod = updatedAt.slice(0, 7);
-      const isActual = (parsed.data_type ?? 'forecast') === 'actual';
-      const rows = parsed.writes.map((write, index) => {
-        const resolved = resolvedWrites[index]!;
-        return {
-          amazon_marketplace_id: resolved.amazonMarketplaceId,
-          currency: write.currency.toUpperCase(),
-          sku: resolved.sku,
-          company_id: companyId,
-          inventory_id: resolved.inventoryId,
-          forecast_period: write.forecast_period,
-          units_sold: write.units_sold,
-          sales_amount: write.sales_amount,
-          dataset: isActual ? 'actual' : 'manual',
-          scenario_uuid: isActual ? 'actual' : write.scenario_uuid,
-          calc_period: calcPeriod,
-          data_type: isActual ? 'actual' : 'forecast',
-          author_name: derivedAuthor.value,
-          updated_at: updatedAt,
-          sales_channel: write.sales_channel?.trim() || 'Amazon',
-          country_code: resolved.countryCode,
-          origin: 'mcp',
-        };
-      });
-
-      try {
-        await insertClickHouseJsonEachRow({
-          table: 'analytics.sales_forecast',
-          columns: [...CLICKHOUSE_FORECAST_COLUMNS],
-          rows,
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'Unknown ClickHouse error.';
-        const details = isAppError(error) ? { code: error.code, details: error.details } : undefined;
-        return {
-          dry_run: false,
-          accepted,
-          written: 0,
-          items,
-          meta: { warnings, error: { message, ...(details ? { details } : {}) } },
-        };
-      }
-
+      const changed = items.filter((item) => item.status === 'created' || item.status === 'updated').length;
       return {
-        dry_run: false,
-        accepted,
-        written: rows.length,
-        items: items.map((item) => ({ ...item, message: `Written (${writeMode}).` })),
-        meta: { warnings },
+        dry_run: response.dry_run ?? dryRun,
+        accepted: items.filter((item) => item.status !== 'error').length,
+        written: (response.dry_run ?? dryRun) ? 0 : changed,
+        items,
+        meta: {
+          warnings: dryRun ? ['Dry run: validated by NeonPanel, nothing was written. Call again with dry_run=false to write.'] : [],
+        },
       };
     },
   });
