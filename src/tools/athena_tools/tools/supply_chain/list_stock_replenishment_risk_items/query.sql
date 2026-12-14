@@ -185,17 +185,25 @@ scenario_events AS (
   GROUP BY inventory_id, scenario
 ),
 
+arrival_days AS (
+  SELECT inventory_id, scenario, wait_days, sum(qty) AS qty
+  FROM waits
+  GROUP BY inventory_id, scenario, wait_days
+),
+
+-- Stock that must last until each arrival day: FBA stock plus units arriving strictly earlier.
+-- Units landing on that day cannot cover the days before it.
 arrival_prefixes AS (
   SELECT
-    w.inventory_id,
-    w.scenario,
-    w.wait_days,
-    v.current_fba_stock + sum(w.qty) OVER (
-      PARTITION BY w.inventory_id, w.scenario ORDER BY w.wait_days, w.ref
-      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-    ) AS cumulative_units
-  FROM waits AS w
-  JOIN inventory_base AS v ON v.inventory_id = w.inventory_id
+    a.inventory_id,
+    a.scenario,
+    a.wait_days,
+    v.current_fba_stock + coalesce(sum(a.qty) OVER (
+      PARTITION BY a.inventory_id, a.scenario ORDER BY a.wait_days
+      ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+    ), 0.0) AS cumulative_units
+  FROM arrival_days AS a
+  JOIN inventory_base AS v ON v.inventory_id = a.inventory_id
 ),
 
 scenario_critical_velocities AS (

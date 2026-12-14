@@ -234,7 +234,7 @@ Supply buffer risk: ok (exclude critical/moderate)
 <ul>
 <li><code>stockout_critical_velocity</code>: {p50_units_per_day, p80_units_per_day, p95_units_per_day}
 <ul>
-<li>Maximum velocity (units/day) supported by cumulative stock at each shipment ETA</li>
+<li>Highest velocity (units/day) with no stockout gap: the minimum over arrival days of (FBA stock + units arriving strictly earlier) / days until that arrival</li>
 </ul>
 </li>
 <li><code>supply_buffer_critical_velocity</code>: {p50_units_per_day, p80_units_per_day, p95_units_per_day}

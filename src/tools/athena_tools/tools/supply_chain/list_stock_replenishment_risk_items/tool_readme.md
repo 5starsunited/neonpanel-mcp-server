@@ -200,7 +200,7 @@ Supply buffer risk: ok (exclude critical/moderate)
 
 **Critical Velocity Thresholds**
 - `stockout_critical_velocity`: {p50_units_per_day, p80_units_per_day, p95_units_per_day}
-  - Maximum velocity (units/day) supported by the cumulative stock arriving at each shipment ETA
+  - Highest velocity (units/day) with no stockout gap: the minimum over arrival days of (FBA stock + units arriving strictly earlier) / days until that arrival. Above it, `stockout_gap_days` for that scenario is positive
 - `supply_buffer_critical_velocity`: {p50_units_per_day, p80_units_per_day, p95_units_per_day}
   - Velocity at which inventory falls below min_days_of_supply target
 

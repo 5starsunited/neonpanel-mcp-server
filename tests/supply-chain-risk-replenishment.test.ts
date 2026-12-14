@@ -81,6 +81,10 @@ test('stock risk simulates shipment arrivals individually and reports stockout g
   assert.match(sql, /END - t\.days_since_shipped\) \+ p\.p80_arrival_buffer_days AS wait_days/);
   assert.match(sql, /warehouse_name IN \('transfer', 'transfer warehouse'\)/);
   assert.match(sql, /AS warehouse_transfer_stock/);
+  // Critical velocity counts only units arriving strictly before each arrival day, so it agrees with the gap.
+  assert.match(sql, /GROUP BY inventory_id, scenario, wait_days/);
+  assert.match(sql, /ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING/);
+  assert.doesNotMatch(sql, /ORDER BY w\.wait_days, w\.ref\s+ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW/);
 });
 
 test('arrival oracle: sku filter and prefix-only ref search', async () => {

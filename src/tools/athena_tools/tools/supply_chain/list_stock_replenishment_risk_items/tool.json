@@ -447,28 +447,28 @@
             },
             "stockout_critical_velocity": {
               "type": "object",
-              "description": "Velocity thresholds (units/day) at which stockout occurs for each scenario. Useful for understanding velocity sensitivity.",
+              "description": "Highest weighted daily velocity (units/day) with no stockout gap in each scenario: the minimum, over shipment arrival days, of (FBA stock + units arriving strictly earlier) / days until that arrival. Any velocity above it produces a positive stockout_gap_days for that scenario. Null when no shipment has usable timing.",
               "properties": {
                 "p50_units_per_day": {
                   "type": [
                     "number",
                     "null"
                   ],
-                  "description": "Velocity (units/day) at which you stockout at p50 arrival."
+                  "description": "Highest velocity (units/day) with no stockout gap in the p50 scenario."
                 },
                 "p80_units_per_day": {
                   "type": [
                     "number",
                     "null"
                   ],
-                  "description": "Velocity (units/day) at which you stockout at p80 arrival."
+                  "description": "Highest velocity (units/day) with no stockout gap in the p80 scenario."
                 },
                 "p95_units_per_day": {
                   "type": [
                     "number",
                     "null"
                   ],
-                  "description": "Velocity (units/day) at which you stockout at p95 arrival."
+                  "description": "Highest velocity (units/day) with no stockout gap in the p95 scenario."
                 }
               }
             },
