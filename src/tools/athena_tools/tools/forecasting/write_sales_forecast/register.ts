@@ -27,8 +27,7 @@ const writeItemSchema = z
     marketplace: z
       .string()
       .trim()
-      .regex(/^[A-Za-z]{2}$/, 'marketplace must be a two-letter country code (US, DE, UK, ...).')
-      .refine((code) => code.toUpperCase() !== 'EU', 'EU is not a marketplace: use the country code (DE, FR, IT, ES, ...).'),
+      .regex(/^[A-Za-z]{2}$/, 'marketplace must be a two-letter marketplace code (US, DE, UK, ...).'),
     sales_channel: z.string().optional(),
     scenario_id: z.coerce.number().int().min(1).optional(),
     scenario: z.string().trim().min(1).optional(),

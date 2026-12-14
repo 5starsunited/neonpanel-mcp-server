@@ -108,8 +108,4 @@ test('unknown scenario names and AI writes without author.name are rejected befo
   assert.equal(calls.some((call) => call.method === 'PUT'), false);
 
   await assert.rejects(tool.execute({ company_id: 7, reason: 'Promo in March', writes: [row] }, context), /author\.name is required/);
-  await assert.rejects(
-    tool.execute({ company_id: 7, author: { name: 'a' }, reason: 'Promo in March', writes: [{ ...row, marketplace: 'EU' }] }, context),
-    /EU is not a marketplace/,
-  );
 });
