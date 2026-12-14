@@ -55,24 +55,28 @@ const SORTABLE_FIELDS: Record<string, string> = {
   revenue_abcd_class: 'revenue_abcd_class',
   current_fba_stock: 'current_fba_stock',
   warehouse_stock: 'warehouse_stock',
+  warehouse_transfer_stock: 'warehouse_transfer_stock',
   total_available_stock: 'total_available_stock',
   sales_velocity_30d: 'sales_velocity_30d',
   sales_velocity_7d: 'sales_velocity_7d',
   sales_velocity_3d: 'sales_velocity_3d',
   weighted_velocity: 'weighted_velocity',
   inbound_units: 'inbound_units',
+  inbound_forecastable_units: 'inbound_forecastable_units',
+  inbound_unestimated_units: 'inbound_unestimated_units',
   inbound_shipment_count: 'inbound_shipment_count',
   inbound_overdue_units: 'inbound_overdue_units',
   inbound_p50_days: 'inbound_p50_days',
   inbound_p80_days: 'inbound_p80_days',
   inbound_p95_days: 'inbound_p95_days',
-  days_of_supply_p50: 'days_of_supply_p50',
-  days_of_supply_p80: 'days_of_supply_p80',
-  days_of_supply_p95: 'days_of_supply_p95',
+  stockout_gap_days_p50: 'stockout_gap_days_p50',
+  stockout_gap_days_p80: 'stockout_gap_days_p80',
+  stockout_gap_days_p95: 'stockout_gap_days_p95',
   fba_days_of_supply: 'fba_days_of_supply',
+  total_supply_days: 'total_supply_days',
 };
 
-const DEFAULT_ORDER_BY = 'stockout_risk_rank ASC, supply_buffer_risk_rank ASC, days_of_supply_p80 ASC';
+const DEFAULT_ORDER_BY = 'stockout_risk_rank ASC, supply_buffer_risk_rank ASC, stockout_gap_days_p80 DESC';
 
 export function buildOrderByClause(
   sort: { field?: string; direction?: 'asc' | 'desc'; nulls?: 'first' | 'last' } | undefined,
@@ -134,7 +138,7 @@ export const inputSchema = z
     include_warehouse_stock: z.boolean().default(true).optional(),
     include_inbound_details: z.boolean().default(true).optional(),
     p80_arrival_buffer_days: z.coerce.number().int().min(0).max(30).default(0).optional(),
-    stockout_risk_filter: z.array(z.enum(['high', 'moderate', 'low', 'ok'])).optional(),
+    stockout_risk_filter: z.array(z.enum(['high', 'moderate', 'low', 'ok', 'unknown'])).optional(),
     supply_buffer_risk_filter: z.array(z.enum(['high', 'moderate', 'low', 'ok'])).optional(),
   })
   .strict();
@@ -188,6 +192,7 @@ function enrichWithRecommendations(rows: any[]): any[] {
     const po_recommended =
       row.stockout_risk_tier === 'high' ||
       row.stockout_risk_tier === 'moderate' ||
+      row.stockout_risk_tier === 'unknown' ||
       row.supply_buffer_risk_tier === 'high' ||
       row.supply_buffer_risk_tier === 'moderate';
 
@@ -304,8 +309,14 @@ export function registerSupplyChainListStockReplenishmentRiskItemsTool(registry:
                 'country_code',
                 'current_fba_stock',
                 'warehouse_stock',
+                'warehouse_transfer_stock',
                 'sales_velocity_30d',
                 'inbound_units',
+                'inbound_forecastable_units',
+                'inbound_unestimated_units',
+                'stockout_gap_days_p50',
+                'stockout_gap_days_p80',
+                'stockout_gap_days_p95',
                 'days_of_supply_p50',
                 'days_of_supply_p80',
                 'days_of_supply_p95',
@@ -324,7 +335,7 @@ export function registerSupplyChainListStockReplenishmentRiskItemsTool(registry:
 
         // Compute risk distribution
         const risk_dist = {
-          stockout_risk: { high: 0, moderate: 0, low: 0, ok: 0 },
+          stockout_risk: { high: 0, moderate: 0, low: 0, ok: 0, unknown: 0 },
           supply_buffer_risk: { high: 0, moderate: 0, low: 0, ok: 0 },
         };
         for (const row of enriched) {
@@ -354,20 +365,28 @@ export function registerSupplyChainListStockReplenishmentRiskItemsTool(registry:
               'country_code',
               'current_fba_stock',
               'warehouse_stock',
+              'warehouse_transfer_stock',
               'total_available_stock',
               'sales_velocity_30d',
               'sales_velocity_7d',
               'sales_velocity_3d',
               'weighted_velocity',
               'inbound_units',
+              'inbound_forecastable_units',
+              'inbound_unestimated_units',
               'inbound_p50_days',
               'inbound_p80_days',
               'inbound_p95_days',
               'inbound_shipment_count',
               'inbound_overdue_units',
+              'stockout_gap_days_p50',
+              'stockout_gap_days_p80',
+              'stockout_gap_days_p95',
               'days_of_supply_p50',
               'days_of_supply_p80',
               'days_of_supply_p95',
+              'fba_days_of_supply',
+              'total_supply_days',
               'stockout_risk_tier',
               'supply_buffer_risk_tier',
               'stockout_critical_velocity',

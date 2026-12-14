@@ -1,6 +1,6 @@
 {
   "name": "supply_chain_list_stock_replenishment_risk_items",
-  "description": "Identify inventory items at risk of stockout or insufficient days-of-supply.\n\nIMPORTANT — flat input: pass all parameters at top level. Do NOT use nested query/filters/tool_specific wrappers.\n\nRequired: company_id (integer). Calls without company_id are rejected by schema.\n\nUse cases:\n- Surface items approaching or at stockout risk\n- Identify products with insufficient days-of-supply buffer\n- Understand inbound supply timing and p80 arrival dates\n- Prioritize replenishment orders or expedited actions\n\nRisk dimensions (two independent analyses):\n1. Stockout Risk — will physical inventory run out?\n   high: days_of_supply(p50) < 0 | moderate: p50≥0 but p80<0 | low: p80≥0 but p95<0 | ok: p95≥0\n2. Supply Buffer Risk — is buffer below min_days_of_supply target?\n   high: p50 < threshold | moderate: p50≥threshold but p80<threshold | low: p80≥threshold but p95<threshold | ok: p95≥threshold\n\nVelocity preset modes: balanced (0.5/0.3/0.2), conservative (0.7/0.2/0.1), aggressive (0.2/0.3/0.5)",
+  "description": "Identify inventory items at risk of stockout or insufficient supply buffer using shipment-by-shipment FBA arrival scenarios. Stockout gap fields report the summed days FBA stock is depleted before a forecastable inbound shipment arrives. Unknown or overdue shipment timing is excluded from the arrival simulation and surfaced separately. Legacy days_of_supply_p50/p80/p95 fields are deprecated and return null; use stockout_gap_days_pXX and fba_days_of_supply instead.\n\nIMPORTANT — flat input: pass all parameters at top level. Do NOT use nested query/filters/tool_specific wrappers.\n\nRequired: company_id (integer). Calls without company_id are rejected by schema.\n\nStockout risk: high means a gap in the p50 scenario; moderate means a gap only in p80; low means a gap only in p95; ok means no gap in any scenario; unknown means inbound timing is missing or incomplete and no gap was established. Supply buffer risk uses total reliable FBA cover against min_days_of_supply; warehouse stock is not assumed to be at FBA.\n\nVelocity preset modes: balanced (0.5/0.3/0.2), conservative (0.7/0.2/0.1), aggressive (0.2/0.3/0.5)",
   "isConsequential": false,
   "inputSchema": {
     "type": "object",
@@ -80,11 +80,11 @@
       },
       "sort": {
         "type": "object",
-        "description": "Sort by an output field: stockout_risk_tier, supply_buffer_risk_tier (by severity, high first when asc), sku, country_code, child_asin, brand, product_family, revenue_abcd_class, current_fba_stock, warehouse_stock, total_available_stock, sales_velocity_30d, sales_velocity_7d, sales_velocity_3d, weighted_velocity, inbound_units, inbound_shipment_count, inbound_overdue_units, inbound_p50_days, inbound_p80_days, inbound_p95_days, days_of_supply_p50, days_of_supply_p80, days_of_supply_p95. Default: stockout_risk_tier asc, then supply_buffer_risk_tier, then days_of_supply_p80. An unknown field falls back to the default and adds a warning.",
+        "description": "Sort by output fields including stockout_gap_days_p50/p80/p95, fba_days_of_supply, total_supply_days, inbound timing and inventory levels. Default: risk tier, buffer tier, then largest p80 stockout gap. An unknown field falls back to the default and adds a warning.",
         "properties": {
           "field": {
             "type": "string",
-            "description": "e.g. days_of_supply_p80, sales_velocity_30d, stockout_risk_tier"
+            "description": "e.g. stockout_gap_days_p80, sales_velocity_30d, stockout_risk_tier"
           },
           "direction": {
             "type": "string",
@@ -167,7 +167,7 @@
       "include_warehouse_stock": {
         "type": "boolean",
         "default": true,
-        "description": "Include non-FBA warehouse/3PL stock in available supply. Default: true."
+        "description": "Include physical non-transfer warehouse/3PL stock in total_available_stock. Warehouse stock is reported separately and is not assumed to be available at FBA for stockout forecasting. Default: true."
       },
       "include_inbound_details": {
         "type": "boolean",
@@ -179,7 +179,7 @@
         "minimum": 0,
         "maximum": 30,
         "default": 0,
-        "description": "Safety buffer subtracted from p80 inbound arrival estimates (accounts for receiving delays)."
+        "description": "Additional delay days added to each shipment arrival estimate in all scenarios (accounts for receiving delays). Default: 0."
       },
       "stockout_risk_filter": {
         "type": "array",
@@ -189,7 +189,8 @@
             "high",
             "moderate",
             "low",
-            "ok"
+            "ok",
+            "unknown"
           ]
         },
         "description": "Return only items matching these stockout risk tiers (OR logic). Omit to include all tiers."
@@ -266,14 +267,21 @@
                 "integer",
                 "null"
               ],
-              "description": "Current units in non-FBA warehouses/3PL (if include_warehouse_stock=true)."
+              "description": "Physical units in non-FBA warehouses/3PL, excluding warehouse names Transfer and Transfer Warehouse."
+            },
+            "warehouse_transfer_stock": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "Units in the Transfer or Transfer Warehouse ledger balance. Reported separately and excluded from warehouse_stock to avoid double-counting FBA inbound."
             },
             "total_available_stock": {
               "type": [
                 "integer",
                 "null"
               ],
-              "description": "sum(current_fba_stock, warehouse_stock)."
+              "description": "FBA stock plus physical warehouse stock when include_warehouse_stock=true; excludes inbound and transfer warehouse stock."
             },
             "inbound_shipments_json": {
               "type": "string",
@@ -311,26 +319,40 @@
               ],
               "description": "Total units in FBA inbound shipments."
             },
+            "inbound_forecastable_units": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "Inbound units with a valid ship date and lead-time estimate that are not past the p95 lead time; only these units enter the arrival simulation."
+            },
+            "inbound_unestimated_units": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "Inbound units without usable timing or already past the p95 lead time. Excluded from the arrival simulation; verify their status before relying on the forecast."
+            },
             "inbound_p50_days": {
               "type": [
                 "number",
                 "null"
               ],
-              "description": "p50 scenario: days until half of the timed inbound units arrive (units-weighted median of lane lead time minus days since shipped), less p80_arrival_buffer_days. Shipments already past their p95 lead time are overdue and left out of timing (see inbound_overdue_units); 0 when only overdue shipments remain. Null when nothing inbound has a lead time."
+              "description": "Days until half of forecastable inbound units arrive by their individual p50 lead-time estimates; the configured delay buffer is added. Not used as a single arrival date for the stockout simulation."
             },
             "inbound_p80_days": {
               "type": [
                 "number",
                 "null"
               ],
-              "description": "p80 scenario: days until half of the timed inbound units arrive (units-weighted median of lane lead time minus days since shipped), less p80_arrival_buffer_days. Shipments already past their p95 lead time are overdue and left out of timing (see inbound_overdue_units); 0 when only overdue shipments remain. Null when nothing inbound has a lead time."
+              "description": "Days until half of forecastable inbound units arrive by their individual p80 lead-time estimates; the configured delay buffer is added. Not used as a single arrival date for the stockout simulation."
             },
             "inbound_p95_days": {
               "type": [
                 "number",
                 "null"
               ],
-              "description": "p95 scenario: days until half of the timed inbound units arrive (units-weighted median of lane lead time minus days since shipped), less p80_arrival_buffer_days. Shipments already past their p95 lead time are overdue and left out of timing (see inbound_overdue_units); 0 when only overdue shipments remain. Null when nothing inbound has a lead time."
+              "description": "Days until half of forecastable inbound units arrive by their individual p95 lead-time estimates; the configured delay buffer is added. Not used as a single arrival date for the stockout simulation."
             },
             "inbound_shipment_count": {
               "type": [
@@ -346,26 +368,61 @@
               ],
               "description": "Inbound units on shipments already older than their p95 lane lead time. Counted in inbound_units, left out of inbound_pXX_days timing. Check them with supply_chain_shipment_arrival_oracle (signal Overdue)."
             },
+            "stockout_gap_days_p50": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "Total days FBA stock is depleted before individual forecastable shipments arrive in the p50 scenario. Null when velocity or shipment timing is not usable."
+            },
+            "stockout_gap_days_p80": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "Total days FBA stock is depleted before individual forecastable shipments arrive in the p80 scenario. Null when velocity or shipment timing is not usable."
+            },
+            "stockout_gap_days_p95": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "Total days FBA stock is depleted before individual forecastable shipments arrive in the p95 scenario. Null when velocity or shipment timing is not usable."
+            },
             "days_of_supply_p50": {
               "type": [
                 "number",
                 "null"
               ],
-              "description": "Days-of-supply if inbound arrives at p50 (median) likelihood."
+              "description": "Deprecated. Always null because the former field mixed a stockout timing gap with total days of supply. Use stockout_gap_days_p50 or fba_days_of_supply."
             },
             "days_of_supply_p80": {
               "type": [
                 "number",
                 "null"
               ],
-              "description": "Days-of-supply if inbound arrives at p80 likelihood."
+              "description": "Deprecated. Always null because the former field mixed a stockout timing gap with total days of supply. Use stockout_gap_days_p80 or fba_days_of_supply."
             },
             "days_of_supply_p95": {
               "type": [
                 "number",
                 "null"
               ],
-              "description": "Days-of-supply if inbound arrives at p95 likelihood (optimistic)."
+              "description": "Deprecated. Always null because the former field mixed a stockout timing gap with total days of supply. Use stockout_gap_days_p95 or fba_days_of_supply."
+            },
+            "fba_days_of_supply": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "Current FBA stock divided by weighted daily velocity; excludes inbound and warehouse stock."
+            },
+            "total_supply_days": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "description": "Current FBA stock plus forecastable inbound units divided by weighted daily velocity; excludes unestimated shipments and warehouse stock."
             },
             "stockout_risk_tier": {
               "type": "string",
@@ -373,9 +430,10 @@
                 "high",
                 "moderate",
                 "low",
-                "ok"
+                "ok",
+                "unknown"
               ],
-              "description": "Physical stockout risk classification based on p50/p80/p95 scenarios."
+              "description": "Physical stockout risk from shipment-by-shipment gap simulation; unknown when inbound timing is incomplete and no gap is established."
             },
             "supply_buffer_risk_tier": {
               "type": "string",
@@ -385,7 +443,7 @@
                 "low",
                 "ok"
               ],
-              "description": "Days-of-supply buffer risk classification (vs min_days_of_supply threshold) based on p50/p80/p95 scenarios."
+              "description": "Supply buffer risk based on forecastable FBA supply days versus min_days_of_supply; moderate means current FBA cover is below target but forecastable inbound raises total cover above target."
             },
             "stockout_critical_velocity": {
               "type": "object",
@@ -517,7 +575,7 @@
       }
     },
     {
-      "description": "Supply buffer below 28d target, sort by days_of_supply_p80 ascending",
+      "description": "Supply buffer below 28d target, sort by p80 stockout gap descending",
       "request": {
         "company_id": 42,
         "revenue_abcd_class": [
@@ -526,8 +584,8 @@
           "C"
         ],
         "sort": {
-          "field": "days_of_supply_p80",
-          "direction": "asc"
+          "field": "stockout_gap_days_p80",
+          "direction": "desc"
         },
         "limit": 50,
         "min_days_of_supply": 28,

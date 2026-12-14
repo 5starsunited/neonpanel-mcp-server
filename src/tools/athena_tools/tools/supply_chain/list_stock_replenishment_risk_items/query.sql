@@ -51,7 +51,6 @@ inventory_base AS (
       + coalesce(CAST(pil.fc_processing AS double), 0.0) AS current_fba_stock,
 
     -- Warehouse stock
-    coalesce(CAST(pil.total_balance_quantity AS double), 0.0) AS warehouse_stock,
     coalesce(pil.warehouse_balance_details_json, '[]') AS warehouse_balance_details_json,
 
     -- Sales velocity (precalculated windows)
@@ -76,6 +75,26 @@ inventory_base AS (
     AND (cardinality(p.product_families) = 0 OR contains(p.product_families, pil.product_family))
     AND (cardinality(p.countries) = 0 OR contains(p.countries, pil.country_code))
     AND (cardinality(p.revenue_abcd_classes) = 0 OR contains(p.revenue_abcd_classes, pil.revenue_abcd_class))
+),
+
+warehouse_entries AS (
+  SELECT
+    ib.inventory_id,
+    lower(trim(coalesce(json_extract_scalar(w.x, '$.warehouse_name'), ''))) AS warehouse_name,
+    coalesce(try_cast(json_extract_scalar(w.x, '$.balance_quantity') AS double), 0.0) AS balance_quantity
+  FROM inventory_base AS ib
+  CROSS JOIN UNNEST(CAST(json_parse(ib.warehouse_balance_details_json) AS ARRAY(JSON))) AS w (x)
+),
+
+warehouse_summary AS (
+  SELECT
+    inventory_id,
+    sum(CASE WHEN warehouse_name IN ('transfer', 'transfer warehouse') THEN balance_quantity ELSE 0.0 END)
+      AS warehouse_transfer_stock,
+    sum(CASE WHEN warehouse_name IN ('transfer', 'transfer warehouse') THEN 0.0 ELSE balance_quantity END)
+      AS warehouse_stock
+  FROM warehouse_entries
+  GROUP BY inventory_id
 ),
 
 -- One row per fba_shipments_json entry: days since shipped, lane lead times p50/p80/p95 (counted from
@@ -104,20 +123,21 @@ timed_entries AS (
 
 -- Days still to wait per scenario for fresh entries, with units-weighted running totals.
 waits AS (
-  SELECT w.inventory_id, w.scenario, w.wait_days,
+  SELECT w.inventory_id, w.ref, w.qty, w.scenario, w.wait_days,
          sum(w.qty) OVER (PARTITION BY w.inventory_id, w.scenario ORDER BY w.wait_days
                           ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_units,
          sum(w.qty) OVER (PARTITION BY w.inventory_id, w.scenario) AS fresh_units
   FROM (
-    SELECT t.inventory_id, t.qty, s.scenario,
+    SELECT t.inventory_id, t.ref, t.qty, s.scenario,
            greatest(0.0, CASE s.scenario
                            WHEN 'p50' THEN CASE WHEN t.p50 > 0 THEN t.p50 ELSE t.p80 END
                            WHEN 'p80' THEN t.p80
                            ELSE CASE WHEN t.p95 > 0 THEN t.p95 ELSE t.p80 END
-                         END - t.days_since_shipped) AS wait_days
+                         END - t.days_since_shipped) + p.p80_arrival_buffer_days AS wait_days
     FROM timed_entries AS t
+    CROSS JOIN params AS p
     CROSS JOIN UNNEST(ARRAY['p50', 'p80', 'p95']) AS s (scenario)
-    WHERE t.is_fresh
+    WHERE t.is_fresh AND t.qty > 0
   ) AS w
 ),
 
@@ -138,25 +158,72 @@ inbound_summary AS (
   SELECT
     e.inventory_id,
     sum(e.qty) AS inbound_units,
+    sum(CASE WHEN e.days_since_shipped IS NOT NULL AND e.p80 > 0
+                   AND e.days_since_shipped <= greatest(e.p80, e.p95)
+             THEN e.qty ELSE 0.0 END) AS inbound_forecastable_units,
+    sum(CASE WHEN e.days_since_shipped IS NULL OR e.p80 <= 0
+                   OR e.days_since_shipped > greatest(e.p80, e.p95)
+             THEN e.qty ELSE 0.0 END) AS inbound_unestimated_units,
     count(DISTINCT e.ref) AS inbound_shipment_count,
     sum(CASE WHEN e.days_since_shipped IS NOT NULL AND e.p80 > 0 AND e.days_since_shipped > greatest(e.p80, e.p95)
              THEN e.qty ELSE 0.0 END) AS inbound_overdue_units,
-    count_if(e.days_since_shipped IS NOT NULL AND e.p80 > 0) AS timed_count
+    count_if(e.days_since_shipped IS NOT NULL AND e.p80 > 0
+             AND e.days_since_shipped <= greatest(e.p80, e.p95) AND e.qty > 0) AS timed_count
   FROM inbound_entries AS e
   GROUP BY e.inventory_id
 ),
 
--- No fresh entries but overdue ones -> 0 (due any day). Nothing timed -> NULL.
+scenario_events AS (
+  SELECT
+    inventory_id,
+    scenario,
+    array_agg(
+      CAST(ROW(wait_days, qty) AS ROW(arrival_day double, qty double))
+      ORDER BY wait_days, ref
+    ) AS events
+  FROM waits
+  GROUP BY inventory_id, scenario
+),
+
+arrival_prefixes AS (
+  SELECT
+    w.inventory_id,
+    w.scenario,
+    w.wait_days,
+    v.current_fba_stock + sum(w.qty) OVER (
+      PARTITION BY w.inventory_id, w.scenario ORDER BY w.wait_days, w.ref
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS cumulative_units
+  FROM waits AS w
+  JOIN inventory_base AS v ON v.inventory_id = w.inventory_id
+),
+
+scenario_critical_velocities AS (
+  SELECT
+    inventory_id,
+    min(cumulative_units / wait_days) FILTER (WHERE scenario = 'p50' AND wait_days > 0) AS critical_velocity_p50,
+    min(cumulative_units / wait_days) FILTER (WHERE scenario = 'p80' AND wait_days > 0) AS critical_velocity_p80,
+    min(cumulative_units / wait_days) FILTER (WHERE scenario = 'p95' AND wait_days > 0) AS critical_velocity_p95
+  FROM arrival_prefixes
+  GROUP BY inventory_id
+),
+
+-- No valid ETA is treated as unknown, not as an arrival today.
 inbound_timing AS (
   SELECT
     ib.*,
+    coalesce(ws.warehouse_stock, 0.0) AS warehouse_stock,
+    coalesce(ws.warehouse_transfer_stock, 0.0) AS warehouse_transfer_stock,
     coalesce(s.inbound_overdue_units, 0.0) AS inbound_overdue_units,
     coalesce(s.inbound_units, 0.0) AS inbound_units_total,
+    coalesce(s.inbound_forecastable_units, 0.0) AS inbound_forecastable_units,
+    coalesce(s.inbound_unestimated_units, 0.0) AS inbound_unestimated_units,
     coalesce(s.inbound_shipment_count, 0) AS inbound_shipment_count_total,
     CASE WHEN m.median_wait_p50 IS NOT NULL THEN m.median_wait_p50 WHEN s.timed_count > 0 THEN 0.0 END AS median_wait_p50,
     CASE WHEN m.median_wait_p80 IS NOT NULL THEN m.median_wait_p80 WHEN s.timed_count > 0 THEN 0.0 END AS median_wait_p80,
     CASE WHEN m.median_wait_p95 IS NOT NULL THEN m.median_wait_p95 WHEN s.timed_count > 0 THEN 0.0 END AS median_wait_p95
   FROM inventory_base AS ib
+  LEFT JOIN warehouse_summary AS ws ON ws.inventory_id = ib.inventory_id
   LEFT JOIN inbound_summary AS s ON s.inventory_id = ib.inventory_id
   LEFT JOIN median_waits AS m ON m.inventory_id = ib.inventory_id
 ),
@@ -168,11 +235,11 @@ velocity_calculations AS (
 
     ia.inbound_units_total AS inbound_units,
     ia.inbound_shipment_count_total AS inbound_shipment_count,
-    -- Days until half the timed inbound units arrive, less the optional buffer.
+    -- Median wait until half the forecastable inbound units arrive; the delay buffer is additive.
     -- NULL when nothing inbound has a usable estimate.
-    CASE WHEN ia.median_wait_p50 IS NOT NULL THEN greatest(0.0, ia.median_wait_p50 - p.p80_arrival_buffer_days) END AS inbound_p50_days,
-    CASE WHEN ia.median_wait_p80 IS NOT NULL THEN greatest(0.0, ia.median_wait_p80 - p.p80_arrival_buffer_days) END AS inbound_p80_days,
-    CASE WHEN ia.median_wait_p95 IS NOT NULL THEN greatest(0.0, ia.median_wait_p95 - p.p80_arrival_buffer_days) END AS inbound_p95_days,
+    CASE WHEN ia.median_wait_p50 IS NOT NULL THEN ia.median_wait_p50 END AS inbound_p50_days,
+    CASE WHEN ia.median_wait_p80 IS NOT NULL THEN ia.median_wait_p80 END AS inbound_p80_days,
+    CASE WHEN ia.median_wait_p95 IS NOT NULL THEN ia.median_wait_p95 END AS inbound_p95_days,
 
     p.weight_30d * ia.sales_velocity_30d + p.weight_7d * ia.sales_velocity_7d + p.weight_3d * ia.sales_velocity_3d
       AS weighted_velocity,
@@ -181,52 +248,85 @@ velocity_calculations AS (
   CROSS JOIN params AS p
 ),
 
-dos AS (
-  -- Days of supply per arrival scenario:
-  --   no sales                      -> 999
-  --   nothing inbound with an ETA   -> FBA stock / velocity
-  --   stock runs out before arrival -> negative: days of stockout before the first arrival
-  --   otherwise                     -> (FBA stock + all inbound units) / velocity
+scenario_forecasts AS (
+  SELECT
+    v.inventory_id,
+    s.scenario,
+    CASE WHEN v.weighted_velocity <= 0 OR v.inbound_forecastable_units = 0 THEN NULL
+         ELSE reduce(
+           coalesce(e.events, CAST(ARRAY[] AS ARRAY(ROW(arrival_day double, qty double)))),
+           CAST(ROW(v.current_fba_stock, 0.0, 0.0) AS ROW(stock double, last_day double, gap_days double)),
+           (state, event) -> CAST(ROW(
+             greatest(0.0, state.stock - v.weighted_velocity * greatest(0.0, event.arrival_day - state.last_day))
+               + event.qty,
+             event.arrival_day,
+             state.gap_days + greatest(
+               0.0,
+               event.arrival_day - state.last_day - state.stock / v.weighted_velocity
+             )
+           ) AS ROW(stock double, last_day double, gap_days double)),
+           state -> state.gap_days
+         )
+    END AS stockout_gap_days
+  FROM velocity_calculations AS v
+  CROSS JOIN UNNEST(ARRAY['p50', 'p80', 'p95']) AS s (scenario)
+  LEFT JOIN scenario_events AS e
+    ON e.inventory_id = v.inventory_id AND e.scenario = s.scenario
+),
+
+scenario_metrics AS (
+  SELECT
+    inventory_id,
+    max(stockout_gap_days) FILTER (WHERE scenario = 'p50') AS stockout_gap_days_p50,
+    max(stockout_gap_days) FILTER (WHERE scenario = 'p80') AS stockout_gap_days_p80,
+    max(stockout_gap_days) FILTER (WHERE scenario = 'p95') AS stockout_gap_days_p95
+  FROM scenario_forecasts
+  GROUP BY inventory_id
+),
+
+forecast_summary AS (
   SELECT
     v.*,
-    CASE WHEN v.weighted_velocity > 0 THEN v.current_fba_stock / v.weighted_velocity ELSE 999.0 END AS fba_days_of_supply,
-    CASE WHEN v.weighted_velocity <= 0 THEN 999.0
-         WHEN v.inbound_p50_days IS NULL THEN v.current_fba_stock / v.weighted_velocity
-         WHEN v.current_fba_stock / v.weighted_velocity < v.inbound_p50_days THEN v.current_fba_stock / v.weighted_velocity - v.inbound_p50_days
-         ELSE (v.current_fba_stock + v.inbound_units) / v.weighted_velocity END AS days_of_supply_p50,
-    CASE WHEN v.weighted_velocity <= 0 THEN 999.0
-         WHEN v.inbound_p80_days IS NULL THEN v.current_fba_stock / v.weighted_velocity
-         WHEN v.current_fba_stock / v.weighted_velocity < v.inbound_p80_days THEN v.current_fba_stock / v.weighted_velocity - v.inbound_p80_days
-         ELSE (v.current_fba_stock + v.inbound_units) / v.weighted_velocity END AS days_of_supply_p80,
-    CASE WHEN v.weighted_velocity <= 0 THEN 999.0
-         WHEN v.inbound_p95_days IS NULL THEN v.current_fba_stock / v.weighted_velocity
-         WHEN v.current_fba_stock / v.weighted_velocity < v.inbound_p95_days THEN v.current_fba_stock / v.weighted_velocity - v.inbound_p95_days
-         ELSE (v.current_fba_stock + v.inbound_units) / v.weighted_velocity END AS days_of_supply_p95
+    m.stockout_gap_days_p50,
+    m.stockout_gap_days_p80,
+    m.stockout_gap_days_p95,
+    c.critical_velocity_p50,
+    c.critical_velocity_p80,
+    c.critical_velocity_p95,
+    CASE WHEN v.weighted_velocity > 0 THEN v.current_fba_stock / v.weighted_velocity END AS fba_days_of_supply,
+    CASE WHEN v.weighted_velocity > 0
+         THEN (v.current_fba_stock + v.inbound_forecastable_units) / v.weighted_velocity END AS total_supply_days
   FROM velocity_calculations AS v
+  LEFT JOIN scenario_metrics AS m ON m.inventory_id = v.inventory_id
+  LEFT JOIN scenario_critical_velocities AS c ON c.inventory_id = v.inventory_id
 ),
 
 risk_classification AS (
   SELECT
     d.*,
     CASE
-      WHEN d.days_of_supply_p50 < 0 THEN 'high'
-      WHEN d.days_of_supply_p80 < 0 THEN 'moderate'
-      WHEN d.days_of_supply_p95 < 0 THEN 'low'
+      WHEN d.weighted_velocity <= 0 THEN 'ok'
+      WHEN d.stockout_gap_days_p50 > 0 THEN 'high'
+      WHEN d.stockout_gap_days_p80 > 0 THEN 'moderate'
+      WHEN d.stockout_gap_days_p95 > 0 THEN 'low'
+      WHEN d.inbound_forecastable_units = 0 OR d.inbound_unestimated_units > 0 THEN 'unknown'
       ELSE 'ok'
     END AS stockout_risk_tier,
     CASE
-      WHEN d.days_of_supply_p50 < d.min_days_of_supply THEN 'high'
-      WHEN d.days_of_supply_p80 < d.min_days_of_supply THEN 'moderate'
-      WHEN d.days_of_supply_p95 < d.min_days_of_supply THEN 'low'
+      WHEN d.weighted_velocity <= 0 THEN 'ok'
+      WHEN d.total_supply_days < d.min_days_of_supply THEN 'high'
+      WHEN d.fba_days_of_supply < d.min_days_of_supply THEN 'moderate'
       ELSE 'ok'
     END AS supply_buffer_risk_tier,
 
     -- Velocity thresholds (units/day at which risk boundary is crossed)
-    CASE WHEN d.inbound_p50_days IS NULL THEN 999.0 ELSE d.current_fba_stock / greatest(0.1, d.inbound_p50_days) END AS stockout_critical_velocity_p50,
-    CASE WHEN d.inbound_p80_days IS NULL THEN 999.0 ELSE d.current_fba_stock / greatest(0.1, d.inbound_p80_days) END AS stockout_critical_velocity_p80,
-    CASE WHEN d.inbound_p95_days IS NULL THEN 999.0 ELSE d.current_fba_stock / greatest(0.1, d.inbound_p95_days) END AS stockout_critical_velocity_p95,
-    CASE WHEN d.weighted_velocity > 0 THEN d.current_fba_stock / greatest(0.1, CAST(d.min_days_of_supply AS double)) ELSE 0.0 END AS supply_buffer_critical_velocity
-  FROM dos AS d
+    d.critical_velocity_p50 AS stockout_critical_velocity_p50,
+    d.critical_velocity_p80 AS stockout_critical_velocity_p80,
+    d.critical_velocity_p95 AS stockout_critical_velocity_p95,
+    CASE WHEN d.weighted_velocity > 0
+         THEN (d.current_fba_stock + d.inbound_forecastable_units) / greatest(0.1, CAST(d.min_days_of_supply AS double))
+         ELSE 0.0 END AS supply_buffer_critical_velocity
+  FROM forecast_summary AS d
 )
 
 SELECT
@@ -245,7 +345,8 @@ SELECT
 
   r.current_fba_stock AS current_fba_stock,
   r.warehouse_stock AS warehouse_stock,
-  r.current_fba_stock + r.warehouse_stock AS total_available_stock,
+  r.warehouse_transfer_stock AS warehouse_transfer_stock,
+  r.total_available_stock AS total_available_stock,
   r.fba_shipments_json AS inbound_shipments_json,
   r.warehouse_balance_details_json AS warehouse_balance_details_json,
 
@@ -255,20 +356,26 @@ SELECT
   r.weighted_velocity AS weighted_velocity,
 
   r.inbound_units AS inbound_units,
+  r.inbound_forecastable_units AS inbound_forecastable_units,
+  r.inbound_unestimated_units AS inbound_unestimated_units,
   r.inbound_p50_days AS inbound_p50_days,
   r.inbound_p80_days AS inbound_p80_days,
   r.inbound_p95_days AS inbound_p95_days,
   r.inbound_shipment_count AS inbound_shipment_count,
   r.inbound_overdue_units AS inbound_overdue_units,
 
-  r.days_of_supply_p50 AS days_of_supply_p50,
-  r.days_of_supply_p80 AS days_of_supply_p80,
-  r.days_of_supply_p95 AS days_of_supply_p95,
+  r.stockout_gap_days_p50 AS stockout_gap_days_p50,
+  r.stockout_gap_days_p80 AS stockout_gap_days_p80,
+  r.stockout_gap_days_p95 AS stockout_gap_days_p95,
+  CAST(NULL AS double) AS days_of_supply_p50,
+  CAST(NULL AS double) AS days_of_supply_p80,
+  CAST(NULL AS double) AS days_of_supply_p95,
   r.fba_days_of_supply AS fba_days_of_supply,
+  r.total_supply_days AS total_supply_days,
 
   r.stockout_risk_tier AS stockout_risk_tier,
   r.supply_buffer_risk_tier AS supply_buffer_risk_tier,
-  CASE r.stockout_risk_tier WHEN 'high' THEN 1 WHEN 'moderate' THEN 2 WHEN 'low' THEN 3 ELSE 4 END
+  CASE r.stockout_risk_tier WHEN 'high' THEN 1 WHEN 'moderate' THEN 2 WHEN 'low' THEN 3 WHEN 'ok' THEN 4 ELSE 5 END
     AS stockout_risk_rank,
   CASE r.supply_buffer_risk_tier WHEN 'high' THEN 1 WHEN 'moderate' THEN 2 WHEN 'low' THEN 3 ELSE 4 END
     AS supply_buffer_risk_rank,
@@ -281,7 +388,9 @@ SELECT
   concat(
     r.stockout_risk_tier, ' stockout risk / ',
     r.supply_buffer_risk_tier, ' buffer risk (',
-    regexp_replace(format('%.1f', r.days_of_supply_p80), '\.0$', ''), 'd supply at p80)'
+    CASE WHEN r.stockout_gap_days_p80 IS NULL THEN 'unknown p80 timing'
+         ELSE concat(regexp_replace(format('%.1f', r.stockout_gap_days_p80), '\.0$', ''), 'd p80 stockout gap')
+    END, ')'
   ) AS recommendation
 FROM risk_classification AS r
 CROSS JOIN params AS p

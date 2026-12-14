@@ -29,7 +29,7 @@ test('stock risk SQL placeholders are all supplied by register.ts', () => {
 test('stock risk sort maps to ORDER BY and falls back with a warning', () => {
   assert.equal(
     buildOrderByClause(undefined).clause,
-    'stockout_risk_rank ASC, supply_buffer_risk_rank ASC, days_of_supply_p80 ASC',
+    'stockout_risk_rank ASC, supply_buffer_risk_rank ASC, stockout_gap_days_p80 DESC',
   );
   const byVelocity = buildOrderByClause({ field: 'sales_velocity_30d', direction: 'desc' });
   assert.match(byVelocity.clause, /^sales_velocity_30d DESC NULLS LAST, stockout_risk_rank ASC/);
@@ -37,7 +37,7 @@ test('stock risk sort maps to ORDER BY and falls back with a warning', () => {
   assert.match(buildOrderByClause({ field: 'stockout_risk_tier' }).clause, /^stockout_risk_rank ASC NULLS LAST/);
 
   const bad = buildOrderByClause({ field: 'sales_velocity_30d; DROP TABLE x' });
-  assert.equal(bad.clause, 'stockout_risk_rank ASC, supply_buffer_risk_rank ASC, days_of_supply_p80 ASC');
+  assert.equal(bad.clause, 'stockout_risk_rank ASC, supply_buffer_risk_rank ASC, stockout_gap_days_p80 DESC');
   assert.match(bad.warning ?? '', /not sortable/);
 });
 
@@ -65,15 +65,22 @@ test('FBA replenishment: on hand excludes Amazon inbound; priority follows recom
   assert.match(register, /if \(hasTargets\) \{[^}]*planning_base = 'all';/);
 });
 
-test('stock risk days of supply count inbound arriving after days already in transit', () => {
+test('stock risk simulates shipment arrivals individually and reports stockout gaps', () => {
   const sql = read('list_stock_replenishment_risk_items', 'query.sql');
   // p50_days in fba_shipments_json is the lane lead time from the ship date, not days left.
   assert.match(sql, /date_diff\('day', try_cast\(substr\(json_extract_scalar\(e\.x, '\$\.shipped'\), 1, 10\) AS date\), current_date\)/);
-  // units-weighted median wait over entries not yet past their p95 lead time
+  // Keep the unit-weighted median for descriptive timing, but simulate every shipment separately.
   assert.match(sql, /t\.days_since_shipped <= greatest\(t\.p80, t\.p95\) AS is_fresh/);
   assert.match(sql, /running_units \* 2 >= fresh_units/);
   assert.match(sql, /AS inbound_overdue_units/);
-  assert.match(sql, /ELSE \(v\.current_fba_stock \+ v\.inbound_units\) \/ v\.weighted_velocity END AS days_of_supply_p80/);
+  assert.match(sql, /array_agg\([\s\S]*?ORDER BY wait_days, ref/);
+  assert.match(sql, /reduce\([\s\S]*?state\.stock - v\.weighted_velocity[\s\S]*?event\.qty/);
+  assert.match(sql, /AS stockout_gap_days_p80/);
+  assert.match(sql, /CAST\(NULL AS double\) AS days_of_supply_p80/);
+  assert.doesNotMatch(sql, /ELSE \(v\.current_fba_stock \+ v\.inbound_units\) \/ v\.weighted_velocity END AS days_of_supply_p80/);
+  assert.match(sql, /END - t\.days_since_shipped\) \+ p\.p80_arrival_buffer_days AS wait_days/);
+  assert.match(sql, /warehouse_name IN \('transfer', 'transfer warehouse'\)/);
+  assert.match(sql, /AS warehouse_transfer_stock/);
 });
 
 test('arrival oracle: sku filter and prefix-only ref search', async () => {

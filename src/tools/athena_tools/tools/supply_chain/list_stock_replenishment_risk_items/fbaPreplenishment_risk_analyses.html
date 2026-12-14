@@ -122,12 +122,12 @@ Supply buffer risk: ok (exclude critical/moderate)
 </ul>
 <h3 id="analysis-pipeline">Analysis Pipeline </h3>
 <ol>
-<li><strong>Snapshot Selection</strong>: Fetch latest inventory partition for authorized companies</li>
-<li><strong>Inventory Aggregation</strong>: Combine FBA stock (available + fc_transfer + fc_processing) + warehouse stock</li>
-<li><strong>Inbound Parsing</strong>: Extract shipment counts, quantities, and arrival confidence levels</li>
+<li><strong>Snapshot Selection</strong>: Fetch authorized company rows from the Lakehouse planning core</li>
+<li><strong>Inventory Aggregation</strong>: Combine FBA stock (available + fc_transfer + fc_processing); report physical warehouse stock separately from Transfer warehouse balances</li>
+<li><strong>Inbound Parsing</strong>: Extract each shipment's quantity, ship date, and arrival estimates; shipments without usable timing or past p95 are excluded from the simulation</li>
 <li><strong>Velocity Weighting</strong>: Apply user-configured weights to 30d/7d/3d windows</li>
-<li><strong>Days-of-Supply Calculation</strong>: Compute three scenarios (p50/p80/p95) accounting for inbound arrivals</li>
-<li><strong>Risk Classification</strong>: Assign stockout risk and buffer risk tiers based on calculated days-of-supply</li>
+<li><strong>Arrival Simulation</strong>: For each p50/p80/p95 scenario, order individual shipments by estimated arrival, consume FBA stock between arrivals, add each shipment at its own ETA, and total depleted-stock days before replenishment</li>
+<li><strong>Risk Classification</strong>: Use simulated stockout gaps and reliable total FBA cover; report unknown when timing is incomplete and no gap was established</li>
 <li><strong>Velocity Thresholds</strong>: Derive critical velocity benchmarks (units/day) for each risk boundary</li>
 <li><strong>Warehouse Ranking</strong>: Identify viable warehouse transfers and PO alternatives</li>
 <li><strong>Output Enrichment</strong>: Add recommendations and risk summary</li>
@@ -135,17 +135,17 @@ Supply buffer risk: ok (exclude critical/moderate)
 <h3 id="risk-tier-definition">Risk Tier Definition </h3>
 <h4 id="stockout-risk-physical-inventory-depletion">Stockout Risk (Physical Inventory Depletion) </h4>
 <ul>
-<li><strong>High</strong>: <code>days_of_supply(p50) &lt; 0</code> – Will stockout even at median inbound arrival</li>
-<li><strong>Moderate</strong>: <code>days_of_supply(p50) ≥ 0</code> but <code>days_of_supply(p80) &lt; 0</code> – Risky if inbound is delayed</li>
-<li><strong>Low</strong>: <code>days_of_supply(p80) ≥ 0</code> but <code>days_of_supply(p95) &lt; 0</code> – Only at-risk in optimistic scenarios</li>
-<li><strong>OK</strong>: <code>days_of_supply(p95) ≥ 0</code> – All scenarios positive, healthy position</li>
+<li><strong>High</strong>: Positive <code>stockout_gap_days_p50</code></li>
+<li><strong>Moderate</strong>: No p50 gap; positive <code>stockout_gap_days_p80</code></li>
+<li><strong>Low</strong>: No p50/p80 gap; positive <code>stockout_gap_days_p95</code></li>
+<li><strong>OK</strong>: No simulated gap in any scenario</li>
+<li><strong>Unknown</strong>: Inbound timing is absent or incomplete, with no established gap</li>
 </ul>
 <h4 id="days-of-supply-buffer-risk-below-minimum-threshold">Days-of-Supply Buffer Risk (Below Minimum Threshold) </h4>
 <ul>
-<li><strong>High</strong>: <code>days_of_supply(p50) &lt; min_days_of_supply</code> – Below target even at median</li>
-<li><strong>Moderate</strong>: <code>days_of_supply(p50) ≥ min_days</code> but <code>days_of_supply(p80) &lt; min_days</code> – At risk if delayed</li>
-<li><strong>Low</strong>: <code>days_of_supply(p80) ≥ min_days</code> but <code>days_of_supply(p95) &lt; min_days</code> – Marginal in pessimistic scenarios</li>
-<li><strong>OK</strong>: <code>days_of_supply(p95) ≥ min_days</code> – All scenarios above target</li>
+<li><strong>High</strong>: <code>total_supply_days &lt; min_days_of_supply</code> – Current FBA plus forecastable inbound is below target</li>
+<li><strong>Moderate</strong>: Current FBA cover is below target but reliable inbound raises total cover above target</li>
+<li><strong>OK</strong>: Current FBA cover meets the target</li>
 </ul>
 <h3 id="velocity-weighting-modes">Velocity Weighting Modes </h3>
 <p><strong>Balanced (0.5 / 0.3 / 0.2)</strong> [Default]</p>
@@ -179,8 +179,8 @@ Supply buffer risk: ok (exclude critical/moderate)
 <h3 id="risk-analysis-settings-tool-specific">Risk Analysis Settings (Tool-Specific) </h3>
 <ul>
 <li><code>min_days_of_supply</code>: Target minimum days of supply (default: 28)</li>
-<li><code>p80_arrival_buffer_days</code>: Safety buffer applied to inbound estimates (default: 0, range: 0–30)</li>
-<li><code>include_warehouse_stock</code>: Include non-FBA inventory in supply calc (default: true)</li>
+<li><code>p80_arrival_buffer_days</code>: Additional delay added to each shipment arrival estimate in all scenarios (default: 0, range: 0–30)</li>
+<li><code>include_warehouse_stock</code>: Include physical non-transfer warehouse stock in total_available_stock; not assumed to be at FBA (default: true)</li>
 <li><code>include_inbound_details</code>: Include detailed FBA inbound info (default: true)</li>
 <li><code>velocity_weighting_mode</code>: Preset mode (balanced/conservative/aggressive) or custom weights</li>
 <li><code>stockout_risk_filter</code>: Return only specific stockout risk tiers</li>
@@ -188,7 +188,7 @@ Supply buffer risk: ok (exclude critical/moderate)
 </ul>
 <h3 id="output-controls">Output Controls </h3>
 <ul>
-<li><code>sort</code>: Sort by field (e.g., days_of_supply_p80, stockout_risk_tier) and direction</li>
+<li><code>sort</code>: Sort by field (e.g., stockout_gap_days_p80, stockout_risk_tier) and direction</li>
 <li><code>limit</code>: Max items to return (default: 50, max: 500)</li>
 <li><code>select_fields</code>: Project specific output columns (optional)</li>
 </ul>
@@ -201,8 +201,9 @@ Supply buffer risk: ok (exclude critical/moderate)
 <p><strong>Stock Levels</strong></p>
 <ul>
 <li><code>current_fba_stock</code>: Available FBA units (ready-to-ship + in-transfer + processing)</li>
-<li><code>warehouse_stock</code>: Non-FBA warehouse/3PL units (if <code>include_warehouse_stock=true</code>)</li>
-<li><code>total_available_stock</code>: Sum of FBA and warehouse stock</li>
+<li><code>warehouse_stock</code>: Physical non-FBA warehouse/3PL units, excluding Transfer and Transfer Warehouse locations</li>
+<li><code>warehouse_transfer_stock</code>: Transfer Warehouse ledger units, reported separately to avoid overlap with inbound shipments</li>
+<li><code>total_available_stock</code>: FBA plus physical warehouse stock when requested; excludes inbound and transfer warehouse stock</li>
 </ul>
 <p><strong>Sales Velocity</strong></p>
 <ul>
@@ -212,25 +213,28 @@ Supply buffer risk: ok (exclude critical/moderate)
 <p><strong>Inbound Supply</strong></p>
 <ul>
 <li><code>inbound_units</code>: Total units in active FBA shipments</li>
-<li><code>inbound_p50_days</code>, <code>inbound_p80_days</code>, <code>inbound_p95_days</code>: Arrival likelihood (days)</li>
+<li><code>inbound_forecastable_units</code>: Units with usable timing that are not past p95</li>
+<li><code>inbound_unestimated_units</code>: Units with missing timing or past p95, excluded from the simulation</li>
+<li><code>inbound_p50_days</code>, <code>inbound_p80_days</code>, <code>inbound_p95_days</code>: Median wait until half the forecastable units arrive; descriptive only</li>
 <li><code>inbound_shipment_count</code>: Number of in-flight shipments</li>
 </ul>
-<p><strong>Days-of-Supply Scenarios</strong></p>
+<p><strong>Supply and Stockout Forecast</strong></p>
 <ul>
-<li><code>days_of_supply_p50</code>: DOS at 50th percentile (median) inbound arrival</li>
-<li><code>days_of_supply_p80</code>: DOS at 80th percentile inbound arrival</li>
-<li><code>days_of_supply_p95</code>: DOS at 95th percentile (optimistic) arrival</li>
+<li><code>fba_days_of_supply</code>: Current FBA stock divided by weighted velocity</li>
+<li><code>total_supply_days</code>: Current FBA stock plus forecastable inbound units, divided by weighted velocity</li>
+<li><code>stockout_gap_days_p50</code>, <code>stockout_gap_days_p80</code>, <code>stockout_gap_days_p95</code>: Total days FBA stock is depleted before individual shipments arrive in each scenario</li>
+<li>Deprecated <code>days_of_supply_p50/p80/p95</code> fields remain for compatibility but always return null; use the gap fields and <code>fba_days_of_supply</code> instead</li>
 </ul>
 <p><strong>Risk Classification</strong></p>
 <ul>
-<li><code>stockout_risk_tier</code>: high / moderate / low / ok</li>
-<li><code>supply_buffer_risk_tier</code>: high / moderate / low / ok</li>
+<li><code>stockout_risk_tier</code>: high / moderate / low / ok / unknown</li>
+<li><code>supply_buffer_risk_tier</code>: high / moderate / ok</li>
 </ul>
 <p><strong>Critical Velocity Thresholds</strong></p>
 <ul>
 <li><code>stockout_critical_velocity</code>: {p50_units_per_day, p80_units_per_day, p95_units_per_day}
 <ul>
-<li>Velocity (units/day) at which physical stockout occurs</li>
+<li>Maximum velocity (units/day) supported by cumulative stock at each shipment ETA</li>
 </ul>
 </li>
 <li><code>supply_buffer_critical_velocity</code>: {p50_units_per_day, p80_units_per_day, p95_units_per_day}
@@ -260,21 +264,21 @@ Supply buffer risk: ok (exclude critical/moderate)
   "limit": 20,
   "stockout_risk_filter": ["high"]
 }
-</code></pre><p>→ Returns 3 items that will stockout within 24 hours even at median inbound arrival</p>
+</code></pre><p>→ Returns items with an estimated gap before individually timed inbound shipments arrive in the p50 scenario</p>
 <h3 id="example-2-approaching-minimum-buffer-proactive-planning">Example 2: Approaching Minimum Buffer (Proactive Planning) </h3>
 <pre data-role="codeBlock" data-info="json" class="language-json json"><code>{
   "company_id": 42,
   "brand": ["Nike", "Adidas"],
   "sort": {
-    "field": "days_of_supply_p80",
-    "direction": "asc"
+    "field": "stockout_gap_days_p80",
+    "direction": "desc"
   },
   "limit": 50,
   "min_days_of_supply": 28,
   "velocity_weighting_mode": "balanced",
   "supply_buffer_risk_filter": ["high", "moderate"]
 }
-</code></pre><p>→ Returns items below 28-day buffer sorted by urgency; sorted by increasing DOS for prioritization</p>
+</code></pre><p>→ Returns items below the 28-day buffer target, prioritizing the largest forecast p80 stockout gaps</p>
 <h3 id="example-3-aggressive-velocity-mode-high-growth-items">Example 3: Aggressive Velocity Mode (High-Growth Items) </h3>
 <pre data-role="codeBlock" data-info="json" class="language-json json"><code>{
   "company_id": 42,
