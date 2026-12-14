@@ -6,6 +6,7 @@ import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { athenaBigintArray, athenaVarcharArray, runLakehouseQuery } from '../lakehouse';
+import { applySelectFields } from '../../brand_analytics/select-fields';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{
@@ -187,6 +188,19 @@ function parseJsonField(value: unknown): unknown {
   }
 }
 
+// Applies select_fields after enrichment so computed fields (po_recommended, parsed velocities) can be selected.
+export function projectRiskItems(
+  rows: Record<string, unknown>[],
+  selectFields: string[] | undefined,
+): { items: Record<string, unknown>[]; warning?: string } {
+  const projected = applySelectFields(rows, selectFields);
+  if (!projected._unrecognized_fields) return { items: projected.items };
+  return {
+    items: projected.items,
+    warning: `select_fields not recognized: ${projected._unrecognized_fields.join(', ')}. Available: ${(projected._available_fields ?? []).join(', ')}.`,
+  };
+}
+
 function enrichWithRecommendations(rows: any[]): any[] {
   return rows.map((row) => {
     const po_recommended =
@@ -349,12 +363,16 @@ export function registerSupplyChainListStockReplenishmentRiskItemsTool(registry:
           }
         }
 
+        const projected = projectRiskItems(enriched, parsed.select_fields);
+        if (projected.warning) warnings.push(projected.warning);
+        const projectedFields = parsed.select_fields?.length ? Object.keys(projected.items[0] ?? {}) : undefined;
+
         return {
-          items: enriched,
+          items: projected.items,
           meta: {
             applied_sort: orderBy.applied,
             selected_fields: parsed.select_fields,
-            included_fields: [
+            included_fields: projectedFields ?? [
               'inventory_id',
               'sku',
               'child_asin',

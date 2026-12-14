@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { buildOrderByClause } from '../src/tools/athena_tools/tools/supply_chain/list_stock_replenishment_risk_items/register';
+import { buildOrderByClause, projectRiskItems } from '../src/tools/athena_tools/tools/supply_chain/list_stock_replenishment_risk_items/register';
 
 const root = path.join(process.cwd(), 'src/tools/athena_tools/tools/supply_chain');
 const read = (tool: string, file: string) => fs.readFileSync(path.join(root, tool, file), 'utf8');
@@ -95,6 +95,15 @@ test('arrival oracle: sku filter and prefix-only ref search', async () => {
   assert.match(String(data.search_filter), /LOWER\(s\.ref_number\) LIKE LOWER\('SC%'\)/);
   assert.match(String(data.sku_filter), /ap\.sku IN \('5SU-MFC-SEAT''X'\)/);
   assert.equal(buildTemplateData(inputSchema.parse({ company_id: 106 }), '').sku_filter, '1=1');
+});
+
+test('stock risk select_fields returns only the requested columns and flags unknown ones', () => {
+  const rows = [{ sku: 'A', stockout_gap_days_p80: 5.06, product_name: 'x', inbound_shipments_json: '[]' }];
+  assert.deepEqual(projectRiskItems(rows, ['sku', 'stockout_gap_days_p80']).items, [{ sku: 'A', stockout_gap_days_p80: 5.06 }]);
+  assert.deepEqual(projectRiskItems(rows, undefined).items, rows);
+  const unknown = projectRiskItems(rows, ['sku', 'days_of_supply']);
+  assert.deepEqual(unknown.items, [{ sku: 'A' }]);
+  assert.match(unknown.warning ?? '', /not recognized: days_of_supply/);
 });
 
 test('stock risk tier filters apply on their own (one empty filter no longer passes every row)', () => {
