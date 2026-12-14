@@ -26,7 +26,15 @@ export function createAssumeRoleCredentialsProvider(options: {
       }),
     );
     const credentials = assumed.Credentials;
-    if (!credentials?.AccessKeyId || !credentials.SecretAccessKey) {
+    const expiresAt = credentials?.Expiration?.getTime();
+    if (
+      !credentials?.AccessKeyId ||
+      !credentials.SecretAccessKey ||
+      !credentials.SessionToken ||
+      expiresAt === undefined ||
+      !Number.isFinite(expiresAt) ||
+      expiresAt <= Date.now()
+    ) {
       throw new AppError('Failed to assume the configured AWS read role.', {
         status: 502,
         code: options.errorCode,
@@ -39,10 +47,9 @@ export function createAssumeRoleCredentialsProvider(options: {
         accessKeyId: credentials.AccessKeyId,
         secretAccessKey: credentials.SecretAccessKey,
         sessionToken: credentials.SessionToken,
+        expiration: credentials.Expiration,
       },
-      expiresAt: credentials.Expiration
-        ? new Date(credentials.Expiration).getTime()
-        : now + 60 * 60_000,
+      expiresAt,
     };
 
     return cached.credentials;
