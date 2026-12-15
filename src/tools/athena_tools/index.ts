@@ -22,7 +22,6 @@ import { registerSupplyChainListComponentBuyPlanTool } from './tools/supply_chai
 import { registerForecastingGetSalesForecastDetailsTool } from './tools/forecasting/get_sales_forecast_details/register';
 import { registerForecastingCompareSalesForecastScenariosTool } from './tools/forecasting/compare_sales_forecast_scenarios/register';
 import { registerForecastingWriteSalesForecastTool } from './tools/forecasting/write_sales_forecast/register';
-import { registerForecastingMigrateLegacyManualForecastsTool } from './tools/forecasting/migrate_legacy_manual_forecasts/register';
 import { registerForecastingGenerateSalesForecastTool } from './tools/forecasting/generate_sales_forecast/register';
 import { registerForecastingListSalesForecastsTool } from './tools/forecasting/list_sales_forecasts/register';
 import { registerForecastingRunSalesForecastJobTool } from './tools/forecasting/run_sales_forecast_job/register';
@@ -89,7 +88,6 @@ export function registerAthenaTools(registry: ToolRegistry) {
   registerForecastingGetSalesForecastDetailsTool(registry);
   registerForecastingCompareSalesForecastScenariosTool(registry);
   registerForecastingWriteSalesForecastTool(registry);
-  registerForecastingMigrateLegacyManualForecastsTool(registry);
   registerForecastingGenerateSalesForecastTool(registry);
   registerForecastingListSalesForecastsTool(registry);
   registerForecastingRunSalesForecastJobTool(registry);
