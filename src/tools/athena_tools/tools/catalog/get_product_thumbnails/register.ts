@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
+import { athenaBigintArray, athenaVarcharArray, runLakehouseQuery } from '../../supply_chain/lakehouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import { AppError } from '../../../../../lib/errors';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
@@ -77,18 +77,14 @@ export function parseThumbnailInput(raw: unknown): ThumbnailToolInput {
   return parsed.data as ThumbnailToolInput;
 }
 
-function sqlStringLiteral(value: string): string {
-  return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
-}
-
 /** Fills the SQL template. Inputs are already validated (ASIN/ints), and still escaped. */
 export function buildThumbnailQuery(template: string, input: ThumbnailToolInput): string {
   const asins = input.items.flatMap((i) => ('asin' in i ? [i.asin.toUpperCase()] : []));
   const ids = input.items.flatMap((i) => ('inventory_id' in i ? [Math.trunc(i.inventory_id)] : []));
   return renderSqlTemplate(template, {
     company_id: String(Math.trunc(input.company_id)),
-    asins_array: `CAST([${asins.map(sqlStringLiteral).join(',')}] AS Array(String))`,
-    inventory_ids_array: `CAST([${ids.map((n) => `toInt64(${n})`).join(',')}] AS Array(Int64))`,
+    asins_array: athenaVarcharArray(asins),
+    inventory_ids_array: athenaBigintArray(ids),
   });
 }
 
@@ -158,7 +154,7 @@ export function registerCatalogGetProductThumbnailsTool(registry: ToolRegistry):
     canAccess: callerCanAccessCompany,
     loadRows: async (input) => {
       const template = await loadTextFile(sqlPath);
-      const result = await runClickHouseQuery({ query: buildThumbnailQuery(template, input), timeoutMs: 15_000 });
+      const result = await runLakehouseQuery(buildThumbnailQuery(template, input), 5000);
       return result.rows as SnapshotImageRow[];
     },
     store: getDefaultThumbnailStore,
