@@ -38,7 +38,12 @@ const server = http.createServer((req, res) => {
     res.writeHead(status, { 'content-type': 'application/json' });
     res.end(JSON.stringify(payload));
   };
-  if (url.pathname === '/api/v1/companies') return send(200, { data: [{ id: 7, uuid: 'cu-7' }, { id: 8, uuid: 'cu-8' }] });
+  if (url.pathname === '/api/v1/companies') {
+    // 61 companies, 60 per page: company 9 is alone on page 2.
+    const all = [{ id: 7, uuid: 'cu-7' }, { id: 8, uuid: 'cu-8' }, ...Array.from({ length: 58 }, (_, i) => ({ id: 100 + i, uuid: `cu-${100 + i}` })), { id: 9, uuid: 'cu-9' }];
+    const page = Number(url.searchParams.get('page') ?? 1);
+    return send(200, { data: all.slice((page - 1) * 60, page * 60) });
+  }
   if (url.pathname === '/api/v1/companies/cu-7/forecasts' && req.method === 'GET') {
     const page = Number(url.searchParams.get('page') ?? 1);
     return send(200, { current_page: page, per_page: 500, last_page: pages.length, total: 4, data: pages[page - 1] ?? [] });
@@ -202,4 +207,12 @@ test('compare_sales_forecast_scenarios merges manual series with the automatic r
   // Only the automatic scenario requested: no manual series.
   assert.deepEqual(compare.selectManualCompareRows(manual, { ...selection, scenarioSelectors: ['rwlt_monthly_plan'] }), []);
   assert.equal(compare.selectManualCompareRows(manual, { ...selection, scenarioSelectors: ['3'] }).length, 3);
+});
+
+test('the company UUID is found beyond the first page of /api/v1/companies', async () => {
+  const { resolveCompanyUuid } = await import('../src/tools/athena_tools/tools/supply_chain/planning-rest');
+  requests.length = 0;
+  assert.equal(await resolveCompanyUuid({ company_id: 9 }, 't'), 'cu-9');
+  assert.deepEqual(requests.filter((url) => url.pathname === '/api/v1/companies').map((url) => url.searchParams.get('page')), ['1', '2']);
+  await assert.rejects(resolveCompanyUuid({ company_id: 999 }, 't'), /not found/);
 });
