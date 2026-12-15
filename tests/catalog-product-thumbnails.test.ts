@@ -79,10 +79,10 @@ test('SQL is scoped to the one company and carries only the requested keys', () 
   });
   assert.equal(
     sql,
-    "c=106 a=CAST(['B08DJ652YL'] AS Array(String)) i=CAST([toInt64(9479)] AS Array(Int64))",
+    "c=106 a=ARRAY['B08DJ652YL'] i=CAST(ARRAY[9479] AS ARRAY(bigint))",
   );
   const empty = buildThumbnailQuery(template, { company_id: 5, size: 48, items: [{ inventory_id: 1 }] });
-  assert.match(empty, /a=CAST\(\[\] AS Array\(String\)\)/);
+  assert.match(empty, /a=CAST\(ARRAY\[\] AS ARRAY\(varchar\)\)/);
 });
 
 test('pickImageUrl prefers the requested marketplace, falls back, and ignores placeholders', () => {
