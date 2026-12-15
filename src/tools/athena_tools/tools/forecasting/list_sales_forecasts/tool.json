@@ -1,6 +1,6 @@
 {
   "name": "forecasting_list_sales_forecasts",
-  "description": "List all available forecast runs for a company. Returns one row per distinct forecast run (unique calc_period + updated_at + dataset combination) with summary statistics.\n\nUse this tool FIRST to discover what forecasts exist before comparing or reviewing them.\n\nEach row represents a forecast run and includes:\n- calc_period: the calculation period (YYYY-MM) that groups the run\n- updated_at: timestamp when the run was written\n- dataset: scenario/method name (e.g. 'rwlt_monthly_plan', 'manual', 'actual')\n- item_count: how many distinct SKUs/inventory_ids are in this run\n- period_count: how many forecast months are covered\n- period_start / period_end: the date range of forecast periods\n- total_units / total_sales_amount: aggregate totals across all items and periods\n\nDefault sort: calc_period DESC, updated_at DESC (most recent first).\nTip: use limit=1 to get just the latest forecast run.\n\nImportant (company selection):\n- query.filters.company_id (required, integer)\n\nOptional filters:\n- query.filters.scenario: filter by dataset/scenario name(s)\n- query.filters.marketplace: filter by marketplace (US, UK)\n- query.filters.calc_period: filter to specific calc_period(s) (YYYY-MM format)",
+  "description": "List all available forecast runs for a company. Returns one row per distinct forecast run (unique calc_period + updated_at + dataset combination) with summary statistics.\n\nUse this tool FIRST to discover what forecasts exist before comparing or reviewing them.\n\nEach row represents a forecast run and includes:\n- calc_period: the calculation period (YYYY-MM) that groups the run\n- updated_at: timestamp when the run was written\n- dataset: scenario/method name (e.g. 'rwlt_monthly_plan', 'manual', 'actual')\n- scenario_id / scenario_name: the NeonPanel scenario, when known\n\nAutomatic runs and actuals come from the Lakehouse; manual forecasts are read live from the NeonPanel Forecast API, one run per manual scenario (dated by its newest row)\n- item_count: how many distinct SKUs/inventory_ids are in this run\n- period_count: how many forecast months are covered\n- period_start / period_end: the date range of forecast periods\n- total_units / total_sales_amount: aggregate totals across all items and periods\n\nDefault sort: calc_period DESC, updated_at DESC (most recent first).\nTip: use limit=1 to get just the latest forecast run.\n\nImportant (company selection):\n- query.filters.company_id (required, integer)\n\nOptional filters:\n- query.filters.scenario: filter by dataset/scenario name(s)\n- query.filters.marketplace: filter by marketplace (US, UK)\n- query.filters.calc_period: filter to specific calc_period(s) (YYYY-MM format)",
   "isConsequential": false,
   "inputSchema": {
     "type": "object",
@@ -25,7 +25,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Filter by dataset/scenario name (e.g. 'rwlt_monthly_plan', 'manual', 'actual')."
+                "description": "Filter by dataset/scenario (case-insensitive): method slug or dataset (e.g. 'rwlt_monthly_plan', 'manual', 'actual'), scenario uuid, scenario name or numeric scenario id."
               },
               "marketplace": {
                 "type": "array",

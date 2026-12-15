@@ -33,30 +33,19 @@ test('no tool reads a frozen copy of the inventory planning snapshot', () => {
   assert.deepEqual(offenders, []);
 });
 
-const clickHouseTools = [
-  { dir: 'forecasting/run_sales_forecast_job', sql: null },
-];
-
 const lakehouseTools = [
   { dir: 'supply_chain/inspect_inventory_sku_snapshot', sql: 'query.sql' },
   { dir: 'supply_chain/list_product_logistics_parameters', sql: 'query.sql' },
   { dir: 'supply_chain/analyze_sales_velocity', sql: 'query.sql' },
   { dir: 'supply_chain/list_fba_replenishment_candidates', sql: 'query.sql' },
   { dir: 'supply_chain/list_po_placement_candidates', sql: 'query.sql' },
+  { dir: 'forecasting/run_sales_forecast_job', sql: null },
 ];
 
 const read = (tool: { dir: string; sql: string | null }) => {
   const register = fs.readFileSync(path.join(toolsRoot, tool.dir, 'register.ts'), 'utf8');
   return tool.sql ? [register, fs.readFileSync(path.join(toolsRoot, tool.dir, tool.sql), 'utf8')].join('\n') : register;
 };
-
-for (const tool of clickHouseTools) {
-  test(`${tool.dir} reads the live ClickHouse snapshot`, () => {
-    const combined = read(tool);
-    assert.match(combined, /runClickHouseQuery/);
-    assert.match(combined, /FROM etl\.inventory_planning_snapshot AS pil/);
-  });
-}
 
 for (const tool of lakehouseTools) {
   test(`${tool.dir} reads the lakehouse planning snapshot`, () => {
@@ -68,14 +57,14 @@ for (const tool of lakehouseTools) {
 }
 
 test('snapshot SQL keeps the company authorization filter on every read', () => {
-  for (const tool of [...clickHouseTools, ...lakehouseTools]) {
+  for (const tool of lakehouseTools) {
     const combined = read(tool);
     const reads = combined.match(/FROM (?:etl\.inventory_planning_snapshot|lh_marts\.inventory_planning_core) AS pil[\s\S]*?(?:LIMIT|$)/g) ?? [];
     assert.ok(reads.length > 0, `${tool.dir} has no snapshot reads`);
     for (const r of reads) {
       assert.match(
         r,
-        /has\(\{\{company_ids_array\}\}, toUInt64\(pil\.company_id\)\)|toUInt64\(pil\.company_id\) = \$\{Math\.trunc\(companyId\)\}|contains\((?:\{\{company_ids_array\}\}|p\.company_ids), CAST\(pil\.company_id AS bigint\)\)/,
+        /has\(\{\{company_ids_array\}\}, toUInt64\(pil\.company_id\)\)|(?:toUInt64|CAST)\(pil\.company_id(?: AS bigint)?\) = \$\{Math\.trunc\(companyId\)\}|contains\((?:\{\{company_ids_array\}\}|p\.company_ids), CAST\(pil\.company_id AS bigint\)\)/,
         `${tool.dir}: snapshot read without a company filter:\n${r}`,
       );
     }

@@ -8,6 +8,9 @@ interface CompanyEntry {
   name?: string;
 }
 
+const COMPANIES_PER_PAGE = 60;
+const MAX_COMPANY_PAGES = 20;
+
 export async function resolveCompanyUuid(
   opts: { company_id?: number; companyUuid?: string },
   token: string,
@@ -21,17 +24,23 @@ export async function resolveCompanyUuid(
     });
   }
 
-  const response = await neonPanelRequest<{ data?: CompanyEntry[] }>({
-    token,
-    path: '/api/v1/companies',
-    query: { per_page: 60 },
-  });
-
-  const companies = Array.isArray(response?.data) ? response.data : [];
-  const match = companies.find((company) => {
-    const id = company.company_id ?? company.companyId ?? company.id;
-    return id === opts.company_id;
-  });
+  const idOf = (company: CompanyEntry) => company.company_id ?? company.companyId ?? company.id;
+  // Page through the list: a user can have access to more companies than fit on one page.
+  // Stops on a short page, or on a page with no new companies in case the API ignores paging.
+  const seen = new Set<number | undefined>();
+  let match: CompanyEntry | undefined;
+  for (let page = 1; page <= MAX_COMPANY_PAGES && !match; page += 1) {
+    const response = await neonPanelRequest<{ data?: CompanyEntry[] }>({
+      token,
+      path: '/api/v1/companies',
+      query: { per_page: COMPANIES_PER_PAGE, page },
+    });
+    const companies = Array.isArray(response?.data) ? response.data : [];
+    match = companies.find((company) => idOf(company) === opts.company_id);
+    const fresh = companies.filter((company) => !seen.has(idOf(company)));
+    fresh.forEach((company) => seen.add(idOf(company)));
+    if (companies.length < COMPANIES_PER_PAGE || fresh.length === 0) break;
+  }
 
   if (!match?.uuid) {
     throw new NeonPanelApiError(`Company with id ${opts.company_id} not found or has no UUID.`, {

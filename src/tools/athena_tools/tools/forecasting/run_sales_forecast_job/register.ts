@@ -3,9 +3,9 @@ import path from 'node:path';
 import { z } from 'zod';
 import { startGlueJobRun } from '../../../../../clients/glue';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { resolveCompanyUuid } from '../../../../neonpanel-common';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
+import { runLakehouseQuery } from '../../supply_chain/lakehouse';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -56,30 +56,36 @@ type ResolvedScenario = {
  * both the id and the uuid). A scenario_id is expected to map to exactly one
  * uuid; if more are found the caller decides how to handle it.
  *
- * Reads ClickHouse etl.inventory_planning_snapshot (rebuilt daily from the live
- * planning settings). The Athena copy stopped refreshing, so scenarios created or
- * re-pointed after that would not resolve there.
+ * Reads lh_marts.inventory_planning_core (the Lakehouse snapshot, rebuilt hourly
+ * from the live planning settings), newest snapshot first. System scenarios carry
+ * a method slug (e.g. rwlt_plan) as their uuid, which the job accepts as well.
  */
+export function buildScenarioResolutionQuery(companyId: number, scenarioId: number): string {
+  return `SELECT
+  pil.sales_forecast_scenario_uuid AS scenario_uuid,
+  max(pil.sales_forecast_scenario_name) AS scenario_name,
+  max(concat(pil.year, '-', lpad(pil.month, 2, '0'), '-', lpad(pil.day, 2, '0'))) AS snapshot_date
+FROM lh_marts.inventory_planning_core AS pil
+WHERE CAST(pil.company_id AS bigint) = ${Math.trunc(companyId)}
+  AND pil.sales_forecast_scenario_id = ${Math.trunc(scenarioId)}
+  AND pil.sales_forecast_scenario_uuid IS NOT NULL
+GROUP BY pil.sales_forecast_scenario_uuid
+ORDER BY snapshot_date DESC
+LIMIT 10`;
+}
+
 async function resolveScenarioUuidsById(
   companyId: number,
   scenarioId: number,
 ): Promise<ResolvedScenario[]> {
-  const query = `SELECT DISTINCT
-  pil.sales_forecast_scenario_uuid AS scenario_uuid,
-  pil.sales_forecast_scenario_name AS scenario_name
-FROM etl.inventory_planning_snapshot AS pil
-WHERE toUInt64(pil.company_id) = ${Math.trunc(companyId)}
-  AND pil.sales_forecast_scenario_id = ${Math.trunc(scenarioId)}
-  AND pil.sales_forecast_scenario_uuid IS NOT NULL
-LIMIT 10`;
-
-  const res = await runClickHouseQuery({ query });
+  const res = await runLakehouseQuery(buildScenarioResolutionQuery(companyId, scenarioId), 10);
 
   const seen = new Set<string>();
   const resolved: ResolvedScenario[] = [];
   for (const row of res.rows ?? []) {
-    const uuid = String(row.scenario_uuid ?? '').trim().toLowerCase();
-    if (!uuidPattern.test(uuid) || seen.has(uuid)) continue;
+    const raw = String(row.scenario_uuid ?? '').trim();
+    const uuid = uuidPattern.test(raw.toLowerCase()) ? raw.toLowerCase() : raw;
+    if (!scenarioIdentifierPattern.test(uuid) || seen.has(uuid)) continue;
     seen.add(uuid);
     const name = row.scenario_name;
     resolved.push({ uuid, name: typeof name === 'string' && name.length > 0 ? name : undefined });
