@@ -1,12 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { buildItemPresentation } from '../../../runtime/presentation';
+import { athenaBigintArray, athenaVarcharArray, runLakehouseQuery } from '../lakehouse';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{
@@ -43,22 +43,12 @@ function getRowValue(row: Record<string, unknown>, key: string): unknown {
   return row[key];
 }
 
-function sqlEscapeString(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-}
-
-function sqlStringLiteral(value: string): string {
-  return `'${sqlEscapeString(value)}'`;
-}
-
 function sqlVarcharArrayExpr(values: string[]): string {
-  if (values.length === 0) return "CAST([], 'Array(String)')";
-  return `[${values.map(sqlStringLiteral).join(',')}]`;
+  return athenaVarcharArray(values);
 }
 
 function sqlCompanyIdArrayExpr(values: number[]): string {
-  if (values.length === 0) return "CAST([], 'Array(UInt64)')";
-  return `[${values.map((n) => String(Math.trunc(n))).join(',')}]`;
+  return athenaBigintArray(values);
 }
 
 type OutputMode = 'detail_only' | 'total_only' | 'detail_plus_total';
@@ -363,13 +353,13 @@ export function registerSupplyChainAnalyzeSalesVelocityTool(registry: ToolRegist
         traffic_weight_3d: weights.w3,
         traffic_weight_7d: weights.w7,
         traffic_weight_30d: weights.w30,
-        coverage_days_override_sql: coverageOverride ? String(Math.trunc(coverageOverride)) : 'CAST(NULL AS Nullable(Int32))',
+        coverage_days_override_sql: coverageOverride ? String(Math.trunc(coverageOverride)) : 'CAST(NULL AS integer)',
 
         limit_top_n: Number(limit),
       });
 
-      const clickHouseResult = await runClickHouseQuery({ query });
-      const rows = clickHouseResult.rows.slice(0, Math.min(5000, limit)) as Array<Record<string, unknown>>;
+      const lakehouseResult = await runLakehouseQuery(query, Math.min(5000, limit));
+      const rows = lakehouseResult.rows.slice(0, Math.min(5000, limit)) as Array<Record<string, unknown>>;
 
       const items = rows.map((r) => {
         const item_ref = {
