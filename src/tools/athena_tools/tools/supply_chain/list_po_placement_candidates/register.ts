@@ -1,12 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { buildItemPresentation } from '../../../runtime/presentation';
+import { athenaBigintArray, athenaVarcharArray, runLakehouseQuery } from '../lakehouse';
 
 function toInt(value: unknown): number | null {
   if (value === null || value === undefined) return null;
@@ -115,7 +115,7 @@ const outputSchema = {
 };
 
 function sqlEscapeString(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  return value.replace(/'/g, "''");
 }
 
 function sqlStringLiteral(value: string): string {
@@ -123,18 +123,15 @@ function sqlStringLiteral(value: string): string {
 }
 
 function sqlVarcharArrayExpr(values: string[]): string {
-  if (values.length === 0) return "CAST([], 'Array(String)')";
-  return `[${values.map(sqlStringLiteral).join(',')}]`;
+  return athenaVarcharArray(values);
 }
 
 function sqlBigintArrayExpr(values: number[]): string {
-  if (values.length === 0) return "CAST([], 'Array(UInt64)')";
-  return `[${values.map((n) => String(Math.trunc(n))).join(',')}]`;
+  return athenaBigintArray(values);
 }
 
 function sqlCompanyIdArrayExpr(values: number[]): string {
-  if (values.length === 0) return "CAST([], 'Array(UInt64)')";
-  return `[${values.map((n) => String(Math.trunc(n))).join(',')}]`;
+  return athenaBigintArray(values);
 }
 
 function planningBaseSql(value: 'all' | 'targeted_only' | 'actively_sold_only' | 'planned_only'): string {
@@ -294,9 +291,9 @@ async function executeSupplyChainListPoPlacementCandidates(
 
   });
 
-  const clickHouseResult = await runClickHouseQuery({ query });
+  const lakehouseResult = await runLakehouseQuery(query, Math.min(2000, limit));
 
-  const items = clickHouseResult.rows.slice(0, Math.min(2000, limit)).map((row) => {
+  const items = lakehouseResult.rows.slice(0, Math.min(2000, limit)).map((row) => {
     const record = row;
 
     const company_id = toInt(getRowValue(record, 'company_id')) ?? undefined;

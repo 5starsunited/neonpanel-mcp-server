@@ -8,48 +8,46 @@ const supplyChainRoot = path.join(
   'src/tools/athena_tools/tools/supply_chain',
 );
 
-const migratedTools = [
+const forecastTools = [
   'analyze_sales_velocity',
   'list_fba_replenishment_candidates',
   'list_po_placement_candidates',
 ];
 
-const athenaRuntimeOrSql = new RegExp([
-  'runAthenaQuery',
-  'config\\.athena',
-  '\\{\\{catalog\\}\\}',
-  '\\{\\{database\\}\\}',
-  '\\{\\{table\\}\\}',
-  '\\{\\{forecasting_database\\}\\}',
-  '\\{\\{sales_forecast_table\\}\\}',
-  '\\bcontains\\s*\\(',
-  '\\bcardinality\\s*\\(',
-  '\\bUNNEST\\b',
-  '\\bVARCHAR\\b',
-  '\\bBIGINT\\b',
-  '\\breduce\\s*\\(',
-  '\\belement_at\\s*\\(',
-  '\\bdate_add\\s*\\(',
-  '\\bdate_format\\s*\\(',
-].join('|'), 'i');
+const clickHouseSql = new RegExp([
+  'analytics\\.sales_forecast',
+  '\\betl\\.',
+  '\\bFINAL\\b',
+  '\\bQUALIFY\\b',
+  '\\btoFloat64\\(',
+  '\\btoInt64(OrNull)?\\(',
+  '\\btoUInt64\\(',
+  '\\bhas\\(',
+  '\\bempty\\(',
+  '\\barraySlice\\(',
+  '\\barrayElement\\(',
+  '\\bifNotFinite\\(',
+  "'Array\\(",
+  'Nullable\\(',
+].join('|'));
 
-for (const tool of migratedTools) {
-  test(`${tool} executes through ClickHouse`, () => {
+for (const tool of forecastTools) {
+  test(`${tool} executes through the lakehouse`, () => {
     const register = fs.readFileSync(path.join(supplyChainRoot, tool, 'register.ts'), 'utf8');
 
-    assert.match(register, /runClickHouseQuery/);
-    assert.doesNotMatch(register, athenaRuntimeOrSql);
+    assert.match(register, /runLakehouseQuery/);
+    assert.doesNotMatch(register, /runClickHouseQuery|clients\/clickhouse/);
+    // Athena returns 200 rows unless asked for more; the tools return up to their limit.
+    assert.match(register, /runLakehouseQuery\(query, Math\.min\(\d+, limit\)\)/);
   });
 
-  test(`${tool} SQL uses production ClickHouse tables and dialect`, () => {
+  test(`${tool} SQL reads the lakehouse snapshot and selected forecast in Trino dialect`, () => {
     const sql = fs.readFileSync(path.join(supplyChainRoot, tool, 'query.sql'), 'utf8');
 
-    assert.match(sql, /analytics\.sales_forecast\s+AS\s+\w+\s+FINAL/);
-    assert.match(sql, /etl\.inventory_planning_snapshot/);
-    assert.match(sql, /QUALIFY\s+row_number\(\)\s+OVER/i);
-    assert.match(sql, /toUInt64\(pil\.company_id\)\s+AS\s+company_id/i);
-    assert.match(sql, /toUInt64\(pil\.inventory_id\)\s+AS\s+inventory_id/i);
-    assert.doesNotMatch(sql, athenaRuntimeOrSql);
+    assert.match(sql, /FROM lh_marts\.inventory_planning_core AS pil/);
+    // manual forecast first, else the newest automatic run, current and later months only
+    assert.match(sql, /FROM lh_marts\.selected_sales_forecast AS f\s+CROSS JOIN params AS p\s+WHERE contains\(p\.company_ids, f\.company_id\)/);
+    assert.doesNotMatch(sql.replace(/--.*$/gm, ''), clickHouseSql);
   });
 }
 

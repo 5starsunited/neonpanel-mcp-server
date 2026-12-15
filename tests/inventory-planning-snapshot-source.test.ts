@@ -40,6 +40,9 @@ const clickHouseTools = [
 const lakehouseTools = [
   { dir: 'supply_chain/inspect_inventory_sku_snapshot', sql: 'query.sql' },
   { dir: 'supply_chain/list_product_logistics_parameters', sql: 'query.sql' },
+  { dir: 'supply_chain/analyze_sales_velocity', sql: 'query.sql' },
+  { dir: 'supply_chain/list_fba_replenishment_candidates', sql: 'query.sql' },
+  { dir: 'supply_chain/list_po_placement_candidates', sql: 'query.sql' },
 ];
 
 const read = (tool: { dir: string; sql: string | null }) => {
@@ -72,7 +75,7 @@ test('snapshot SQL keeps the company authorization filter on every read', () => 
     for (const r of reads) {
       assert.match(
         r,
-        /has\(\{\{company_ids_array\}\}, toUInt64\(pil\.company_id\)\)|toUInt64\(pil\.company_id\) = \$\{Math\.trunc\(companyId\)\}|contains\(\{\{company_ids_array\}\}, CAST\(pil\.company_id AS bigint\)\)/,
+        /has\(\{\{company_ids_array\}\}, toUInt64\(pil\.company_id\)\)|toUInt64\(pil\.company_id\) = \$\{Math\.trunc\(companyId\)\}|contains\((?:\{\{company_ids_array\}\}|p\.company_ids), CAST\(pil\.company_id AS bigint\)\)/,
         `${tool.dir}: snapshot read without a company filter:\n${r}`,
       );
     }

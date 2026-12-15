@@ -57,12 +57,20 @@ test('FBA replenishment takes revenue class from the snapshot and reports in-tra
 
 test('FBA replenishment: on hand excludes Amazon inbound; priority follows recommended units', () => {
   const sql = read('list_fba_replenishment_candidates', 'query.sql');
-  assert.match(sql, /toInt64\(t\.fba_on_hand_units\) AS fba_on_hand/);
-  assert.match(sql, /toInt64\(t\.total_fba_available_units\) AS fba_inventory_position/);
-  assert.match(sql, /\* t\.sales_velocity - t\.total_fba_available_units > 0 THEN 'critical'/);
+  assert.match(sql, /CAST\(truncate\(t\.fba_on_hand_units\) AS bigint\) AS fba_on_hand/);
+  assert.match(sql, /CAST\(truncate\(t\.total_fba_position_units\) AS bigint\) AS fba_inventory_position/);
+  assert.match(sql, /\* t\.sales_velocity - t\.total_fba_position_units > 0 THEN 'critical'/);
   assert.match(sql, /ELSE 'low'\n\s+END AS priority/);
   const register = read('list_fba_replenishment_candidates', 'register.ts');
   assert.match(register, /if \(hasTargets\) \{[^}]*planning_base = 'all';/);
+});
+
+test('FBA replenishment: items without FBA lead time keep the values ClickHouse gave them', () => {
+  // ClickHouse greatest/least skipped NULL arguments; Trino returns NULL. Most items have no
+  // FBA lead time / safety stock, so the coalesce keeps them at 0 days overdue, due today.
+  const sql = read('list_fba_replenishment_candidates', 'query.sql');
+  assert.match(sql, /coalesce\(greatest\(CAST\(0 AS bigint\), -\(t\.fba_days_of_supply - t\.target_coverage_days_int\)\), 0\)\)\s+AS shipment_overdue_days/);
+  assert.match(sql, /coalesce\(greatest\(CAST\(0 AS bigint\), t\.fba_days_of_supply - t\.target_coverage_days_int\), 0\), current_date\)\)\s+AS shipment_due_date/);
 });
 
 test('stock risk simulates shipment arrivals individually and reports stockout gaps', () => {
