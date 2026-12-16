@@ -3,7 +3,8 @@ import * as path from 'path';
 import { z } from 'zod';
 import type { ToolExecutionContext, ToolRegistry } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
+import { renderSqlTemplate } from '../../../runtime/render-sql';
+import { athenaStringLiteral, runLakehouseQuery } from '../../supply_chain/lakehouse';
 
 const inputSchema = z.object({
   company_id: z.array(z.number().int()).min(1),
@@ -21,20 +22,22 @@ const inputSchema = z.object({
 
 type Input = z.infer<typeof inputSchema>;
 
-// ClickHouse query parameters (sent as param_* URL settings), so user input is never spliced
-// into the SQL text. Empty string means "filter not used".
-export function buildQueryParams(input: Input): Record<string, string> {
+// Template values for query.sql (Athena). User strings become escaped string literals (quotes
+// doubled; Trino has no backslash escapes); company ids are integers. Empty string means
+// "filter not used".
+export function buildTemplateData(input: Input): Record<string, string> {
+  const companyIds = [...new Set(input.company_id.map((id) => Math.trunc(id)))];
   return {
-    param_company_ids: `[${input.company_id.join(',')}]`,
-    param_search: input.search ?? '',
-    param_project_name: input.search ? '' : input.project_name ?? '',
-    param_project_ref_number: input.search ? '' : input.project_ref_number ?? '',
-    param_project_key: input.search ? '' : input.project_key ?? '',
-    param_include_legacy_invoices: input.include_legacy_invoices ? '1' : '0',
+    company_ids: companyIds.join(', '),
+    search: athenaStringLiteral(input.search ?? ''),
+    project_name: athenaStringLiteral(input.search ? '' : input.project_name ?? ''),
+    project_ref_number: athenaStringLiteral(input.search ? '' : input.project_ref_number ?? ''),
+    project_key: athenaStringLiteral(input.search ? '' : input.project_key ?? ''),
+    include_legacy_invoices: input.include_legacy_invoices ? 'TRUE' : 'FALSE',
   };
 }
 
-// np_doc_type (etl.project_list) -> the MCP tool that reads that document through the API.
+// np_doc_type (project_list in query.sql) -> the MCP tool that reads that document through the API.
 const GET_TOOL_BY_DOC_TYPE: Record<string, { tool: string; id_param: string }> = {
   inventoryOrder: { tool: 'project_management_get_inventory_order', id_param: 'inventory_order_id' },
   assemblyOrder: { tool: 'project_management_get_assembly_order', id_param: 'assembly_order_id' },
@@ -78,13 +81,9 @@ export function registerSearchNeonpanelProjectUrl(registry: ToolRegistry) {
     specJson,
     execute: async (args, _context: ToolExecutionContext) => {
       const input = inputSchema.parse(args);
-      const query = await loadTextFile(sqlPath);
+      const template = await loadTextFile(sqlPath);
 
-      const result = await runClickHouseQuery({
-        query,
-        timeoutMs: 30_000,
-        settings: buildQueryParams(input),
-      });
+      const result = await runLakehouseQuery(renderSqlTemplate(template, buildTemplateData(input)), 100);
 
       return {
         items: (result.rows || []).map((row) => withGetTool(row as Record<string, unknown>)),

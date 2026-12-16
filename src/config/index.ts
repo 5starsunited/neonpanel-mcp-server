@@ -53,6 +53,12 @@ const RawConfigSchema = z.object({
   ATHENA_LAKEHOUSE_WORKGROUP: z.string().optional(),
   ATHENA_LAKEHOUSE_DATABASE: z.string().default('lh_marts'),
   ATHENA_TABLE_INVENTORY_PLANNING_SNAPSHOT: z.string().default('inventory_planning_snapshot_iceberg'),
+  // Glue database of the Brand Analytics MCP state (Iceberg, written by the brand_analytics_write_* tools).
+  // DDL: athena_ddl/brand_analytics_state/.
+  ATHENA_BRAND_ANALYTICS_STATE_DATABASE: z
+    .string()
+    .regex(/^[a-z_][a-z0-9_]*$/)
+    .default('brand_analytics_iceberg'),
 
   // Financial accounting tables (Athena / Iceberg)
   ATHENA_FINANCIAL_ACCOUNTING_DATABASE: z.string().default('financial_accounting'),
@@ -148,6 +154,7 @@ function buildConfig() {
       database: parsed.ATHENA_DATABASE,
       lakehouseWorkgroup: parsed.ATHENA_LAKEHOUSE_WORKGROUP ?? parsed.ATHENA_WORKGROUP,
       lakehouseDatabase: parsed.ATHENA_LAKEHOUSE_DATABASE,
+      brandAnalyticsStateDatabase: parsed.ATHENA_BRAND_ANALYTICS_STATE_DATABASE,
       tables: {
         inventoryPlanningSnapshot: parsed.ATHENA_TABLE_INVENTORY_PLANNING_SNAPSHOT,
         financialAccountingDatabase: parsed.ATHENA_FINANCIAL_ACCOUNTING_DATABASE,

@@ -1,7 +1,7 @@
 -- Tool query for brand_analytics_analyze_search_query_performance (Athena, lakehouse)
 -- Reads lh_marts.ba_search_query_performance, lh_marts.ba_marketplaces, lh_marts.ba_brand_aliases,
 -- lh_marts.asin_revenue_class_daily and lh_aurora.app_companies; RYG thresholds and intents are MCP
--- state read from ClickHouse and inlined (thresholds / term_intents).
+-- state read from the Brand Analytics Iceberg state tables (thresholds / term_intents, see _state.ts).
 --
 -- Source: lh_marts.ba_search_query_performance — the weekly Search Query
 -- Performance report already enriched with parent_asin, brand, product_family
@@ -59,7 +59,7 @@ WITH {{asin_class_cte_sql}},
 {{term_intents_cte_sql}},
 
 -- ─── RYG threshold values (one row) ─────────────────────────────────────────
--- Pivoted in ClickHouse from the MCP state (company override first, system
+-- Pivoted from the MCP state in Athena (company override first, system
 -- default otherwise). A missing threshold stays NULL, so the comparison is NULL
 -- and the signal falls through to its ELSE branch.
 thresholds AS (

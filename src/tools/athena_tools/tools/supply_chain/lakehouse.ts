@@ -61,6 +61,11 @@ function sqlString(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
+/** Athena/Trino string literal: quotes doubled (a backslash is not an escape character in Trino). */
+export function athenaStringLiteral(value: string): string {
+  return sqlString(value);
+}
+
 // Athena's ARRAY[...] constructor takes at most 254 elements, so longer lists are built in chunks.
 const ARRAY_CHUNK = 250;
 

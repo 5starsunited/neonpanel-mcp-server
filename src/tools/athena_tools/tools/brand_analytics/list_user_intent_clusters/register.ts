@@ -4,7 +4,8 @@ import { z } from 'zod';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
-import { executeBrandAnalyticsQuery, sqlStringLiteral } from '../_clickhouse';
+import { athenaStringLiteral, executeBrandAnalyticsLakehouseQuery } from '../_lakehouse';
+import { latestStateSql } from '../_state';
 import { isAuthorizedForCompany } from '../_intent_common';
 
 const inputSchema = z
@@ -67,23 +68,24 @@ export function registerBrandAnalyticsListUserIntentClustersTool(registry: ToolR
         return { intents: [], total_count: 0, limit, offset, error: 'Not authorized for this company.' };
       }
 
-      const statusFilterSql = status === 'all' ? '1' : `li.status = ${sqlStringLiteral(status)}`;
+      const statusFilterSql = status === 'all' ? 'TRUE' : `li.status = ${athenaStringLiteral(status)}`;
       const intentIds = parsed.intent_ids ?? [];
       const intentIdsFilterSql =
         intentIds.length === 0
-          ? '1'
-          : `li.intent_id IN (${intentIds.map((s) => sqlStringLiteral(s)).join(', ')})`;
+          ? 'TRUE'
+          : `li.intent_id IN (${intentIds.map((s) => athenaStringLiteral(s)).join(', ')})`;
 
       const template = await loadTextFile(sqlPath);
       const rendered = renderSqlTemplate(template, {
-        company_id: companyId,
+        intents_source_sql: latestStateSql('ba_user_intents', { where: `company_id = ${companyId}` }),
+        mappings_source_sql: latestStateSql('ba_search_term_to_intent', { where: `company_id = ${companyId}` }),
         status_filter_sql: statusFilterSql,
         intent_ids_filter_sql: intentIdsFilterSql,
         offset,
         limit_top_n: limit,
       });
 
-      const result = await executeBrandAnalyticsQuery(rendered);
+      const result = await executeBrandAnalyticsLakehouseQuery(rendered);
 
       const rows = result.rows ?? [];
       const totalCount = rows.length > 0 ? parseIntOrZero(rows[0]?.total_count) : 0;
@@ -145,17 +147,32 @@ async function buildCoverageBlock(opts: {
   }
   if (normalized.length === 0) return {};
 
-  const termsInListSql = normalized.map((t) => sqlStringLiteral(t)).join(', ');
+  // Athena caps a statement at 256 KB; 2,000 terms of up to 300 characters can exceed it, so the
+  // IN list is split into chunks of at most ~100 KB.
+  const literalChunks: string[][] = [[]];
+  let chunkBytes = 0;
+  for (const t of normalized) {
+    const literal = athenaStringLiteral(t);
+    if (chunkBytes + literal.length > 100_000 && literalChunks[literalChunks.length - 1].length > 0) {
+      literalChunks.push([]);
+      chunkBytes = 0;
+    }
+    literalChunks[literalChunks.length - 1].push(literal);
+    chunkBytes += literal.length + 2;
+  }
   const template = await loadTextFile(opts.coverageSqlPath);
-  const sql = renderSqlTemplate(template, {
-    company_id: opts.companyId,
-    terms_in_list_sql: termsInListSql,
-  });
-
-  const result = await executeBrandAnalyticsQuery(sql);
+  const mappingsSourceSql = latestStateSql('ba_search_term_to_intent', { where: `company_id = ${opts.companyId}` });
+  const resultRows: Array<Record<string, unknown>> = [];
+  for (const chunk of literalChunks) {
+    const sql = renderSqlTemplate(template, {
+      mappings_source_sql: mappingsSourceSql,
+      terms_in_list_sql: chunk.join(', '),
+    });
+    resultRows.push(...(await executeBrandAnalyticsLakehouseQuery(sql)).rows);
+  }
 
   const byTerm = new Map<string, Set<string>>();
-  for (const row of result.rows ?? []) {
+  for (const row of resultRows) {
     const term = String(row.search_term ?? '').toLowerCase();
     const intentId = String(row.intent_id ?? '');
     if (!term || !intentId) continue;

@@ -5,8 +5,8 @@ import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
-import { resolveMarketplaceIds } from '../_clickhouse';
 import { athenaStringLiteral, athenaVarcharArray, termIntentsCteSql } from '../_lakehouse';
+import { resolveMarketplaceIds } from '../_state';
 import { runLakehouseQuery } from '../../supply_chain/lakehouse';
 import {
   EMPTY_PPC_ROWS_SQL,
@@ -222,7 +222,7 @@ export function registerBrandAnalyticsGrowthMachineDiagnosisTool(registry: ToolR
         periodStart: parsed.period_start,
         periodEnd: parsed.period_end,
       };
-      const stateSql = await loadGrowthMachineStateSql({
+      const stateSql = loadGrowthMachineStateSql({
         ...ppcParams,
         keywords,
         intentIds,
@@ -269,7 +269,7 @@ export function registerBrandAnalyticsGrowthMachineDiagnosisTool(registry: ToolR
         const groupedTemplate = await loadTextFile(sqlGroupedPath);
         const groupedTokens = {
           ...sharedTokens,
-          term_intents_cte_sql: await termIntentsCteSql([companyId]),
+          term_intents_cte_sql: termIntentsCteSql([companyId]),
           group_by_select_clause: selects.join(',\n        '),
           group_by_clause: groups.join(', '),
           group_by_order_clause: orders.join(', '),

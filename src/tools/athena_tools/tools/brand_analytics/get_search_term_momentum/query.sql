@@ -1,7 +1,7 @@
 -- Tool query for brand_analytics_get_search_term_momentum (Athena, lakehouse, detail grain)
 -- Reads lh_marts.ba_search_query_performance_current, lh_marts.ba_search_terms_current,
 -- lh_marts.sku_dimensions, lh_marts.ba_marketplaces, asin_revenue_class_daily (via asinClassCteSql) and
--- lh_aurora.app_companies; intents are ClickHouse MCP state, inlined as VALUES.
+-- lh_aurora.app_companies; intents are MCP state (Iceberg, term_intents CTE).
 --
 -- The tool rebuilds the old search_term_smart_snapshot from the two reports it
 -- was assembled from:

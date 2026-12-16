@@ -8,27 +8,11 @@ import {
   insertBrandAnalyticsState,
   nowVersion,
   resolveMarketplaceIds,
-} from '../_clickhouse';
+} from '../_state';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{ company_id?: number; companyId?: number; id?: number }>;
 };
-
-const STATE_TABLE = 'analytics.ba_competitor_asins';
-const STATE_COLUMNS = [
-  'company_id',
-  'marketplace_id',
-  'competitor_asin',
-  'competitor_brand',
-  'competitor_label',
-  'against_my_asin',
-  'against_my_product_family',
-  'priority',
-  'added_by',
-  'added_at',
-  'is_active',
-  'version',
-];
 
 const writeItemSchema = z.object({
   marketplace: z.string().min(1).max(10),
@@ -118,8 +102,7 @@ export function registerBrandAnalyticsWriteCompetitorAsinsTool(registry: ToolReg
           };
         }
         const deactivated = await deactivateCompanyState({
-          table: STATE_TABLE,
-          columns: STATE_COLUMNS,
+          table: 'ba_competitor_asins',
           companyId,
           version: nowVersion(),
         });
@@ -173,14 +156,13 @@ export function registerBrandAnalyticsWriteCompetitorAsinsTool(registry: ToolReg
         };
       }
 
-      // 'deactivate' writes a tombstone version of the same ORDER BY key instead
-      // of deleting: SharedReplacingMergeTree(version) collapses to it.
-      const isActive = action === 'write' ? 1 : 0;
+      // 'deactivate' appends a tombstone version of the same key instead of
+      // deleting: readers take the latest version per key and drop tombstones.
+      const isActive = action === 'write';
       const version = nowVersion();
-      await insertBrandAnalyticsState({
-        table: STATE_TABLE,
-        columns: STATE_COLUMNS,
-        rows: writes.map((w) => ({
+      await insertBrandAnalyticsState(
+        'ba_competitor_asins',
+        writes.map((w) => ({
           company_id: companyId,
           marketplace_id: marketplaceIds.get(w.marketplace.trim().toLowerCase()) ?? '',
           competitor_asin: w.competitor_asin,
@@ -188,7 +170,7 @@ export function registerBrandAnalyticsWriteCompetitorAsinsTool(registry: ToolReg
           competitor_label: w.competitor_label ?? '',
           against_my_asin: w.against_my_asin ?? '',
           against_my_product_family: w.against_my_product_family ?? '',
-          // The column is UInt16, not nullable; 0 is the "unset" sentinel that
+          // The column is not nullable by convention; 0 is the "unset" sentinel that
           // list_competitor_asins sorts last.
           priority: w.priority ?? 0,
           added_by: userId,
@@ -196,7 +178,7 @@ export function registerBrandAnalyticsWriteCompetitorAsinsTool(registry: ToolReg
           is_active: isActive,
           version,
         })),
-      });
+      );
 
       return {
         dry_run: false,

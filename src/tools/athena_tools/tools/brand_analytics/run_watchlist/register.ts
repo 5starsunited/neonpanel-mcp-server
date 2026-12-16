@@ -5,37 +5,12 @@ import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
-import {
-  executeBrandAnalyticsQuery,
-  insertBrandAnalyticsState,
-  nowVersion,
-  resolveMarketplaceIds,
-  sqlStringLiteral,
-} from '../_clickhouse';
+import { athenaStringLiteral, executeBrandAnalyticsLakehouseQuery } from '../_lakehouse';
+import { insertBrandAnalyticsState, latestStateSql, nowVersion, resolveMarketplaceIds } from '../_state';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{ company_id?: number; companyId?: number; id?: number }>;
 };
-
-const STATE_TABLE = 'analytics.ba_analytics_watchlist';
-const STATE_COLUMNS = [
-  'company_id',
-  'marketplace_id',
-  'watchlist_name',
-  'grain',
-  'entity_ids',
-  'cadence',
-  'focus',
-  'owner',
-  'last_run_at',
-  'is_active',
-  'created_at',
-  'updated_at',
-  'created_by',
-  'updated_by',
-  'notes',
-  'version',
-];
 
 const inputSchema = z
   .object({
@@ -96,8 +71,8 @@ function parseEntityIds(raw: unknown): string[] {
   if (typeof raw !== 'string') return [];
   const s = raw.trim();
   if (s.length === 0) return [];
-  // Defensive: entity_ids is Array(String) in ClickHouse and arrives as a real
-  // array, but tolerate a bracketed or comma-separated string too.
+  // Defensive: entity_ids is selected as JSON and arrives as a real array, but
+  // tolerate a bracketed or comma-separated string too.
   if (s.startsWith('[') && s.endsWith(']')) {
     return s
       .slice(1, -1)
@@ -165,11 +140,13 @@ export function registerBrandAnalyticsRunWatchlistTool(registry: ToolRegistry) {
 
       const selectTemplate = await loadTextFile(selectSqlPath);
       const selectSql = renderSqlTemplate(selectTemplate, {
-        company_id: companyId,
-        marketplace_id_literal: sqlStringLiteral(marketplaceId),
-        watchlist_name_literal_lower: sqlStringLiteral(watchlistName.toLowerCase()),
+        watchlist_source_sql: latestStateSql('ba_analytics_watchlist', {
+          where:
+            `company_id = ${companyId} AND marketplace_id = ${athenaStringLiteral(marketplaceId)} ` +
+            `AND lower(watchlist_name) = ${athenaStringLiteral(watchlistName.toLowerCase())}`,
+        }),
       });
-      const selectResult = await executeBrandAnalyticsQuery(selectSql);
+      const selectResult = await executeBrandAnalyticsLakehouseQuery(selectSql);
       const row = (selectResult.rows ?? [])[0];
       if (!row) {
         return {
@@ -211,36 +188,32 @@ export function registerBrandAnalyticsRunWatchlistTool(registry: ToolRegistry) {
         };
       }
 
-      // The state table is append-only SharedReplacingMergeTree(version), so
-      // bumping last_run_at means re-inserting the whole row with a newer
-      // version rather than issuing an UPDATE. Every column not being changed
-      // is carried over from the row just read.
+      // The state table is append-only and versioned, so bumping last_run_at
+      // means re-appending the whole row with a newer version rather than
+      // issuing an UPDATE. Every column not being changed is carried over from
+      // the row just read.
       const stateRow = row as Record<string, unknown>;
       const version = nowVersion();
-      await insertBrandAnalyticsState({
-        table: STATE_TABLE,
-        columns: STATE_COLUMNS,
-        rows: [
-          {
-            company_id: companyId,
-            marketplace_id: marketplaceId,
-            watchlist_name: String(stateRow.watchlist_name ?? watchlistName),
-            grain: String(stateRow.grain ?? ''),
-            entity_ids: entityIds,
-            cadence: String(stateRow.cadence ?? ''),
-            focus: String(stateRow.focus ?? ''),
-            owner: String(stateRow.owner ?? ''),
-            last_run_at: version,
-            is_active: 1,
-            created_at: String(stateRow.created_at ?? version),
-            updated_at: version,
-            created_by: String(stateRow.created_by ?? userId),
-            updated_by: userId,
-            notes: String(stateRow.notes ?? ''),
-            version,
-          },
-        ],
-      });
+      await insertBrandAnalyticsState('ba_analytics_watchlist', [
+        {
+          company_id: companyId,
+          marketplace_id: marketplaceId,
+          watchlist_name: String(stateRow.watchlist_name ?? watchlistName),
+          grain: String(stateRow.grain ?? ''),
+          entity_ids: entityIds,
+          cadence: String(stateRow.cadence ?? ''),
+          focus: String(stateRow.focus ?? ''),
+          owner: String(stateRow.owner ?? ''),
+          last_run_at: version,
+          is_active: true,
+          created_at: String(stateRow.created_at ?? version),
+          updated_at: version,
+          created_by: String(stateRow.created_by ?? userId),
+          updated_by: userId,
+          notes: String(stateRow.notes ?? ''),
+          version,
+        },
+      ]);
 
       return {
         dry_run: false,

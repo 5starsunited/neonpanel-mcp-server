@@ -6,8 +6,8 @@ import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { applySelectFields } from '../select-fields';
-import { allowListedSql } from '../_clickhouse';
 import {
+  allowListedSql,
   athenaBigintArray,
   athenaNullableDateExpr,
   athenaVarcharArray,
@@ -256,14 +256,14 @@ export function registerBrandAnalyticsGetCompetitiveLandscapeTool(registry: Tool
       const weakLeaderRequireMine = toolSpecific?.weak_leader_detection?.require_my_presence ?? false;
 
       const sharedVars = {
-        term_intents_cte_sql: await termIntentsCteSql(allowedCompanyIds),
+        term_intents_cte_sql: termIntentsCteSql(allowedCompanyIds),
         period_unit_sql: periodUnitSql(periodicity),
         periods_back: Number(periodsBack),
         start_date_sql: athenaNullableDateExpr(time?.start_date),
         end_date_sql: athenaNullableDateExpr(time?.end_date),
         company_ids_array: athenaBigintArray(allowedCompanyIds),
         search_terms_array: athenaVarcharArray(searchTerms),
-        intent_terms_filter_sql: await intentTermsFilterClauseSql(
+        intent_terms_filter_sql: intentTermsFilterClauseSql(
           allowedCompanyIds,
           intentIds,
           'st.search_term',

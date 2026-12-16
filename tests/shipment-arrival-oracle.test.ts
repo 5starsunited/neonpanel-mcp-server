@@ -73,11 +73,12 @@ test('terminal shipments found through search are never delayed, overdue or urge
   assert.ok(sql.indexOf('WHEN s.is_terminal THEN 0') < sql.indexOf('THEN 100'));
 });
 
-test('sku filter matches shipment lines by the inventory ids resolved from ClickHouse', () => {
+test('sku filter matches shipment lines by the inventory ids resolved from the lakehouse', () => {
   const input = inputSchema.parse({ company_id: 106, sku: ['SIV-5SU-MFHMP-001-ISDWM', " O'Brien "] });
   const lookup = buildSkuInventoryIdsSql(106, ['SIV-5SU-MFHMP-001-ISDWM', "O'Brien"]);
-  assert.match(lookup, /FROM etl\.sku_dimensions/);
-  assert.match(lookup, /company_id = 106 AND sku IN \('SIV-5SU-MFHMP-001-ISDWM', 'O\\'Brien'\)/);
+  assert.match(lookup, /FROM lh_marts\.sku_dimensions/);
+  assert.doesNotMatch(lookup, /etl\.|toInt64/);
+  assert.match(lookup, /company_id = 106 AND sku IN \('SIV-5SU-MFHMP-001-ISDWM', 'O''Brien'\)/);
 
   const resolved = String(buildTemplateData(input, '', [8912, 9124]).sku_filter);
   assert.match(resolved, /isi\.original_inventory_id IN \(8912, 9124\) OR isi\.destination_inventory_id IN \(8912, 9124\)/);

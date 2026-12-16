@@ -4,15 +4,12 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 /**
- * Guards for the Brand Analytics tool group after the move of its report data to the lakehouse.
- *
- * The group is split in two:
- *  - REPORT tools read Amazon report data from Athena (lh_marts.ba_*, lh_marts.asin_revenue_class_daily,
- *    lh_aurora.*). Their SQL assets must not reference ClickHouse at all; any MCP state they need
- *    (thresholds, intents, competitors, tracked terms, uploads) is read in ClickHouse by the handler
- *    and inlined into the Athena query.
- *  - STATE tools list and write the MCP-owned state, which still lives in ClickHouse (analytics.ba_*).
- *    They must not start reading the lakehouse.
+ * Guards for the Brand Analytics tool group, which runs entirely on Athena:
+ *  - REPORT tools read Amazon report data from the lakehouse (lh_marts.ba_*,
+ *    lh_marts.asin_revenue_class_daily, lh_aurora.*);
+ *  - STATE tools list and write the MCP-owned state in the Brand Analytics Iceberg state tables
+ *    (_state.ts), which report tools also join.
+ * Nothing in the group may execute anything against ClickHouse.
  * The remaining assertions pin the bug classes earlier migrations uncovered; each produced plausible
  * numbers rather than an error.
  */
@@ -66,43 +63,50 @@ test('every Brand Analytics tool is registered and classified', () => {
   for (const tool of REPORT_TOOLS) assert.ok(names.includes(tool), `${tool} is not registered`);
 });
 
-test('report tools read the lakehouse: no ClickHouse relation in their SQL', () => {
+const CLICKHOUSE_RELATION = /\b(?:etl|staging|analytics|app)\.\w+/g;
+const CLICKHOUSE_CONSTRUCT = /\b(?:FINAL|SETTINGS|QUALIFY|lagInFrame|argMax|groupArray|groupUniqArray|ifNull|maxIf|anyIf|toNullable|toDate|count\(\))/g;
+
+test('no Brand Analytics tool or helper touches ClickHouse', () => {
   const violations: string[] = [];
-  for (const dir of registeredTools) {
-    if (!REPORT_TOOLS.has(path.basename(dir))) continue;
-    for (const { file, text } of readAll(dir, ['.sql'])) {
-      for (const ref of text.match(/\b(?:etl|staging|analytics|app)\.\w+/g) ?? []) {
-        violations.push(`${path.relative(process.cwd(), file)}: ${ref}`);
-      }
-      for (const construct of text.match(/\b(?:FINAL|SETTINGS|QUALIFY|lagInFrame|argMax|groupArray|ifNull)\b/g) ?? []) {
-        violations.push(`${path.relative(process.cwd(), file)}: ClickHouse construct ${construct}`);
-      }
+  const helperFiles = fs
+    .readdirSync(groupRoot)
+    .filter((name) => /^_.*\.ts$/.test(name) && name !== '_clickhouse.ts')
+    .map((name) => ({
+      file: path.join(groupRoot, name),
+      text: stripComments(fs.readFileSync(path.join(groupRoot, name), 'utf8'), '.ts'),
+    }));
+  const toolFiles = registeredTools.flatMap((dir) => readAll(dir, ['.ts', '.sql']));
+  for (const { file, text } of [...helperFiles, ...toolFiles]) {
+    const relative = path.relative(process.cwd(), file);
+    if (/clients\/clickhouse|runClickHouseQuery|insertClickHouseJsonEachRow|_clickhouse'|clickHouseRowsAsValues/.test(text)) {
+      violations.push(`${relative}: imports or calls the ClickHouse client`);
     }
-    for (const { file, text } of readAll(dir, ['.ts'])) {
-      // Handlers may read ClickHouse only for MCP state.
-      for (const ref of text.match(/\b(?:etl|staging|analytics|app)\.\w+/g) ?? []) {
-        const state = /^(?:etl\.ba_(?:ryg_thresholds|analytics_watchlist|competitor_asins|tracked_search_terms|search_term_to_intent|user_intents|intent_cluster_audit)(?:_current)?|analytics\.ba_\w+|etl\.ba_marketplaces)$/;
-        if (!state.test(ref)) violations.push(`${path.relative(process.cwd(), file)}: ${ref}`);
-      }
-      if (/\bexecuteBrandAnalyticsQuery\(\s*(?:rendered|sql)\s*\)/.test(text) && !/executeBrandAnalyticsLakehouseQuery|runLakehouseQuery/.test(text)) {
-        violations.push(`${path.relative(process.cwd(), file)}: runs its report query on ClickHouse`);
+    if (/\bexecuteBrandAnalyticsQuery\(/.test(text)) violations.push(`${relative}: calls the retired ClickHouse executor`);
+    for (const ref of text.match(CLICKHOUSE_RELATION) ?? []) violations.push(`${relative}: ${ref}`);
+    if (file.endsWith('.sql')) {
+      for (const construct of text.match(CLICKHOUSE_CONSTRUCT) ?? []) {
+        violations.push(`${relative}: ClickHouse construct ${construct}`);
       }
     }
   }
-  assert.deepEqual(violations, [], `ClickHouse references in report tools:\n${violations.join('\n')}`);
+  assert.deepEqual(violations, [], `ClickHouse references in Brand Analytics:\n${violations.join('\n')}`);
 });
 
-test('state tools keep reading ClickHouse, where the MCP writes the state', () => {
+test('state tools read and write the Iceberg state through _state.ts', () => {
+  const stateTools = registeredTools.filter((dir) => !REPORT_TOOLS.has(path.basename(dir)));
+  assert.equal(stateTools.length, 14);
   const violations: string[] = [];
-  for (const dir of registeredTools) {
-    if (REPORT_TOOLS.has(path.basename(dir))) continue;
+  for (const dir of stateTools) {
+    const reg = fs.readFileSync(path.join(dir, 'register.ts'), 'utf8');
+    if (!/from '\.\.\/_state'/.test(reg)) violations.push(`${path.basename(dir)}: does not use _state.ts`);
+    // State is append-only: no UPDATE / DELETE / MERGE anywhere in the group.
     for (const { file, text } of readAll(dir, ['.ts', '.sql'])) {
-      if (/\blh_(?:marts|aurora|compat)\b|executeBrandAnalyticsLakehouseQuery/.test(text)) {
-        violations.push(path.relative(process.cwd(), file));
+      if (/\b(?:DELETE\s+FROM|UPDATE\s+\w+\s+SET|MERGE\s+INTO)\b/i.test(text)) {
+        violations.push(`${path.relative(process.cwd(), file)}: mutates state in place`);
       }
     }
   }
-  assert.deepEqual(violations, [], `state tools reading the lakehouse:\n${violations.join('\n')}`);
+  assert.deepEqual(violations, [], violations.join('\n'));
 });
 
 test('tool.json descriptions name no retired tables', () => {

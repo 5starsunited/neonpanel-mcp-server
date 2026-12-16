@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { runAthenaQuery } from '../../../../../clients/athena';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import { config } from '../../../../../config';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
@@ -10,7 +9,7 @@ import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { FC_REGIONS, fcRegionCteSql, loadFcRegionMap, type FcRegionEntry } from '../_fc_region';
 import { logger } from '../../../../../logging/logger';
-import { sqlStringLiteral } from '../../brand_analytics/_clickhouse';
+import { athenaStringLiteral, runLakehouseQuery } from '../lakehouse';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{
@@ -73,19 +72,19 @@ export const LANE_HISTORY_DAYS = 365;
 export const LANE_MIN_SAMPLES = 5;
 
 /**
- * Seller SKU -> inventory ids, from ClickHouse etl.sku_dimensions (fed by the app.* CDC
- * tables). The Iceberg app_products copy cannot be used: its join from inventory_items
- * returns no SKU for current items (seen 2026-12-02, company 106), so a SKU filter over it
- * matched nothing.
+ * Seller SKU -> inventory ids, from lh_marts.sku_dimensions (the lakehouse port of the ClickHouse
+ * etl.sku_dimensions this lookup used to read, built from the lh_aurora CDC copies). The Iceberg
+ * app_products copy cannot be used: its join from inventory_items returns no SKU for current
+ * items (seen 2026-12-02, company 106), so a SKU filter over it matched nothing.
  */
 export function buildSkuInventoryIdsSql(companyId: number, skus: string[]): string {
-  return `SELECT DISTINCT toInt64(inventory_id) AS inventory_id
-FROM etl.sku_dimensions
-WHERE company_id = ${Math.trunc(companyId)} AND sku IN (${skus.map(sqlStringLiteral).join(', ')})`;
+  return `SELECT DISTINCT CAST(inventory_id AS bigint) AS inventory_id
+FROM lh_marts.sku_dimensions
+WHERE company_id = ${Math.trunc(companyId)} AND sku IN (${skus.map(athenaStringLiteral).join(', ')})`;
 }
 
 async function resolveSkuInventoryIds(companyId: number, skus: string[]): Promise<number[]> {
-  const result = await runClickHouseQuery({ query: buildSkuInventoryIdsSql(companyId, skus), timeoutMs: 30_000 });
+  const result = await runLakehouseQuery(buildSkuInventoryIdsSql(companyId, skus), 10_000);
   return result.rows.map((r) => Number(r.inventory_id)).filter((n) => Number.isInteger(n) && n > 0);
 }
 
@@ -367,7 +366,7 @@ export function registerShipmentArrivalOracle(registry: ToolRegistry): void {
         };
       }
 
-      // Amazon FC -> US region map (ClickHouse). The tool still answers without it;
+      // Amazon FC -> US region map (lakehouse, cached). The tool still answers without it;
       // regions then come back as 'Unknown' and a warning explains why.
       const warnings: string[] = [];
       let fcRegionMap = new Map<string, FcRegionEntry>();

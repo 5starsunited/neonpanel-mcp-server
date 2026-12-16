@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { buildFcRegionMap, fcRegionCteSql } from '../src/tools/athena_tools/tools/supply_chain/_fc_region';
+import { buildFcRegionMap, fcRegionCteSql, FC_REGIONS_SQL } from '../src/tools/athena_tools/tools/supply_chain/_fc_region';
 import {
   buildTemplateData,
   inputSchema,
@@ -14,7 +14,7 @@ const supplyChainRoot = path.join(process.cwd(), 'src/tools/athena_tools/tools/s
 const ledgerTemplate = () =>
   fs.readFileSync(path.join(supplyChainRoot, 'analyze_fba_inventory_ledger/query.sql'), 'utf8');
 
-test('buildFcRegionMap takes regions from etl.amazon_fulfillment_center_regions rows', () => {
+test('buildFcRegionMap takes regions from the FC region query rows', () => {
   const map = buildFcRegionMap([
     { fc_name: ' sucd ', fc_state: 'NJ', fc_country_code: 'US', fc_region: 'East' },
     { fc_name: 'YYZ4', fc_state: null, fc_country_code: 'CA', fc_region: 'Non-US' },
@@ -45,7 +45,18 @@ test('ledger date range defaults and validation', () => {
   assert.throws(() => resolveDateRange({ date_from: '2025-01-01', date_to: '2026-12-01' }));
 });
 
-test('ledger SQL reads the ClickHouse serving table with filters and region grouping', () => {
+test('FC region SQL ports etl.amazon_fulfillment_center_regions to the lakehouse', () => {
+  assert.match(FC_REGIONS_SQL, /FROM lh_aurora\.amazon_fulfillment_centers AS fc/);
+  assert.match(FC_REGIONS_SQL, /LEFT JOIN lh_aurora\.amazon_marketplaces AS m ON m\.id = fc\.marketplace_id/);
+  // A name repeating across marketplaces: the US row, then the newest.
+  assert.match(FC_REGIONS_SQL, /ORDER BY CASE WHEN coalesce\(m\.code, ''\) = 'US' THEN 1 ELSE 0 END DESC, fc\.id DESC/);
+  assert.match(FC_REGIONS_SQL, /WHEN marketplace_code IS NOT NULL AND marketplace_code <> 'US' THEN 'Non-US'/);
+  assert.match(FC_REGIONS_SQL, /WHEN NOT regexp_like\(postal_code, '\^\[0-9\]\{5\}'\) THEN 'Unknown'/);
+  assert.match(FC_REGIONS_SQL, /WHEN postal_code LIKE '885%' THEN 'Central'/);
+  for (const state of ['WA', 'TX', 'NJ', 'PR']) assert.ok(FC_REGIONS_SQL.includes(`'${state}'`));
+});
+
+test('ledger SQL reads the SP-API FC-daily report in Athena with filters and region grouping', () => {
   const input = inputSchema.parse({
     company_id: 211,
     date_from: '2026-11-01',
@@ -58,31 +69,41 @@ test('ledger SQL reads the ClickHouse serving table with filters and region grou
   });
   const sql = renderSqlTemplate(ledgerTemplate(), buildTemplateData(input, resolveDateRange(input)));
 
-  assert.match(sql, /FROM etl\.fba_ledger_fc_daily_serving/);
-  assert.match(sql, /company_id = 211\n/);
-  assert.match(sql, /business_date BETWEEN toDate\('2026-11-01'\) AND toDate\('2026-11-30'\)/);
+  assert.match(sql, /FROM sp_api\.neon_prt_report_type_get_ledger_summary_view_data_fc_daily AS r/);
+  assert.doesNotMatch(sql.replace(/--.*$/gm, ''), /etl\.|sumIf|uniqExact|toDate|toString|ifNull|any\(/);
+  // Company scope on the partition column, plus non-deleted company.
+  assert.match(sql, /r\.neon_prt_company_id = '211'/);
+  assert.match(sql, /WHERE c\.id = 211 AND c\.deleted_at IS NULL/);
+  // Objects are written in or after the month of their business dates.
+  assert.match(sql, /r\.neon_prt_date_month >= '2026-11'/);
+  assert.match(sql, /BETWEEN DATE '2026-11-01' AND DATE '2026-11-30'/);
+  assert.match(sql, /length\(trim\(coalesce\(r\.location, ''\)\)\) > 2/);
+  // Newest object per company, seller and business date.
+  assert.match(sql, /ORDER BY source_generation DESC, source_object DESC/);
+  assert.match(sql, /FROM lh_aurora\.amazon_fulfillment_centers AS fc/);
   assert.match(sql, /disposition IN \('SELLABLE'\)/);
   assert.match(sql, /fulfillment_center IN \('PHX7'\)/);
   assert.match(sql, /fc_region IN \('West'\)/);
-  assert.match(sql, /upper\(ifNull\(fc_country_code, ''\)\) IN \('US'\)/);
+  assert.match(sql, /upper\(coalesce\(fc_country_code, ''\)\) IN \('US'\)/);
   assert.match(sql, /GROUP BY f\.fc_region, f\.msku/);
-  assert.match(sql, /any\(f\.title\) AS title/);
-  assert.match(sql, /sumIf\(f\.starting_warehouse_balance, 0 OR f\.business_date = b\.first_d\)/);
+  assert.match(sql, /arbitrary\(f\.title\) AS title/);
+  assert.match(sql, /sum\(CASE WHEN FALSE OR f\.business_date = b\.first_d THEN f\.starting_warehouse_balance ELSE 0 END\)/);
   assert.match(sql, /ORDER BY ending_balance DESC NULLS LAST, region, sku/);
   assert.doesNotMatch(sql, /\{\{/);
 });
 
-test('ledger SQL escapes string filters for ClickHouse', () => {
+test('ledger SQL escapes string filters for Athena', () => {
   const input = inputSchema.parse({ company_id: 1, sku: ["A'B\\C"] });
   const sql = renderSqlTemplate(ledgerTemplate(), buildTemplateData(input, resolveDateRange(input)));
-  assert.match(sql, /msku IN \('A\\'B\\\\C'\)/);
+  assert.match(sql, /msku IN \('A''B\\C'\)/);
 });
 
 test('ledger SQL: per-day balances when grouped by date, single row with empty group_by', () => {
   const daily = inputSchema.parse({ company_id: 5, group_by: ['date', 'region'] });
   const dailySql = renderSqlTemplate(ledgerTemplate(), buildTemplateData(daily, resolveDateRange(daily)));
-  assert.match(dailySql, /sumIf\(f\.ending_warehouse_balance, 1 OR f\.business_date = b\.last_d\)/);
-  assert.match(dailySql, /toString\(f\.business_date\) AS date/);
+  assert.match(dailySql, /sum\(CASE WHEN TRUE OR f\.business_date = b\.last_d THEN f\.ending_warehouse_balance ELSE 0 END\)/);
+  assert.match(dailySql, /CAST\(f\.business_date AS varchar\) AS "date"/);
+  assert.match(dailySql, /ORDER BY ending_balance DESC NULLS LAST, "date", region/);
 
   const total = inputSchema.parse({ company_id: 5, group_by: [] });
   const totalSql = renderSqlTemplate(ledgerTemplate(), buildTemplateData(total, resolveDateRange(total)));
