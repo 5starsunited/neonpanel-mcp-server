@@ -1,30 +1,30 @@
--- List RYG thresholds (ClickHouse): system defaults + company overrides.
+-- List RYG thresholds (Athena): system defaults + company overrides.
 --
--- Source: etl.ba_ryg_thresholds_current — SharedReplacingMergeTree(version) FINAL
--- filtered to is_active = 1, so the latest version per
--- (company_id, tool, signal_group, metric, color) is already collapsed and no
--- ROW_NUMBER dedup is needed here.
+-- Source: the ba_ryg_thresholds Iceberg state table, reduced to the latest active
+-- version per (coalesce(company_id, 0), tool, signal_group, metric, color) by
+-- the thresholds_source_sql subquery (see latestStateSql in _state.ts).
 --
--- is_override = true when the row carries a company_id (company_id IS NULL marks
--- a system default seeded by migration 0047).
+-- is_override = 1 when the row carries a company_id (company_id IS NULL marks
+-- a system default). Flags and timestamps keep the shape the ClickHouse
+-- implementation published (0/1 and 'YYYY-MM-DD hh:mm:ss.fff').
 SELECT
-    company_id,
-    company_id IS NOT NULL AS is_override,
-    tool,
-    signal_group,
-    metric,
-    color,
-    threshold_value,
-    signal_code,
-    signal_description,
-    updated_at
-FROM etl.ba_ryg_thresholds_current
-WHERE (company_id = {{company_id_sql}} OR ({{include_defaults}} AND company_id IS NULL))
+    t.company_id AS company_id,
+    CAST(t.company_id IS NOT NULL AS integer) AS is_override,
+    t.tool AS tool,
+    t.signal_group AS signal_group,
+    t.metric AS metric,
+    t.color AS color,
+    t.threshold_value AS threshold_value,
+    t.signal_code AS signal_code,
+    t.signal_description AS signal_description,
+    format_datetime(t.updated_at, 'yyyy-MM-dd HH:mm:ss.SSS') AS updated_at
+FROM {{thresholds_source_sql}} AS t
+WHERE (t.company_id = {{company_id_sql}} OR ({{include_defaults}} AND t.company_id IS NULL))
   AND ({{tool_filter_sql}})
 ORDER BY
-    tool,
-    signal_group,
-    metric,
-    color,
-    company_id NULLS LAST
+    t.tool,
+    t.signal_group,
+    t.metric,
+    t.color,
+    t.company_id NULLS LAST
 LIMIT {{limit}}

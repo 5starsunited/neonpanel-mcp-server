@@ -3,38 +3,18 @@ import path from 'node:path';
 import { z } from 'zod';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
+import { athenaStringLiteral, executeBrandAnalyticsLakehouseQuery } from '../_lakehouse';
 import {
   deactivateCompanyState,
-  executeBrandAnalyticsQuery,
   insertBrandAnalyticsState,
+  latestStateSql,
   nowVersion,
   resolveMarketplaceIds,
-  sqlStringLiteral,
-} from '../_clickhouse';
+} from '../_state';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{ company_id?: number; companyId?: number; id?: number }>;
 };
-
-const STATE_TABLE = 'analytics.ba_analytics_watchlist';
-const STATE_COLUMNS = [
-  'company_id',
-  'marketplace_id',
-  'watchlist_name',
-  'grain',
-  'entity_ids',
-  'cadence',
-  'focus',
-  'owner',
-  'last_run_at',
-  'is_active',
-  'created_at',
-  'updated_at',
-  'created_by',
-  'updated_by',
-  'notes',
-  'version',
-];
 
 const writeItemSchema = z.object({
   marketplace: z.string().min(1).max(10),
@@ -105,11 +85,18 @@ async function loadExistingSlots(
   const uniqueMarketplaceIds = Array.from(new Set(marketplaceIds.filter(Boolean)));
   if (uniqueMarketplaceIds.length === 0) return existing;
 
-  const result = await executeBrandAnalyticsQuery(
-    `SELECT marketplace_id, watchlist_name, created_at, created_by, last_run_at\n` +
-      `FROM ${STATE_TABLE} FINAL\n` +
-      `WHERE company_id = ${companyId}\n` +
-      `  AND marketplace_id IN (${uniqueMarketplaceIds.map(sqlStringLiteral).join(', ')})`,
+  // Latest version per key, active or not: re-activating a deactivated watchlist keeps its history.
+  const source = latestStateSql('ba_analytics_watchlist', {
+    where:
+      `company_id = ${companyId} AND marketplace_id IN (` +
+      `${uniqueMarketplaceIds.map(athenaStringLiteral).join(', ')})`,
+    activeOnly: false,
+  });
+  const result = await executeBrandAnalyticsLakehouseQuery(
+    `SELECT marketplace_id, watchlist_name,\n` +
+      `  format_datetime(created_at, 'yyyy-MM-dd HH:mm:ss.SSS') AS created_at, created_by,\n` +
+      `  format_datetime(last_run_at, 'yyyy-MM-dd HH:mm:ss.SSS') AS last_run_at\n` +
+      `FROM ${source} AS w`,
   );
 
   for (const row of result.rows) {
@@ -167,8 +154,7 @@ export function registerBrandAnalyticsWriteAnalyticsWatchlistTool(registry: Tool
           };
         }
         const deactivated = await deactivateCompanyState({
-          table: STATE_TABLE,
-          columns: STATE_COLUMNS,
+          table: 'ba_analytics_watchlist',
           companyId,
           version: nowVersion(),
         });
@@ -231,14 +217,13 @@ export function registerBrandAnalyticsWriteAnalyticsWatchlistTool(registry: Tool
         resolvedWrites.map((entry) => entry.marketplaceId),
       );
 
-      // 'deactivate' writes a tombstone version of the same ORDER BY key instead
-      // of deleting: SharedReplacingMergeTree(version) collapses to it.
-      const isActive = action === 'write' ? 1 : 0;
+      // 'deactivate' appends a tombstone version of the same key instead of
+      // deleting: readers take the latest version per key and drop tombstones.
+      const isActive = action === 'write';
       const version = nowVersion();
-      await insertBrandAnalyticsState({
-        table: STATE_TABLE,
-        columns: STATE_COLUMNS,
-        rows: resolvedWrites.map(({ write, marketplaceId }) => {
+      await insertBrandAnalyticsState(
+        'ba_analytics_watchlist',
+        resolvedWrites.map(({ write, marketplaceId }) => {
           const prior = existing.get(slotKey(marketplaceId, write.watchlist_name));
           return {
             company_id: companyId,
@@ -259,7 +244,7 @@ export function registerBrandAnalyticsWriteAnalyticsWatchlistTool(registry: Tool
             version,
           };
         }),
-      });
+      );
 
       return {
         dry_run: false,

@@ -8,28 +8,11 @@ import {
   insertBrandAnalyticsState,
   nowVersion,
   resolveMarketplaceIds,
-} from '../_clickhouse';
+} from '../_state';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{ company_id?: number; companyId?: number; id?: number }>;
 };
-
-const STATE_TABLE = 'analytics.ba_tracked_search_terms';
-const STATE_COLUMNS = [
-  'company_id',
-  'marketplace_id',
-  'asin',
-  'parent_asin',
-  'product_family',
-  'keyword',
-  'priority',
-  'intent',
-  'added_by',
-  'added_at',
-  'is_active',
-  'notes',
-  'version',
-];
 
 const writeItemSchema = z.object({
   marketplace: z.string().min(1).max(10),
@@ -120,8 +103,7 @@ export function registerBrandAnalyticsWriteTrackedSearchTermsTool(registry: Tool
           };
         }
         const deactivated = await deactivateCompanyState({
-          table: STATE_TABLE,
-          columns: STATE_COLUMNS,
+          table: 'ba_tracked_search_terms',
           companyId,
           version: nowVersion(),
         });
@@ -175,21 +157,20 @@ export function registerBrandAnalyticsWriteTrackedSearchTermsTool(registry: Tool
         };
       }
 
-      // 'deactivate' writes a tombstone version of the same ORDER BY key instead
-      // of deleting: SharedReplacingMergeTree(version) collapses to it.
-      const isActive = action === 'write' ? 1 : 0;
+      // 'deactivate' appends a tombstone version of the same key instead of
+      // deleting: readers take the latest version per key and drop tombstones.
+      const isActive = action === 'write';
       const version = nowVersion();
-      await insertBrandAnalyticsState({
-        table: STATE_TABLE,
-        columns: STATE_COLUMNS,
-        rows: writes.map((w) => ({
+      await insertBrandAnalyticsState(
+        'ba_tracked_search_terms',
+        writes.map((w) => ({
           company_id: companyId,
           marketplace_id: marketplaceIds.get(w.marketplace.trim().toLowerCase()) ?? '',
           asin: w.asin ?? '',
           parent_asin: w.parent_asin ?? '',
           product_family: w.product_family ?? '',
           keyword: w.keyword,
-          // The column is UInt16, not nullable; 0 is the "unset" sentinel that
+          // The column is not nullable by convention; 0 is the "unset" sentinel that
           // list_tracked_search_terms sorts last.
           priority: w.priority ?? 0,
           intent: w.intent ?? '',
@@ -199,7 +180,7 @@ export function registerBrandAnalyticsWriteTrackedSearchTermsTool(registry: Tool
           notes: w.notes ?? '',
           version,
         })),
-      });
+      );
 
       return {
         dry_run: false,

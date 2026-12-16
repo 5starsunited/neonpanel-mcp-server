@@ -3,7 +3,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
-import { deactivateCompanyState, insertBrandAnalyticsState, nowVersion } from '../_clickhouse';
+import { deactivateCompanyState, insertBrandAnalyticsState, nowVersion } from '../_state';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{
@@ -12,22 +12,6 @@ type CompaniesWithPermissionResponse = {
     id?: number;
   }>;
 };
-
-const STATE_TABLE = 'analytics.ba_ryg_thresholds';
-const STATE_COLUMNS = [
-  'company_id',
-  'user_id',
-  'tool',
-  'signal_group',
-  'metric',
-  'color',
-  'threshold_value',
-  'signal_code',
-  'signal_description',
-  'is_active',
-  'version',
-  'updated_at',
-];
 
 const writeItemSchema = z.object({
   tool: z.enum(['sqp', 'scp', 'global', 'growth_machine']),
@@ -133,8 +117,7 @@ export function registerBrandAnalyticsWriteRygThresholdsTool(registry: ToolRegis
         // Company overrides are deactivated, never deleted; the seeded defaults
         // carry company_id = NULL so they are untouched and take over again.
         const deleted = await deactivateCompanyState({
-          table: STATE_TABLE,
-          columns: STATE_COLUMNS,
+          table: 'ba_ryg_thresholds',
           companyId,
           version: nowVersion(),
         });
@@ -174,14 +157,12 @@ export function registerBrandAnalyticsWriteRygThresholdsTool(registry: ToolRegis
         };
       }
 
-      // The table is a SharedReplacingMergeTree keyed on
-      // (company_id, tool, signal_group, metric, color), so inserting a newer
-      // version replaces the previous override for the same slot.
+      // The state is versioned per (company_id, tool, signal_group, metric, color),
+      // so appending a newer version replaces the previous override for the slot.
       const version = nowVersion();
-      await insertBrandAnalyticsState({
-        table: STATE_TABLE,
-        columns: STATE_COLUMNS,
-        rows: writes.map((w) => ({
+      await insertBrandAnalyticsState(
+        'ba_ryg_thresholds',
+        writes.map((w) => ({
           company_id: companyId,
           user_id: 'default',
           tool: w.tool,
@@ -191,11 +172,11 @@ export function registerBrandAnalyticsWriteRygThresholdsTool(registry: ToolRegis
           threshold_value: w.threshold_value,
           signal_code: w.signal_code,
           signal_description: w.signal_description,
-          is_active: 1,
+          is_active: true,
           version,
           updated_at: version,
         })),
-      });
+      );
 
       return {
         dry_run: false,

@@ -5,15 +5,15 @@ import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
-import { asinClassJoinSql } from '../_clickhouse';
 import {
   asinClassCteSql,
+  asinClassJoinSql,
   athenaBigintArray,
   athenaNullableDateExpr,
   athenaVarcharArray,
-  clickHouseRowsAsValues,
   executeBrandAnalyticsLakehouseQuery,
 } from '../_lakehouse';
+import { rygThresholdPivotSql, type RygThresholdColumn } from '../_state';
 import { applySelectFields } from '../select-fields';
 
 type CompaniesWithPermissionResponse = {
@@ -74,41 +74,20 @@ const querySchema = z
 type QueryInput = z.infer<typeof querySchema>;
 
 /**
- * The RYG thresholds this query uses, pivoted into one row. They are MCP state kept in ClickHouse
- * (etl.ba_ryg_thresholds_current), so they are read there and inlined into the Athena query.
- * Company-specific overrides win over system defaults (company_id IS NULL). toNullable keeps a
- * missing threshold NULL (maxIf over no match would return 0, which reads as "threshold met").
+ * The RYG thresholds this query uses (MCP state, see _state.ts), pivoted into one row. Company-specific
+ * overrides win over system defaults (company_id IS NULL); a missing threshold stays NULL.
  */
-function rygThresholdsSql(rygCompanyId: number): string {
-  const pick = (group: string, metric: string, color: string, alias: string) =>
-    `maxIf(toNullable(threshold_value), signal_group = '${group}' AND metric = '${metric}' AND color = '${color}') AS ${alias}`;
-  return `SELECT
-  ${pick('strength', 'click_rate', 'green', 'str_click_rate_g')},
-  ${pick('strength', 'purchase_rate', 'green', 'str_purchase_rate_g')},
-  ${pick('strength', 'click_rate', 'yellow', 'str_click_rate_y')},
-  ${pick('strength', 'purchase_rate', 'yellow', 'str_purchase_rate_y')},
-  ${pick('opportunity', 'cvr_ratio', 'green', 'opp_cvr_ratio_g')},
-  ${pick('trend', 'delta', 'green', 'trend_delta_g')},
-  ${pick('trend', 'delta', 'red', 'trend_delta_r')}
-FROM (
-  SELECT signal_group, metric, color, threshold_value,
-    row_number() OVER (PARTITION BY tool, signal_group, metric, color ORDER BY if(isNotNull(company_id), 0, 1)) AS rn
-  FROM etl.ba_ryg_thresholds_current
-  WHERE (company_id = ${Math.trunc(rygCompanyId)} OR company_id IS NULL)
-    AND tool IN ('scp', 'global')
-)
-WHERE rn = 1`;
-}
-
-const THRESHOLD_COLUMNS = [
-  'str_click_rate_g',
-  'str_purchase_rate_g',
-  'str_click_rate_y',
-  'str_purchase_rate_y',
-  'opp_cvr_ratio_g',
-  'trend_delta_g',
-  'trend_delta_r',
-].map((name) => [name, 'double'] as [string, 'double']);
+const THRESHOLD_COLUMNS: RygThresholdColumn[] = (
+  [
+    ['str_click_rate_g', 'strength', 'click_rate', 'green'],
+    ['str_purchase_rate_g', 'strength', 'purchase_rate', 'green'],
+    ['str_click_rate_y', 'strength', 'click_rate', 'yellow'],
+    ['str_purchase_rate_y', 'strength', 'purchase_rate', 'yellow'],
+    ['opp_cvr_ratio_g', 'opportunity', 'cvr_ratio', 'green'],
+    ['trend_delta_g', 'trend', 'delta', 'green'],
+    ['trend_delta_r', 'trend', 'delta', 'red'],
+  ] as const
+).map(([alias, signalGroup, metric, color]) => ({ alias, signalGroup, metric, color }));
 
 const inputSchema = z
   .object({
@@ -205,11 +184,12 @@ export function registerBrandAnalyticsAnalyzeSearchCatalogPerformanceTool(regist
       const rendered = renderSqlTemplate(template, {
         asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
         asin_class_join_sql: asinClassJoinSql('scp'),
-        thresholds_relation_sql: await clickHouseRowsAsValues(
-          rygThresholdsSql(Number(rygCompanyId)),
-          THRESHOLD_COLUMNS,
-          'ryg',
-        ),
+        thresholds_relation_sql: rygThresholdPivotSql({
+          companyId: Number(rygCompanyId),
+          tools: ['scp', 'global'],
+          columns: THRESHOLD_COLUMNS,
+          alias: 'ryg',
+        }),
         ryg_company_id: Number(rygCompanyId),
         limit_top_n: Number(limitTopN),
         start_date_sql: athenaNullableDateExpr(time?.start_date),

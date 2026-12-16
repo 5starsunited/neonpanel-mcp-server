@@ -4,7 +4,8 @@ import { z } from 'zod';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
-import { executeBrandAnalyticsQuery, sqlStringLiteral } from '../_clickhouse';
+import { executeBrandAnalyticsLakehouseQuery } from '../_lakehouse';
+import { athenaInClause, companyIdsInSql, latestStateSql, marketplaceTokenFilterSql } from '../_state';
 
 const inputSchema = z
   .object({
@@ -23,16 +24,6 @@ const inputSchema = z
     limit: z.coerce.number().int().min(1).max(1000).default(200).optional(),
   })
   .strict();
-
-function arrayInClause(values: string[] | undefined, column: string, caseInsensitive = false): string {
-  if (!values || values.length === 0) return '1';
-  if (caseInsensitive) {
-    const mapped = values.map((v) => sqlStringLiteral(v.toLowerCase()));
-    return `lower(${column}) IN (${mapped.join(', ')})`;
-  }
-  const mapped = values.map((v) => sqlStringLiteral(v));
-  return `${column} IN (${mapped.join(', ')})`;
-}
 
 export function registerBrandAnalyticsListAnalyticsWatchlistTool(registry: ToolRegistry) {
   const toolJsonPath = path.join(__dirname, 'tool.json');
@@ -60,32 +51,23 @@ export function registerBrandAnalyticsListAnalyticsWatchlistTool(registry: ToolR
 
       const limitTopN = parsed.limit ?? 200;
 
-      const companyIdsSql = parsed.company_ids.map((n) => String(n)).join(', ');
-      const companyFilterSql = `w.company_id IN (${companyIdsSql})`;
-
-      // Callers pass country codes; state rows key on the canonical marketplace
-      // id, so match either representation.
-      const marketplaceTokens = (parsed.marketplaces ?? []).map((m) => sqlStringLiteral(m.toLowerCase()));
-      const marketplaceFilterSql =
-        marketplaceTokens.length > 0
-          ? `lower(w.marketplace_id) IN (${marketplaceTokens.join(', ')}) ` +
-            `OR lower(ifNull(mk.country_code, '')) IN (${marketplaceTokens.join(', ')})`
-          : '1';
-
       const template = await loadTextFile(sqlPath);
       const rendered = renderSqlTemplate(template, {
-        company_filter_sql: companyFilterSql,
-        marketplace_filter_sql: marketplaceFilterSql,
-        watchlist_name_filter_sql: arrayInClause(parsed.watchlist_names, 'w.watchlist_name', true),
-        grain_filter_sql: arrayInClause(parsed.grain, 'w.grain'),
-        cadence_filter_sql: arrayInClause(parsed.cadence, 'w.cadence'),
-        focus_filter_sql: arrayInClause(parsed.focus, 'w.focus'),
-        owner_filter_sql: arrayInClause(parsed.owner, 'w.owner'),
-        active_filter_sql: parsed.include_inactive ? '1' : 'w.is_active = 1',
+        watchlist_source_sql: latestStateSql('ba_analytics_watchlist', {
+          where: companyIdsInSql('company_id', parsed.company_ids),
+          activeOnly: false,
+        }),
+        marketplace_filter_sql: marketplaceTokenFilterSql(parsed.marketplaces, 'w.marketplace_id', 'mk'),
+        watchlist_name_filter_sql: athenaInClause(parsed.watchlist_names, 'w.watchlist_name', true),
+        grain_filter_sql: athenaInClause(parsed.grain, 'w.grain'),
+        cadence_filter_sql: athenaInClause(parsed.cadence, 'w.cadence'),
+        focus_filter_sql: athenaInClause(parsed.focus, 'w.focus'),
+        owner_filter_sql: athenaInClause(parsed.owner, 'w.owner'),
+        active_filter_sql: parsed.include_inactive ? 'TRUE' : 'w.is_active',
         limit_top_n: limitTopN,
       });
 
-      const result = await executeBrandAnalyticsQuery(rendered);
+      const result = await executeBrandAnalyticsLakehouseQuery(rendered);
 
       return { items: result.rows ?? [] };
     },

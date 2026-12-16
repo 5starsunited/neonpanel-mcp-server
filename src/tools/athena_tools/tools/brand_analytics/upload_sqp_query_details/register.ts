@@ -3,30 +3,11 @@ import path from 'node:path';
 import { z } from 'zod';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
-import { insertBrandAnalyticsState, nowVersion, resolveMarketplaceIds } from '../_clickhouse';
+import { insertBrandAnalyticsState, nowVersion, resolveMarketplaceIds } from '../_state';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{ company_id?: number; companyId?: number; id?: number }>;
 };
-
-const STATE_TABLE = 'analytics.ba_sqp_query_details_uploads';
-const STATE_COLUMNS = [
-  'company_id',
-  'marketplace_id',
-  'keyword',
-  'period_start',
-  'period_end',
-  'total_impressions',
-  'total_clicks',
-  'total_click_rate',
-  'competitors_json',
-  'uploaded_by',
-  'uploaded_at',
-  'source_screenshot_s3_uri',
-  'raw_extracted_json',
-  'is_active',
-  'version',
-];
 
 const competitorSchema = z.object({
   asin: z.string().min(8).max(20),
@@ -134,33 +115,28 @@ export function registerBrandAnalyticsUploadSqpQueryDetailsTool(registry: ToolRe
         };
       }
 
-      // The table is a SharedReplacingMergeTree keyed on
-      // (company_id, marketplace_id, lower(keyword), period_start), so inserting
-      // a newer version is the upsert - no delete step is needed.
+      // The state is versioned per (company_id, marketplace_id, lower(keyword),
+      // period_start), so appending a newer version is the upsert - no delete step.
       const version = nowVersion();
-      await insertBrandAnalyticsState({
-        table: STATE_TABLE,
-        columns: STATE_COLUMNS,
-        rows: [
-          {
-            company_id: companyId,
-            marketplace_id: marketplaceId,
-            keyword: ex.keyword,
-            period_start: ex.period_start,
-            period_end: ex.period_end,
-            total_impressions: ex.total_impressions ?? null,
-            total_clicks: ex.total_clicks ?? null,
-            total_click_rate: ex.total_click_rate ?? null,
-            competitors_json: JSON.stringify(ex.competitors ?? []),
-            uploaded_by: userId,
-            uploaded_at: version,
-            source_screenshot_s3_uri: ex.source_screenshot_s3_uri ?? '',
-            raw_extracted_json: JSON.stringify(ex),
-            is_active: 1,
-            version,
-          },
-        ],
-      });
+      await insertBrandAnalyticsState('ba_sqp_query_details_uploads', [
+        {
+          company_id: companyId,
+          marketplace_id: marketplaceId,
+          keyword: ex.keyword,
+          period_start: ex.period_start,
+          period_end: ex.period_end,
+          total_impressions: ex.total_impressions ?? null,
+          total_clicks: ex.total_clicks ?? null,
+          total_click_rate: ex.total_click_rate ?? null,
+          competitors_json: JSON.stringify(ex.competitors ?? []),
+          uploaded_by: userId,
+          uploaded_at: version,
+          source_screenshot_s3_uri: ex.source_screenshot_s3_uri ?? '',
+          raw_extracted_json: JSON.stringify(ex),
+          is_active: true,
+          version,
+        },
+      ]);
 
       return {
         dry_run: false,

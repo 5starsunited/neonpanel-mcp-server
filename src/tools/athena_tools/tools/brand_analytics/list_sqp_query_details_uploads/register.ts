@@ -5,11 +5,12 @@ import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import {
-  executeBrandAnalyticsQuery,
+  athenaNullableDateExpr,
+  executeBrandAnalyticsLakehouseQuery,
   intentTermsFilterClauseSql,
-  sqlStringLiteral,
   termIntentsCteSql,
-} from '../_clickhouse';
+} from '../_lakehouse';
+import { athenaInClause, companyIdsInSql, latestStateSql, marketplaceTokenFilterSql } from '../_state';
 
 const inputSchema = z
   .object({
@@ -24,25 +25,15 @@ const inputSchema = z
   })
   .strict();
 
-function arrayInClause(values: string[] | undefined, column: string, caseInsensitive = false): string {
-  if (!values || values.length === 0) return '1';
-  if (caseInsensitive) {
-    const mapped = values.map((v) => sqlStringLiteral(v.toLowerCase()));
-    return `lower(${column}) IN (${mapped.join(', ')})`;
-  }
-  const mapped = values.map((v) => sqlStringLiteral(v));
-  return `${column} IN (${mapped.join(', ')})`;
-}
-
 function periodOverlapClause(start: string | undefined, end: string | undefined): string {
-  if (!start && !end) return '1';
+  if (!start && !end) return 'TRUE';
   const s = start ?? '1970-01-01';
   const e = end ?? '2149-06-06';
-  return `t.period_start <= toDate(${sqlStringLiteral(e)}) AND t.period_end >= toDate(${sqlStringLiteral(s)})`;
+  return `t.period_start <= ${athenaNullableDateExpr(e)} AND t.period_end >= ${athenaNullableDateExpr(s)}`;
 }
 
 /**
- * The ClickHouse state table stores competitors as a JSON string. Re-hydrate it
+ * The state table stores competitors as a JSON string. Re-hydrate it
  * so the published `competitors` field keeps the array-of-objects shape.
  */
 function hydrateCompetitors(row: Record<string, unknown>): Record<string, unknown> {
@@ -86,30 +77,20 @@ export function registerBrandAnalyticsListSqpQueryDetailsUploadsTool(registry: T
 
       const limitTopN = parsed.limit ?? 200;
 
-      const companyIdsSql = parsed.company_ids.map((n) => String(n)).join(', ');
-      const companyFilterSql = `t.company_id IN (${companyIdsSql})`;
-
-      // Callers pass country codes; uploads key on the canonical marketplace id,
-      // so match either representation.
-      const marketplaceTokens = (parsed.marketplaces ?? []).map((m) => sqlStringLiteral(m.toLowerCase()));
-      const marketplaceFilterSql =
-        marketplaceTokens.length > 0
-          ? `lower(t.marketplace_id) IN (${marketplaceTokens.join(', ')}) ` +
-            `OR lower(ifNull(mk.country_code, '')) IN (${marketplaceTokens.join(', ')})`
-          : '1';
-
       const template = await loadTextFile(sqlPath);
       const rendered = renderSqlTemplate(template, {
         term_intents_cte_sql: termIntentsCteSql(parsed.company_ids),
-        company_filter_sql: companyFilterSql,
-        marketplace_filter_sql: marketplaceFilterSql,
-        keyword_filter_sql: arrayInClause(parsed.keywords, 't.keyword', true),
+        uploads_source_sql: latestStateSql('ba_sqp_query_details_uploads', {
+          where: companyIdsInSql('company_id', parsed.company_ids),
+        }),
+        marketplace_filter_sql: marketplaceTokenFilterSql(parsed.marketplaces, 't.marketplace_id', 'mk'),
+        keyword_filter_sql: athenaInClause(parsed.keywords, 't.keyword', true),
         intent_terms_filter_sql: intentTermsFilterClauseSql(
           parsed.company_ids,
           parsed.intent_ids,
           't.keyword',
         ),
-        uploaded_by_filter_sql: arrayInClause(parsed.uploaded_by, 't.uploaded_by'),
+        uploaded_by_filter_sql: athenaInClause(parsed.uploaded_by, 't.uploaded_by'),
         period_overlap_filter_sql: periodOverlapClause(
           parsed.period_overlap_start,
           parsed.period_overlap_end,
@@ -117,7 +98,7 @@ export function registerBrandAnalyticsListSqpQueryDetailsUploadsTool(registry: T
         limit_top_n: limitTopN,
       });
 
-      const result = await executeBrandAnalyticsQuery(rendered);
+      const result = await executeBrandAnalyticsLakehouseQuery(rendered);
 
       return { items: (result.rows ?? []).map(hydrateCompetitors) };
     },

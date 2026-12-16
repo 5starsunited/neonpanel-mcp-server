@@ -1,35 +1,34 @@
--- List saved analytics watchlists (ClickHouse).
+-- List saved analytics watchlists (Athena).
 --
--- Source: analytics.ba_analytics_watchlist, the versioned MCP state table. FINAL
--- collapses SharedReplacingMergeTree(version) to the latest row per
--- (company_id, marketplace_id, lower(watchlist_name)). The base table is read
--- instead of etl.ba_analytics_watchlist_current so include_inactive can still
--- surface deactivated rows.
+-- Source: the ba_analytics_watchlist Iceberg state table, reduced to the latest
+-- version per (company_id, marketplace_id, lower(watchlist_name)) by
+-- watchlist_source_sql. Inactive keys are kept there so include_inactive can
+-- still surface deactivated rows; active_filter_sql drops them otherwise.
 --
 -- marketplace_id holds the canonical Amazon marketplace id; `marketplace` is
 -- republished as the country code the tool contract has always returned.
+-- Flags and timestamps keep the shape the ClickHouse implementation published.
 SELECT
   w.company_id AS company_id,
-  ifNull(nullIf(mk.country_code, ''), w.marketplace_id) AS marketplace,
+  coalesce(nullif(mk.country_code, ''), w.marketplace_id) AS marketplace,
   w.marketplace_id AS marketplace_id,
   w.watchlist_name AS watchlist_name,
   w.grain AS grain,
-  w.entity_ids AS entity_ids,
+  CAST(w.entity_ids AS JSON) AS entity_ids,
   w.cadence AS cadence,
   w.focus AS focus,
   w.owner AS owner,
-  w.last_run_at AS last_run_at,
-  w.is_active AS is_active,
-  w.created_at AS created_at,
-  w.updated_at AS updated_at,
+  format_datetime(w.last_run_at, 'yyyy-MM-dd HH:mm:ss.SSS') AS last_run_at,
+  CAST(w.is_active AS integer) AS is_active,
+  format_datetime(w.created_at, 'yyyy-MM-dd HH:mm:ss.SSS') AS created_at,
+  format_datetime(w.updated_at, 'yyyy-MM-dd HH:mm:ss.SSS') AS updated_at,
   w.created_by AS created_by,
   w.updated_by AS updated_by,
   w.notes AS notes
-FROM analytics.ba_analytics_watchlist AS w FINAL
-LEFT JOIN etl.ba_marketplaces AS mk
+FROM {{watchlist_source_sql}} AS w
+LEFT JOIN lh_marts.ba_marketplaces AS mk
   ON mk.marketplace_id = w.marketplace_id
-WHERE {{company_filter_sql}}
-  AND ({{marketplace_filter_sql}})
+WHERE ({{marketplace_filter_sql}})
   AND ({{watchlist_name_filter_sql}})
   AND ({{grain_filter_sql}})
   AND ({{cadence_filter_sql}})

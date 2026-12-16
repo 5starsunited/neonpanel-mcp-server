@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { allowListedSql } from '../src/tools/athena_tools/tools/brand_analytics/_lakehouse';
 import {
-  allowListedSql,
   sqlNullableDateExpr,
   sqlNullableStringExpr,
   sqlStringArrayExpr,
