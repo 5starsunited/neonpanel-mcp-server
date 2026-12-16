@@ -1,7 +1,7 @@
 -- Tool query for brand_analytics_get_search_term_momentum (Athena, lakehouse, grouped grain)
 -- Reads lh_marts.ba_search_query_performance, lh_marts.ba_search_terms_current,
 -- lh_marts.ba_marketplaces, asin_revenue_class_daily (via asinClassCteSql) and lh_aurora.app_companies;
--- intents are ClickHouse MCP state, inlined as VALUES.
+-- intents are MCP state (Iceberg, term_intents CTE).
 --
 -- Same two sources and the same dropped fields as query.sql — see the header
 -- there. This variant de-duplicates to ASIN-week rows first, then aggregates to

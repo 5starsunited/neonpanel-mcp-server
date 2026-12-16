@@ -4,7 +4,8 @@ import { z } from 'zod';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
-import { executeBrandAnalyticsQuery, sqlStringLiteral } from '../_clickhouse';
+import { athenaStringLiteral, executeBrandAnalyticsLakehouseQuery } from '../_lakehouse';
+import { latestStateSql } from '../_state';
 
 const MAX_ROWS = 200;
 
@@ -43,17 +44,21 @@ export function registerBrandAnalyticsListRygThresholdsTool(registry: ToolRegist
 
       const includeDefaults = parsed.include_defaults !== false;
 
-      const toolFilter = parsed.tool ? `tool = ${sqlStringLiteral(parsed.tool)}` : '1';
+      const toolFilter = parsed.tool ? `t.tool = ${athenaStringLiteral(parsed.tool)}` : 'TRUE';
+      const companyId = parsed.company_ids[0];
 
       const template = await loadTextFile(sqlPath);
       const rendered = renderSqlTemplate(template, {
-        company_id_sql: String(parsed.company_ids[0]),
-        include_defaults: includeDefaults ? '1' : '0',
+        thresholds_source_sql: latestStateSql('ba_ryg_thresholds', {
+          where: `company_id = ${companyId} OR company_id IS NULL`,
+        }),
+        company_id_sql: String(companyId),
+        include_defaults: includeDefaults ? 'TRUE' : 'FALSE',
         tool_filter_sql: toolFilter,
         limit: MAX_ROWS,
       });
 
-      const result = await executeBrandAnalyticsQuery(rendered);
+      const result = await executeBrandAnalyticsLakehouseQuery(rendered);
 
       return { items: result.rows ?? [] };
     },

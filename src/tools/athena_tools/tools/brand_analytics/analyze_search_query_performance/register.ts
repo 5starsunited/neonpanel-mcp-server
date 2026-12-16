@@ -6,16 +6,16 @@ import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { applySelectFields } from '../select-fields';
-import { asinClassJoinSql } from '../_clickhouse';
 import {
   asinClassCteSql,
+  asinClassJoinSql,
   athenaNullableDateExpr,
   athenaVarcharArray,
-  clickHouseRowsAsValues,
   executeBrandAnalyticsLakehouseQuery,
   intentTermsFilterClauseSql,
   termIntentsCteSql,
 } from '../_lakehouse';
+import { rygThresholdPivotSql, type RygThresholdColumn } from '../_state';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{
@@ -28,42 +28,29 @@ type CompaniesWithPermissionResponse = {
   }>;
 };
 
-// RYG thresholds are MCP state in ClickHouse: pivoted there into one row (company override first,
-// system default otherwise) and inlined into the Athena query as the `thresholds` relation. A missing
-// threshold is NULL, so its comparison is NULL and the signal falls through to its ELSE branch.
-const THRESHOLD_COLUMNS: Array<[string, string, string, string, string]> = [
-  // [column, tool, signal_group, metric, color]
-  ['str_click_share_g', 'sqp', 'strength', 'click_share', 'green'],
-  ['str_purchase_rate_g', 'sqp', 'strength', 'purchase_rate', 'green'],
-  ['str_click_share_y', 'sqp', 'strength', 'click_share', 'yellow'],
-  ['str_purchase_rate_y', 'sqp', 'strength', 'purchase_rate', 'yellow'],
-  ['wk_click_share_r', 'sqp', 'weakness', 'click_share', 'red'],
-  ['wk_purchase_rate_r', 'sqp', 'weakness', 'purchase_rate', 'red'],
-  ['opp_cvr_ratio_g', 'sqp', 'opportunity', 'cvr_ratio', 'green'],
-  ['opp_impression_share_g', 'sqp', 'opportunity', 'impression_share', 'green'],
-  ['trend_delta_g', 'global', 'trend', 'delta', 'green'],
-  ['trend_delta_r', 'global', 'trend', 'delta', 'red'],
-  ['diag_low_bis_r', 'sqp', 'diagnostic', 'impression_share', 'red'],
-  ['diag_efficiency_ratio_r', 'sqp', 'diagnostic', 'efficiency_ratio', 'red'],
-];
+// RYG thresholds (MCP state, see _state.ts), pivoted into one row: company override first, system
+// default otherwise. A missing threshold is NULL, so its comparison is NULL and the signal falls
+// through to its ELSE branch.
+const THRESHOLD_COLUMNS: RygThresholdColumn[] = (
+  [
+    // [column, tool, signal_group, metric, color]
+    ['str_click_share_g', 'sqp', 'strength', 'click_share', 'green'],
+    ['str_purchase_rate_g', 'sqp', 'strength', 'purchase_rate', 'green'],
+    ['str_click_share_y', 'sqp', 'strength', 'click_share', 'yellow'],
+    ['str_purchase_rate_y', 'sqp', 'strength', 'purchase_rate', 'yellow'],
+    ['wk_click_share_r', 'sqp', 'weakness', 'click_share', 'red'],
+    ['wk_purchase_rate_r', 'sqp', 'weakness', 'purchase_rate', 'red'],
+    ['opp_cvr_ratio_g', 'sqp', 'opportunity', 'cvr_ratio', 'green'],
+    ['opp_impression_share_g', 'sqp', 'opportunity', 'impression_share', 'green'],
+    ['trend_delta_g', 'global', 'trend', 'delta', 'green'],
+    ['trend_delta_r', 'global', 'trend', 'delta', 'red'],
+    ['diag_low_bis_r', 'sqp', 'diagnostic', 'impression_share', 'red'],
+    ['diag_efficiency_ratio_r', 'sqp', 'diagnostic', 'efficiency_ratio', 'red'],
+  ] as const
+).map(([alias, tool, signalGroup, metric, color]) => ({ alias, tool, signalGroup, metric, color }));
 
-function thresholdsValuesSql(rygCompanyId: number): Promise<string> {
-  const pivot = THRESHOLD_COLUMNS.map(
-    ([column, tool, group, metric, color]) =>
-      `  maxIf(toNullable(threshold_value), tool = '${tool}' AND signal_group = '${group}' AND metric = '${metric}' AND color = '${color}') AS ${column}`,
-  ).join(',\n');
-  return clickHouseRowsAsValues(
-    `SELECT\n${pivot}\n` +
-      `FROM (\n` +
-      `  SELECT tool, signal_group, metric, color, threshold_value,\n` +
-      `    row_number() OVER (PARTITION BY tool, signal_group, metric, color ORDER BY if(isNotNull(company_id), 0, 1)) AS rn\n` +
-      `  FROM etl.ba_ryg_thresholds_current\n` +
-      `  WHERE (company_id = ${rygCompanyId} OR company_id IS NULL) AND tool IN ('sqp', 'global')\n` +
-      `)\n` +
-      `WHERE rn = 1`,
-    THRESHOLD_COLUMNS.map(([column]) => [column, 'double']),
-    'thr',
-  );
+function thresholdsValuesSql(rygCompanyId: number): string {
+  return rygThresholdPivotSql({ companyId: rygCompanyId, tools: ['sqp', 'global'], columns: THRESHOLD_COLUMNS, alias: 'thr' });
 }
 
 const querySchema = z
@@ -279,8 +266,8 @@ export function registerBrandAnalyticsAnalyzeSearchQueryPerformanceTool(registry
           company_ids_list: allowedCompanyIds.join(', '),
           marketplaces_array: athenaVarcharArray(marketplaces),
           search_terms_array: athenaVarcharArray(searchTerms),
-          term_intents_cte_sql: await termIntentsCteSql(allowedCompanyIds),
-          intent_terms_filter_sql: await intentTermsFilterClauseSql(
+          term_intents_cte_sql: termIntentsCteSql(allowedCompanyIds),
+          intent_terms_filter_sql: intentTermsFilterClauseSql(
             allowedCompanyIds,
             intentIds,
             'sqp.search_query',
@@ -310,7 +297,7 @@ export function registerBrandAnalyticsAnalyzeSearchQueryPerformanceTool(registry
         asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
         asin_class_join_sql: asinClassJoinSql('sqp'),
         ryg_company_id: Number(rygCompanyId),
-        thresholds_values_sql: await thresholdsValuesSql(Number(rygCompanyId)),
+        thresholds_values_sql: thresholdsValuesSql(Number(rygCompanyId)),
         limit_top_n: Number(limitTopN),
         start_date_sql: athenaNullableDateExpr(time?.start_date),
         end_date_sql: athenaNullableDateExpr(time?.end_date),
@@ -318,8 +305,8 @@ export function registerBrandAnalyticsAnalyzeSearchQueryPerformanceTool(registry
         company_ids_list: allowedCompanyIds.join(', '),
         marketplaces_array: athenaVarcharArray(marketplaces),
         search_terms_array: athenaVarcharArray(searchTerms),
-        term_intents_cte_sql: await termIntentsCteSql(allowedCompanyIds),
-        intent_terms_filter_sql: await intentTermsFilterClauseSql(
+        term_intents_cte_sql: termIntentsCteSql(allowedCompanyIds),
+        intent_terms_filter_sql: intentTermsFilterClauseSql(
           allowedCompanyIds,
           intentIds,
           'sqp.search_query',

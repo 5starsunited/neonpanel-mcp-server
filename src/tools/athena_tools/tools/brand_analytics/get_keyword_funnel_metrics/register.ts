@@ -6,9 +6,9 @@ import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { applySelectFields } from '../select-fields';
-import { asinClassJoinSql } from '../_clickhouse';
 import {
   asinClassCteSql,
+  asinClassJoinSql,
   athenaBigintArray,
   athenaNullableDateExpr,
   athenaStringLiteral,
@@ -229,14 +229,14 @@ export function registerBrandAnalyticsGetKeywordFunnelMetricsTool(registry: Tool
         const renderedGrouped = renderSqlTemplate(groupedTemplate, {
           asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
           asin_class_join_sql: asinClassJoinSql('sqp'),
-          term_intents_cte_sql: await termIntentsCteSql(allowedCompanyIds),
+          term_intents_cte_sql: termIntentsCteSql(allowedCompanyIds),
           limit_top_n: Number(limitTopN),
           start_date_sql: athenaNullableDateExpr(time?.start_date),
           end_date_sql: athenaNullableDateExpr(time?.end_date),
           periods_back: Number(periodsBack),
           company_ids_array: athenaBigintArray(allowedCompanyIds),
           keywords_array: athenaVarcharArray(keywords),
-          intent_terms_filter_sql: await intentTermsFilterClauseSql(
+          intent_terms_filter_sql: intentTermsFilterClauseSql(
             allowedCompanyIds,
             intentIds,
             'sqp.search_query',
@@ -269,14 +269,14 @@ export function registerBrandAnalyticsGetKeywordFunnelMetricsTool(registry: Tool
       const rendered = renderSqlTemplate(template, {
         asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
         asin_class_join_sql: asinClassJoinSql('sqp'),
-        term_intents_cte_sql: await termIntentsCteSql(allowedCompanyIds),
+        term_intents_cte_sql: termIntentsCteSql(allowedCompanyIds),
         limit_top_n: Number(limitTopN),
         start_date_sql: athenaNullableDateExpr(time?.start_date),
         end_date_sql: athenaNullableDateExpr(time?.end_date),
         periods_back: Number(periodsBack),
         company_ids_array: athenaBigintArray(allowedCompanyIds),
         keywords_array: athenaVarcharArray(keywords),
-        intent_terms_filter_sql: await intentTermsFilterClauseSql(
+        intent_terms_filter_sql: intentTermsFilterClauseSql(
           allowedCompanyIds,
           intentIds,
           'sqp.search_query',

@@ -1,7 +1,7 @@
 -- Tool query (GROUPED variant) for brand_analytics_analyze_search_query_performance (Athena, lakehouse).
 -- Reads lh_marts.ba_search_query_performance, lh_marts.ba_marketplaces,
 -- lh_marts.asin_revenue_class_daily and lh_aurora.app_companies; intents are MCP state read from
--- ClickHouse and inlined (term_intents).
+-- the Brand Analytics Iceberg state tables (term_intents).
 -- Produces weighted aggregations over the chosen group_by dimensions.
 -- Skips per-row signals/thresholds — those only make sense at row level.
 --

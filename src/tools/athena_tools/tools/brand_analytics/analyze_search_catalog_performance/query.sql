@@ -1,8 +1,8 @@
 -- Tool query for search_catalog_performance (Athena, lakehouse)
 --
 -- Reads lh_marts.ba_search_catalog_performance, lh_marts.ba_marketplaces and
--- lh_aurora.app_companies. The RYG thresholds are MCP state kept in ClickHouse;
--- register.ts reads them there and inlines them (the thresholds CTE).
+-- lh_aurora.app_companies. The RYG thresholds are MCP state in the Brand Analytics
+-- Iceberg state tables; register.ts pivots them into one row (the thresholds CTE).
 --
 -- Source: lh_marts.ba_search_catalog_performance — the weekly Search Catalog
 -- Performance report, already joined to the ASIN attributes for parent_asin,
@@ -32,8 +32,8 @@
 WITH {{asin_class_cte_sql}},
 
 -- ─── RYG threshold values (one row) ────────────────────────────────────────
--- Pivoted in ClickHouse from etl.ba_ryg_thresholds_current (company overrides
--- win over system defaults) and inlined here. A missing threshold is NULL, so
+-- Pivoted from the ba_ryg_thresholds state (company overrides win over system
+-- defaults, see rygThresholdPivotSql in _state.ts). A missing threshold is NULL, so
 -- its comparison is NULL and the signal falls through to its ELSE branch.
 thresholds AS (
     SELECT * FROM {{thresholds_relation_sql}}

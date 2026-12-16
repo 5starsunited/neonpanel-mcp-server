@@ -6,9 +6,10 @@ import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { applySelectFields } from '../select-fields';
-import { allowListedSql, asinClassJoinSql } from '../_clickhouse';
 import {
+  allowListedSql,
   asinClassCteSql,
+  asinClassJoinSql,
   athenaBigintArray,
   athenaNullableDateExpr,
   athenaVarcharArray,
@@ -262,7 +263,7 @@ export function registerBrandAnalyticsGetSearchTermMomentumTool(registry: ToolRe
       const companyIdsArray = athenaBigintArray(allowedCompanyIds);
       const sqlPath = path.join(__dirname, isGrouped ? 'query_grouped.sql' : 'query.sql');
       const template = await loadTextFile(sqlPath);
-      const intentTermsFilterSql = await intentTermsFilterClauseSql(
+      const intentTermsFilterSql = intentTermsFilterClauseSql(
         allowedCompanyIds,
         intentIds,
         'sqp.search_query',
@@ -285,7 +286,7 @@ export function registerBrandAnalyticsGetSearchTermMomentumTool(registry: ToolRe
         st_source_scope_sql: searchTermsSourceScopeSql(allowedCompanyIds, athenaVarcharArray(marketplaces), 'src'),
         asin_class_cte_sql: asinClassCteSql(allowedCompanyIds),
         asin_class_join_sql: asinClassJoinSql('sqp'),
-        term_intents_cte_sql: await termIntentsCteSql(allowedCompanyIds),
+        term_intents_cte_sql: termIntentsCteSql(allowedCompanyIds),
         limit_top_n: Number(limitTopN),
         // Cap on the number of terms carried into the window functions.
         top_terms_limit: Math.max(limitTopN * 10, 2000),

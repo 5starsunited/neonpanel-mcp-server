@@ -1,15 +1,16 @@
 -- brand_analytics_growth_machine_diagnosis (Athena). Reads lh_marts.ba_asin_attributes,
 -- lh_marts.ba_search_query_performance_current, lh_marts.ba_search_catalog_performance and
--- amazon_ads.ads_dataset (via ppc_athena.sql); MCP state is read in ClickHouse and inlined.
+-- amazon_ads.ads_dataset (via ppc_athena.sql); MCP state comes from the Brand Analytics Iceberg state tables.
 -- Fuses SQP + SCP + PPC at (normalized_keyword × child_asin × period) with
 -- screenshot enrichment. Emits one locked prescription per row.
 --
--- MCP state (analytics.ba_* in ClickHouse) arrives as inline relations built by state.ts:
---   tracked_keywords_sql     <- analytics.ba_tracked_search_terms (active rows)
---   intent_keywords_sql      <- etl.ba_search_term_to_intent_current (terms of intent_ids)
---   competitor_registry_sql  <- analytics.ba_competitor_asins (active rows)
---   screenshots_sql          <- analytics.ba_sqp_query_details_uploads (latest upload per keyword)
---   thresholds_sql           <- etl.ba_ryg_thresholds_current (one row of resolved thresholds)
+-- MCP state (Iceberg ba_* state tables, latest active version per key) arrives as
+-- subqueries built by state.ts:
+--   tracked_keywords_sql     <- ba_tracked_search_terms
+--   intent_keywords_sql      <- ba_search_term_to_intent (terms of intent_ids)
+--   competitor_registry_sql  <- ba_competitor_asins
+--   screenshots_sql          <- ba_sqp_query_details_uploads (latest upload per keyword)
+--   thresholds_sql           <- ba_ryg_thresholds (one row of resolved thresholds)
 --
 -- KPI derivations are kept byte-for-byte consistent with the
 -- analyze_search_query_performance / analyze_search_catalog_performance tools so

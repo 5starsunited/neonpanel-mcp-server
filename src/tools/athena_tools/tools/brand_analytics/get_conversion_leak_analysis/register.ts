@@ -5,9 +5,9 @@ import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
-import { asinClassJoinSql } from '../_clickhouse';
 import {
   asinClassCteSql,
+  asinClassJoinSql,
   athenaBigintArray,
   athenaNullableDateExpr,
   athenaVarcharArray,

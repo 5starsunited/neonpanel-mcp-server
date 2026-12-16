@@ -2,26 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
-import { executeBrandAnalyticsQuery, insertBrandAnalyticsState, nowVersion } from '../_clickhouse';
+import { executeBrandAnalyticsLakehouseQuery } from '../_lakehouse';
+import { insertBrandAnalyticsState, latestStateSql, nowVersion } from '../_state';
 import { generateBigintId, isAuthorizedForCompany } from '../_intent_common';
-
-const AUDIT_TABLE = 'analytics.ba_intent_cluster_audit';
-const AUDIT_COLUMNS = [
-  'id',
-  'company_id',
-  'operation_type',
-  'status',
-  'input_search_terms_count',
-  'output_intents_count',
-  'output_mapping',
-  'llm_model',
-  'llm_input_tokens',
-  'llm_output_tokens',
-  'created_at',
-  'created_by',
-  'is_active',
-  'version',
-];
 
 const inputSchema = z
   .object({
@@ -162,30 +145,26 @@ export function registerBrandAnalyticsClusterSearchTermsTool(registry: ToolRegis
       const runId = generateBigintId();
 
       // Open a pending audit row; brand_analytics_create_user_intent_cluster
-      // finalizes it by inserting the same (company_id, id) with a newer version.
+      // finalizes it by appending the same (company_id, id) with a newer version.
       const version = nowVersion();
-      await insertBrandAnalyticsState({
-        table: AUDIT_TABLE,
-        columns: AUDIT_COLUMNS,
-        rows: [
-          {
-            id: runId,
-            company_id: companyId,
-            operation_type: 'cluster_with_llm',
-            status: 'pending',
-            input_search_terms_count: preparedTerms.length,
-            output_intents_count: 0,
-            output_mapping: '',
-            llm_model: '',
-            llm_input_tokens: null,
-            llm_output_tokens: null,
-            created_at: version,
-            created_by: userId,
-            is_active: 1,
-            version,
-          },
-        ],
-      });
+      await insertBrandAnalyticsState('ba_intent_cluster_audit', [
+        {
+          id: runId,
+          company_id: companyId,
+          operation_type: 'cluster_with_llm',
+          status: 'pending',
+          input_search_terms_count: preparedTerms.length,
+          output_intents_count: 0,
+          output_mapping: '',
+          llm_model: '',
+          llm_input_tokens: null,
+          llm_output_tokens: null,
+          created_at: version,
+          created_by: userId,
+          is_active: true,
+          version,
+        },
+      ]);
 
       // If requested, fetch existing intents and example terms to include in instructions
       let existingIntents: Array<{
@@ -195,15 +174,13 @@ export function registerBrandAnalyticsClusterSearchTermsTool(registry: ToolRegis
         sample_terms: string[];
       }> = [];
       if (mode !== 'auto') {
-        // The *_current views already apply FINAL + is_active = 1, so the latest
-        // row per (company_id, intent_id) is served without a ROW_NUMBER dedup.
+        // Latest active version per (company_id, intent_id) / (company_id, term, intent_id).
         const intentsSql = `
 SELECT intent_id, intent_name, customer_need
-FROM etl.ba_user_intents_current
-WHERE company_id = ${companyId}
-  AND intent_id != ''
+FROM ${latestStateSql('ba_user_intents', { where: `company_id = ${companyId}` })} AS ui
+WHERE intent_id <> ''
 `;
-        const intentResult = await executeBrandAnalyticsQuery(intentsSql);
+        const intentResult = await executeBrandAnalyticsLakehouseQuery(intentsSql);
         const intentRows = intentResult.rows ?? [];
         // fetch sample terms per intent (top 5 by confidence)
         const mappingSql = `
@@ -213,15 +190,14 @@ WITH ranked AS (
     search_term AS term,
     confidence AS confidence,
     row_number() OVER (PARTITION BY intent_id ORDER BY confidence DESC) AS rn
-  FROM etl.ba_search_term_to_intent_current
-  WHERE company_id = ${companyId}
+  FROM ${latestStateSql('ba_search_term_to_intent', { where: `company_id = ${companyId}` })} AS m
 )
 SELECT intent_id, term
 FROM ranked
 WHERE rn <= 5
 ORDER BY intent_id, rn
 `;
-        const mappingResult = await executeBrandAnalyticsQuery(mappingSql);
+        const mappingResult = await executeBrandAnalyticsLakehouseQuery(mappingSql);
         const mappingRows = mappingResult.rows ?? [];
         const samplesByIntent = new Map<string, string[]>();
         for (const r of mappingRows) {

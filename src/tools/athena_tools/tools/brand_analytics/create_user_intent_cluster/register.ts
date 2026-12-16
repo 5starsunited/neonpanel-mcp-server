@@ -4,63 +4,9 @@ import { z } from 'zod';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
-import {
-  executeBrandAnalyticsQuery,
-  insertBrandAnalyticsState,
-  nowVersion,
-  sqlStringLiteral,
-} from '../_clickhouse';
+import { athenaStringLiteral, executeBrandAnalyticsLakehouseQuery } from '../_lakehouse';
+import { insertBrandAnalyticsState, latestStateSql, nowVersion } from '../_state';
 import { generateBigintId, isAuthorizedForCompany, isValidIntentIdSlug } from '../_intent_common';
-
-const INTENTS_TABLE = 'analytics.ba_user_intents';
-const INTENTS_COLUMNS = [
-  'id',
-  'company_id',
-  'intent_id',
-  'intent_name',
-  'customer_need',
-  'status',
-  'search_term_count',
-  'source',
-  'clustering_run_id',
-  'created_at',
-  'created_by',
-  'is_active',
-  'version',
-];
-
-const MAPPINGS_TABLE = 'analytics.ba_search_term_to_intent';
-const MAPPINGS_COLUMNS = [
-  'id',
-  'company_id',
-  'search_term',
-  'intent_id',
-  'confidence',
-  'contribution_pct',
-  'source',
-  'created_at',
-  'created_by',
-  'is_active',
-  'version',
-];
-
-const AUDIT_TABLE = 'analytics.ba_intent_cluster_audit';
-const AUDIT_COLUMNS = [
-  'id',
-  'company_id',
-  'operation_type',
-  'status',
-  'input_search_terms_count',
-  'output_intents_count',
-  'output_mapping',
-  'llm_model',
-  'llm_input_tokens',
-  'llm_output_tokens',
-  'created_at',
-  'created_by',
-  'is_active',
-  'version',
-];
 
 const searchTermItem = z.object({
   term: z.string().min(1).max(300),
@@ -173,10 +119,11 @@ export function registerBrandAnalyticsCreateUserIntentClusterTool(registry: Tool
       // Uniqueness pre-check.
       const checkTemplate = await loadTextFile(checkSqlPath);
       const checkSql = renderSqlTemplate(checkTemplate, {
-        company_id: companyId,
-        intent_id: sqlStringLiteral(intentIdSlug),
+        intents_source_sql: latestStateSql('ba_user_intents', {
+          where: `company_id = ${companyId} AND intent_id = ${athenaStringLiteral(intentIdSlug)}`,
+        }),
       });
-      const checkResult = await executeBrandAnalyticsQuery(checkSql);
+      const checkResult = await executeBrandAnalyticsLakehouseQuery(checkSql);
       const existingCountRaw = checkResult.rows?.[0]?.existing_count ?? '0';
       const existingCount = Number.parseInt(String(existingCountRaw), 10) || 0;
       if (existingCount > 0) {
@@ -193,37 +140,32 @@ export function registerBrandAnalyticsCreateUserIntentClusterTool(registry: Tool
 
       // Insert the intent row.
       const intentRowId = generateBigintId();
-      await insertBrandAnalyticsState({
-        table: INTENTS_TABLE,
-        columns: INTENTS_COLUMNS,
-        rows: [
-          {
-            id: intentRowId,
-            company_id: companyId,
-            intent_id: intentIdSlug,
-            intent_name: parsed.intent_name,
-            customer_need: parsed.customer_need,
-            status: 'active',
-            search_term_count: dedupedTerms.length,
-            source,
-            clustering_run_id: clusteringRunId,
-            created_at: version,
-            created_by: userId,
-            is_active: 1,
-            version,
-          },
-        ],
-      });
+      await insertBrandAnalyticsState('ba_user_intents', [
+        {
+          id: intentRowId,
+          company_id: companyId,
+          intent_id: intentIdSlug,
+          intent_name: parsed.intent_name,
+          customer_need: parsed.customer_need,
+          status: 'active',
+          search_term_count: dedupedTerms.length,
+          source,
+          clustering_run_id: clusteringRunId,
+          created_at: version,
+          created_by: userId,
+          is_active: true,
+          version,
+        },
+      ]);
 
       // Insert mapping rows (if any). The intent row is already durable, so a
       // failure here is surfaced as a partial write rather than rolled back.
       if (dedupedTerms.length > 0) {
         const baseId = generateBigintId();
         try {
-          await insertBrandAnalyticsState({
-            table: MAPPINGS_TABLE,
-            columns: MAPPINGS_COLUMNS,
-            rows: dedupedTerms.map((t, idx) => ({
+          await insertBrandAnalyticsState(
+            'ba_search_term_to_intent',
+            dedupedTerms.map((t, idx) => ({
               id: baseId + idx,
               company_id: companyId,
               search_term: t.term,
@@ -233,10 +175,10 @@ export function registerBrandAnalyticsCreateUserIntentClusterTool(registry: Tool
               source,
               created_at: version,
               created_by: userId,
-              is_active: 1,
+              is_active: true,
               version,
             })),
-          });
+          );
         } catch (err) {
           return {
             dry_run: false,
@@ -261,10 +203,11 @@ export function registerBrandAnalyticsCreateUserIntentClusterTool(registry: Tool
         try {
           const selectAuditTemplate = await loadTextFile(selectAuditSqlPath);
           const selectAuditSql = renderSqlTemplate(selectAuditTemplate, {
-            run_id: clusteringRunId,
-            company_id: companyId,
+            audit_source_sql: latestStateSql('ba_intent_cluster_audit', {
+              where: `company_id = ${companyId} AND id = ${Math.trunc(clusteringRunId)}`,
+            }),
           });
-          const auditRead = await executeBrandAnalyticsQuery(selectAuditSql);
+          const auditRead = await executeBrandAnalyticsLakehouseQuery(selectAuditSql);
           const existing = auditRead.rows?.[0];
           if (existing) {
             const payload = parsed.llm_audit_payload ?? null;
@@ -285,30 +228,26 @@ export function registerBrandAnalyticsCreateUserIntentClusterTool(registry: Tool
                 ? null
                 : String(existing.output_mapping);
 
-            // Re-insert the same (company_id, id) with a newer version; the
-            // ReplacingMergeTree collapses it onto the pending row.
-            await insertBrandAnalyticsState({
-              table: AUDIT_TABLE,
-              columns: AUDIT_COLUMNS,
-              rows: [
-                {
-                  id: clusteringRunId,
-                  company_id: companyId,
-                  operation_type: operationType,
-                  status: 'completed',
-                  input_search_terms_count: inputCount,
-                  output_intents_count: nextOutputIntents,
-                  output_mapping: outputMapping ?? '',
-                  llm_model: llmModel ?? '',
-                  llm_input_tokens: llmIn ?? null,
-                  llm_output_tokens: llmOut ?? null,
-                  created_at: createdAtStr || version,
-                  created_by: createdByStr,
-                  is_active: 1,
-                  version,
-                },
-              ],
-            });
+            // Append the same (company_id, id) with a newer version; readers take the
+            // latest version, so it supersedes the pending row.
+            await insertBrandAnalyticsState('ba_intent_cluster_audit', [
+              {
+                id: clusteringRunId,
+                company_id: companyId,
+                operation_type: operationType,
+                status: 'completed',
+                input_search_terms_count: inputCount,
+                output_intents_count: nextOutputIntents,
+                output_mapping: outputMapping ?? '',
+                llm_model: llmModel ?? '',
+                llm_input_tokens: llmIn ?? null,
+                llm_output_tokens: llmOut ?? null,
+                created_at: createdAtStr || version,
+                created_by: createdByStr,
+                is_active: true,
+                version,
+              },
+            ]);
             auditFinalized = true;
           }
         } catch {
