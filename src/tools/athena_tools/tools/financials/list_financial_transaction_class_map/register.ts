@@ -1,25 +1,33 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
+import { athenaStringLiteral, runLakehouseQuery } from '../../supply_chain/lakehouse';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{ company_id?: number; companyId?: number; id?: number }>;
 };
 
-function sqlEscapeString(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-}
-function sqlStringLiteral(value: string): string {
-  return `'${sqlEscapeString(value)}'`;
-}
-function chStringArrayExpr(values: string[]): string {
-  if (values.length === 0) return 'CAST([] AS Array(String))';
-  return `[${values.map(sqlStringLiteral).join(',')}]`;
+/** Template values for query.sql (Athena). */
+export function buildTemplateData(input: {
+  search?: string;
+  summaryClasses: string[];
+  limitTopN: number;
+}): Record<string, string | number> {
+  const pattern = input.search ? `'%' || lower(${athenaStringLiteral(input.search)}) || '%'` : undefined;
+  return {
+    search_filter: pattern
+      ? `(lower(m.match_key) LIKE ${pattern} OR lower(m.summary_subclass) LIKE ${pattern})`
+      : 'TRUE',
+    summary_classes_filter:
+      input.summaryClasses.length === 0
+        ? 'TRUE'
+        : `lower(m.summary_class) IN (${input.summaryClasses.map((c) => athenaStringLiteral(c.toLowerCase())).join(', ')})`,
+    limit_top_n: Math.trunc(input.limitTopN),
+  };
 }
 
 // How the classification engine applies these rules -- returned with every response so an AI
@@ -72,7 +80,7 @@ export function registerFinancialsListFinancialTransactionClassMapTool(registry:
   registry.register({
     name: 'financials_list_financial_transaction_class_map',
     description:
-      'Explains how financial-transaction services map to summary classes from the ClickHouse-owned classification map: one rule per (service key, sign, fulfillment) to summary class/subclass.',
+      'Explains how financial-transaction services map to summary classes from the lakehouse classification map (lh_marts.amazon_profitability_class_map): one rule per (service key, sign, fulfillment) to summary class/subclass.',
     isConsequential: false,
     inputSchema,
     outputSchema: specJson?.outputSchema ?? { type: 'object', additionalProperties: true },
@@ -110,13 +118,12 @@ export function registerFinancialsListFinancialTransactionClassMapTool(registry:
       const limitTopN = query.limit ?? 500;
 
       const template = await loadTextFile(sqlPath);
-      const rendered = renderSqlTemplate(template, {
-        search: search ? sqlStringLiteral(search) : 'CAST(NULL AS Nullable(String))',
-        summary_classes_array: chStringArrayExpr(summaryClasses),
-        limit_top_n: Number(limitTopN),
-      });
+      const rendered = renderSqlTemplate(
+        template,
+        buildTemplateData({ search, summaryClasses, limitTopN: Number(limitTopN) }),
+      );
 
-      const result = await runClickHouseQuery({ query: rendered });
+      const result = await runLakehouseQuery(rendered, Number(limitTopN));
 
       return {
         classification_rules: CLASSIFICATION_RULES,

@@ -1,16 +1,14 @@
 /**
  * Amazon fulfillment center (FC) → US region (West / Central / East).
  *
- * The classification lives in ClickHouse as etl.amazon_fulfillment_center_regions
- * (clickhouse_etl migration 0108): state first, 5-digit ZIP as fallback, over the NeonPanel
- * FC dictionary. The same view feeds etl.fba_ledger_fc_daily_serving and the QuickSight
- * ledger dataset, so the rule exists in one place.
- *
- * Athena-backed tools (shipment_arrival_oracle) cannot join ClickHouse, so the map is loaded
- * here and handed to their queries as an inline CTE.
+ * FC_REGIONS_SQL is the Athena port of the ClickHouse view etl.amazon_fulfillment_center_regions
+ * (clickhouse_etl migration 0108): state first, 5-digit ZIP as fallback, over the NeonPanel FC
+ * dictionary (Aurora amazon_fulfillment_centers, here its lakehouse copy lh_aurora). The FBA
+ * ledger tool joins it in SQL; shipment_arrival_oracle loads it once (cached) and hands it to its
+ * queries as an inline CTE. Keep the rule in step with the QuickSight "FC Region" field.
  */
-import { runClickHouseQuery } from '../../../../clients/clickhouse';
 import { logger } from '../../../../logging/logger';
+import { runLakehouseQuery } from './lakehouse';
 
 export const FC_REGIONS = ['West', 'Central', 'East', 'Non-US', 'Unknown'] as const;
 export type FcRegion = (typeof FC_REGIONS)[number];
@@ -43,17 +41,61 @@ export function buildFcRegionMap(rows: FcRegionRow[]): Map<string, FcRegionEntry
   return map;
 }
 
-const FC_REGION_SQL = `
-SELECT fc_name, fc_state, fc_country_code, fc_region
-FROM etl.amazon_fulfillment_center_regions
-`;
+const WEST_STATES = "'WA','OR','CA','NV','AZ','UT','ID','MT','WY','CO','NM','AK','HI'";
+const CENTRAL_STATES = "'ND','SD','NE','KS','OK','TX','MN','IA','MO','AR','LA','WI','IL'";
+const EAST_STATES =
+  "'AL','CT','DC','DE','FL','GA','IN','KY','MA','MD','ME','MI','MS','NC','NH'," +
+  "'NJ','NY','OH','PA','RI','SC','TN','VA','VT','WV','PR'";
+
+/**
+ * Athena SELECT returning one row per FC name: fc_name, fc_state, fc_postal_code, fc_country_code,
+ * fc_country, fc_amazon_marketplace_id, fc_region. A name can repeat across marketplaces: the US
+ * row wins, then the newest (highest id).
+ */
+export const FC_REGIONS_SQL = `SELECT
+    fc_name,
+    CASE WHEN state_code IN (${WEST_STATES}, ${CENTRAL_STATES}, ${EAST_STATES})
+              AND coalesce(marketplace_code, 'US') = 'US' THEN state_code END AS fc_state,
+    substr(postal_code, 1, 5) AS fc_postal_code,
+    marketplace_code AS fc_country_code,
+    marketplace_country AS fc_country,
+    amazon_marketplace_id AS fc_amazon_marketplace_id,
+    CASE
+        WHEN marketplace_code IS NOT NULL AND marketplace_code <> 'US' THEN 'Non-US'
+        WHEN state_code IN (${WEST_STATES}) THEN 'West'
+        WHEN state_code IN (${CENTRAL_STATES}) THEN 'Central'
+        WHEN state_code IN (${EAST_STATES}) THEN 'East'
+        WHEN NOT regexp_like(postal_code, '^[0-9]{5}') THEN 'Unknown'
+        WHEN postal_code LIKE '885%' THEN 'Central'
+        WHEN postal_code LIKE '59%' THEN 'West'
+        WHEN substr(postal_code, 1, 1) IN ('8', '9') THEN 'West'
+        WHEN substr(postal_code, 1, 1) IN ('5', '6', '7') THEN 'Central'
+        ELSE 'East'
+    END AS fc_region
+FROM (
+    SELECT
+        upper(trim(fc.name)) AS fc_name,
+        upper(trim(coalesce(fc.state_or_province, ''))) AS state_code,
+        trim(coalesce(fc.postal_code, '')) AS postal_code,
+        nullif(m.code, '') AS marketplace_code,
+        nullif(m.country, '') AS marketplace_country,
+        nullif(m.amazon_marketplace_id, '') AS amazon_marketplace_id,
+        row_number() OVER (
+            PARTITION BY upper(trim(fc.name))
+            ORDER BY CASE WHEN coalesce(m.code, '') = 'US' THEN 1 ELSE 0 END DESC, fc.id DESC
+        ) AS rn
+    FROM lh_aurora.amazon_fulfillment_centers AS fc
+    LEFT JOIN lh_aurora.amazon_marketplaces AS m ON m.id = fc.marketplace_id
+    WHERE trim(fc.name) <> ''
+)
+WHERE rn = 1`;
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 let cache: { loadedAt: number; map: Map<string, FcRegionEntry> } | undefined;
 
 export async function loadFcRegionMap(): Promise<Map<string, FcRegionEntry>> {
   if (cache && Date.now() - cache.loadedAt < CACHE_TTL_MS) return cache.map;
-  const result = await runClickHouseQuery({ query: FC_REGION_SQL, timeoutMs: 20_000 });
+  const result = await runLakehouseQuery(FC_REGIONS_SQL, 10_000);
   const map = buildFcRegionMap(result.rows as FcRegionRow[]);
   cache = { loadedAt: Date.now(), map };
   logger.info({ fc_count: map.size }, 'Loaded Amazon FC region map');

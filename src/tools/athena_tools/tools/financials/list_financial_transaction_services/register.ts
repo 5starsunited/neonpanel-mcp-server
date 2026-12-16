@@ -1,25 +1,39 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
+import { athenaStringLiteral, runLakehouseQuery } from '../../supply_chain/lakehouse';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{ company_id?: number; companyId?: number; id?: number }>;
 };
 
-function sqlEscapeString(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+/** `lower(column) LIKE '%search%'` (case-insensitive substring, as before), or TRUE without a search. */
+function searchFilter(column: string, search: string | undefined): string {
+  return search ? `lower(${column}) LIKE '%' || lower(${athenaStringLiteral(search)}) || '%'` : 'TRUE';
 }
-function sqlStringLiteral(value: string): string {
-  return `'${sqlEscapeString(value)}'`;
-}
-function chStringArrayExpr(values: string[]): string {
-  if (values.length === 0) return 'CAST([] AS Array(String))';
-  return `[${values.map(sqlStringLiteral).join(',')}]`;
+
+/** Template values for query.sql (Athena). */
+export function buildTemplateData(input: {
+  companyId: number;
+  reportMonths: string[];
+  search?: string;
+  onlyUnclassified?: boolean;
+  limitTopN: number;
+}): Record<string, string | number> {
+  return {
+    company_id: Math.trunc(input.companyId),
+    report_months_filter:
+      input.reportMonths.length === 0
+        ? 'TRUE'
+        : `date_format(b."date", '%Y-%m') IN (${input.reportMonths.map(athenaStringLiteral).join(', ')})`,
+    search_filter: searchFilter('a.service_key', input.search),
+    only_unclassified: input.onlyUnclassified ? 'TRUE' : 'FALSE',
+    limit_top_n: Math.trunc(input.limitTopN),
+  };
 }
 
 // Curated explanations of how each service arises from Amazon SP-API transaction data.
@@ -148,7 +162,7 @@ export function registerFinancialsListFinancialTransactionServicesTool(registry:
   registry.register({
     name: 'financials_list_financial_transaction_services',
     description:
-      'Catalogs fee and charge line types observed in a company\'s current-generation ClickHouse financial transactions, including origin, activity range, volume, and summary classification.',
+      'Catalogs fee and charge line types observed in a company\'s current-generation Invoice V2 financial transactions, including origin, activity range, volume, and summary classification.',
     isConsequential: false,
     inputSchema,
     outputSchema: specJson?.outputSchema ?? { type: 'object', additionalProperties: true },
@@ -188,15 +202,18 @@ export function registerFinancialsListFinancialTransactionServicesTool(registry:
       const limitTopN = query.limit ?? 200;
 
       const template = await loadTextFile(sqlPath);
-      const rendered = renderSqlTemplate(template, {
-        company_id: companyId,
-        report_months_array: chStringArrayExpr(reportMonths),
-        search: query.filters.search ? sqlStringLiteral(query.filters.search) : 'CAST(NULL AS Nullable(String))',
-        only_unclassified: query.filters.only_unclassified ? 'TRUE' : 'FALSE',
-        limit_top_n: Number(limitTopN),
-      });
+      const rendered = renderSqlTemplate(
+        template,
+        buildTemplateData({
+          companyId,
+          reportMonths,
+          search: query.filters.search,
+          onlyUnclassified: query.filters.only_unclassified,
+          limitTopN: Number(limitTopN),
+        }),
+      );
 
-      const result = await runClickHouseQuery({ query: rendered });
+      const result = await runLakehouseQuery(rendered, Number(limitTopN));
 
       const items = (result.rows ?? []).map((row) => {
         const r = row as Record<string, unknown>;

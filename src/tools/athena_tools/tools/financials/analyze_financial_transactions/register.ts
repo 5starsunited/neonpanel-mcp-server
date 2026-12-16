@@ -1,14 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import { neonPanelRequest } from '../../../../../clients/neonpanel-api';
-import { config } from '../../../../../config';
 import type { ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { logger } from '../../../../../logging/logger';
 import { expandMarketplaces } from '../../../runtime/marketplaces';
+import { athenaStringLiteral, runLakehouseQuery } from '../../supply_chain/lakehouse';
 
 type CompaniesWithPermissionResponse = {
   companies?: Array<{
@@ -18,18 +17,13 @@ type CompaniesWithPermissionResponse = {
   }>;
 };
 
-function sqlEscapeString(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+function athenaStringList(values: string[]): string {
+  return values.map(athenaStringLiteral).join(', ');
 }
 
-function sqlStringLiteral(value: string): string {
-  return `'${sqlEscapeString(value)}'`;
-}
-
-// ClickHouse array literal; empty arrays need an explicit type.
-function chStringArrayExpr(values: string[]): string {
-  if (values.length === 0) return 'CAST([] AS Array(String))';
-  return `[${values.map(sqlStringLiteral).join(',')}]`;
+/** `expression IN (...)`, or TRUE when the list is empty (no filter). */
+function inListFilter(expression: string, values: string[]): string {
+  return values.length === 0 ? 'TRUE' : `${expression} IN (${athenaStringList(values)})`;
 }
 
 const SORTABLE_FIELDS = [
@@ -46,16 +40,16 @@ const SORTABLE_FIELDS = [
 const PERIODICITIES = ['none', 'day', 'week', 'month', 'quarter', 'year'] as const;
 type Periodicity = (typeof PERIODICITIES)[number];
 
-// ClickHouse date-bucket expression over the marketplace-local posted day.
+// Athena date-bucket expression over the marketplace-local posted day.
 // 'none' collapses to a single NULL bucket, preserving the legacy
-// (class, subclass, currency) grouping. week starts Monday (toMonday).
-const PERIOD_EXPR: Record<Periodicity, string> = {
-  none: 'CAST(NULL AS Nullable(Date))',
-  day: 'toDate(posted_date_day)',
-  week: 'toMonday(posted_date_day)',
-  month: 'toStartOfMonth(posted_date_day)',
-  quarter: 'toStartOfQuarter(posted_date_day)',
-  year: 'toStartOfYear(posted_date_day)',
+// (class, subclass, currency) grouping. week starts Monday (ISO, date_trunc('week')).
+export const PERIOD_EXPR: Record<Periodicity, string> = {
+  none: 'CAST(NULL AS date)',
+  day: 'posted_date_day',
+  week: "date_trunc('week', posted_date_day)",
+  month: "date_trunc('month', posted_date_day)",
+  quarter: "date_trunc('quarter', posted_date_day)",
+  year: "date_trunc('year', posted_date_day)",
 };
 
 const querySchema = z
@@ -119,6 +113,55 @@ const inputSchema = z
     limit: z.unknown().optional(),
   })
   .strict();
+
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+export type TemplateInput = {
+  companyId: number;
+  reportMonths: string[];
+  marketplaces: string[];
+  startDate?: string;
+  endDate?: string;
+  consolidationCurrency?: string;
+  summaryClasses: string[];
+  summarySubclasses: string[];
+  periodicity: Periodicity;
+  limitTopN: number;
+  sortField: (typeof SORTABLE_FIELDS)[number];
+  sortDirection: 'asc' | 'desc';
+};
+
+/** Template values for query.sql (Athena). Every string value is a quoted literal. */
+export function buildTemplateData(input: TemplateInput): Record<string, string | number> {
+  const marketplacesLower = input.marketplaces.map((m) => m.toLowerCase());
+  return {
+    company_id: Math.trunc(input.companyId),
+    report_months_filter: inListFilter('r.posted_month', input.reportMonths),
+    // A marketplace matches by name (case-insensitive) or by Amazon marketplace id.
+    marketplaces_filter:
+      input.marketplaces.length === 0
+        ? 'TRUE'
+        : `(lower(r.marketplace_name) IN (${athenaStringList(marketplacesLower)}) OR r.marketplace_id IN (${athenaStringList(input.marketplaces)}))`,
+    start_date_filter:
+      input.startDate && ISO_DAY.test(input.startDate) ? `r.posted_date_day >= DATE '${input.startDate}'` : 'TRUE',
+    end_date_filter:
+      input.endDate && ISO_DAY.test(input.endDate) ? `r.posted_date_day <= DATE '${input.endDate}'` : 'TRUE',
+    consolidation_currency: input.consolidationCurrency
+      ? `CAST(${athenaStringLiteral(input.consolidationCurrency)} AS varchar)`
+      : 'CAST(NULL AS varchar)',
+    summary_classes_filter: inListFilter('lower(s.summary_class)', input.summaryClasses.map((c) => c.toLowerCase())),
+    summary_subclasses_filter:
+      input.summarySubclasses.length === 0
+        ? 'TRUE'
+        : `(${input.summarySubclasses
+            .map((sc) => `lower(s.summary_subclass) LIKE '%' || ${athenaStringLiteral(sc.toLowerCase())} || '%'`)
+            .join(' OR ')})`,
+    period_expr: PERIOD_EXPR[input.periodicity],
+    limit_top_n: Math.trunc(input.limitTopN),
+    sort_column: input.sortField,
+    sort_direction: input.sortDirection.toUpperCase(),
+  };
+}
 
 export function registerFinancialsAnalyzeFinancialTransactionsTool(registry: ToolRegistry) {
   const toolJsonPath = path.join(__dirname, 'tool.json');
@@ -194,41 +237,38 @@ export function registerFinancialsAnalyzeFinancialTransactionsTool(registry: Too
       );
       const summaryClasses = (query.filters.summary_classes ?? []).map((s) => s.trim()).filter(Boolean);
       const summarySubclasses = (query.filters.summary_subclasses ?? []).map((s) => s.trim()).filter(Boolean);
-      const chDateOrNull = (d?: string) =>
-        d && /^\d{4}-\d{2}-\d{2}$/.test(d) ? `toDate('${d}')` : 'CAST(NULL AS Nullable(Date))';
       const consolidationCurrency = query.filters.consolidation_currency?.toUpperCase();
       const limitTopN = query.limit ?? 200;
       const sortField = query.sort?.field ?? 'class_order';
       const sortDirection = query.sort?.direction ?? 'asc';
       const periodicity: Periodicity = query.periodicity ?? 'none';
-      const periodExpr = PERIOD_EXPR[periodicity];
 
       const template = await loadTextFile(sqlPath);
-      const rendered = renderSqlTemplate(template, {
-        database: config.clickhouse.database,
-        company_id: companyId,
-        report_months_array: chStringArrayExpr(reportMonths),
-        marketplaces_array: chStringArrayExpr(marketplaces),
-        start_date: chDateOrNull(query.filters.start_date),
-        end_date: chDateOrNull(query.filters.end_date),
-        consolidation_currency: consolidationCurrency
-          ? `CAST(${sqlStringLiteral(consolidationCurrency)} AS Nullable(String))`
-          : 'CAST(NULL AS Nullable(String))',
-        summary_classes_array: chStringArrayExpr(summaryClasses),
-        summary_subclasses_array: chStringArrayExpr(summarySubclasses),
-        period_expr: periodExpr,
-        limit_top_n: Number(limitTopN),
-        sort_column: sortField,
-        sort_direction: sortDirection.toUpperCase(),
-      });
+      const rendered = renderSqlTemplate(
+        template,
+        buildTemplateData({
+          companyId,
+          reportMonths,
+          marketplaces,
+          startDate: query.filters.start_date,
+          endDate: query.filters.end_date,
+          consolidationCurrency,
+          summaryClasses,
+          summarySubclasses,
+          periodicity,
+          limitTopN: Number(limitTopN),
+          sortField,
+          sortDirection,
+        }),
+      );
 
       const queryStart = Date.now();
-      const result = await runClickHouseQuery({ query: rendered });
+      const result = await runLakehouseQuery(rendered, Number(limitTopN));
       const queryMs = Date.now() - queryStart;
 
       logger.info(
         { tool: 'financials_analyze_financial_transactions', permissionMs, queryMs, rows: result.rows?.length ?? 0 },
-        'ch tool phase timing',
+        'lakehouse tool phase timing',
       );
 
       return { items: result.rows ?? [] };

@@ -1,13 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
-import { runClickHouseQuery } from '../../../../../clients/clickhouse';
 import type { ToolExecutionContext, ToolRegistry, ToolSpecJson } from '../../../../types';
 import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
-import { sqlStringLiteral } from '../../brand_analytics/_clickhouse';
 import { getAllowedInventoryValuationCompanyIds } from '../../inventory_valuation/common';
-import { FC_REGIONS } from '../_fc_region';
+import { FC_REGIONS, FC_REGIONS_SQL } from '../_fc_region';
+import { athenaStringLiteral, runLakehouseQuery } from '../lakehouse';
 
 export const GROUP_BY_FIELDS = [
   'region',
@@ -90,7 +89,7 @@ const DIMENSIONS: Record<GroupByField, { expression: string; alias: string }> = 
   asin: { expression: 'f.asin', alias: 'asin' },
   fnsku: { expression: 'f.fnsku', alias: 'fnsku' },
   disposition: { expression: 'f.disposition', alias: 'disposition' },
-  date: { expression: 'toString(f.business_date)', alias: 'date' },
+  date: { expression: 'CAST(f.business_date AS varchar)', alias: '"date"' },
   seller_id: { expression: 'f.seller_id', alias: 'seller_id' },
 };
 
@@ -124,7 +123,7 @@ function cleanList(values: string[] | undefined, upper = false): string[] {
 }
 
 function inFilter(expression: string, values: string[]): string {
-  return values.length === 0 ? '1=1' : `${expression} IN (${values.map(sqlStringLiteral).join(', ')})`;
+  return values.length === 0 ? '1=1' : `${expression} IN (${values.map(athenaStringLiteral).join(', ')})`;
 }
 
 export function buildTemplateData(
@@ -136,16 +135,19 @@ export function buildTemplateData(
   const withTitle = groupBy.some((g) => g === 'sku' || g === 'fnsku' || g === 'asin');
 
   const selectParts = dims.map((d) => `${d.expression} AS ${d.alias}`);
-  if (withTitle) selectParts.push('any(f.title) AS title');
+  if (withTitle) selectParts.push('arbitrary(f.title) AS title');
 
   const sortField = input.sort_field ?? 'ending_balance';
   const sortDirection = (input.sort_direction ?? 'desc').toUpperCase();
   const tieBreak = dims.map((d) => d.alias);
 
   return {
+    fc_regions_sql: FC_REGIONS_SQL,
     company_id: Math.trunc(input.company_id),
-    date_from: `toDate(${sqlStringLiteral(range.dateFrom)})`,
-    date_to: `toDate(${sqlStringLiteral(range.dateTo)})`,
+    // Objects are partitioned by the month they were written, never before their business dates.
+    partition_month_from: range.dateFrom.slice(0, 7),
+    date_from: `DATE '${range.dateFrom}'`,
+    date_to: `DATE '${range.dateTo}'`,
     sku_filter: inFilter('msku', cleanList(input.sku)),
     asin_filter: inFilter('upper(asin)', cleanList(input.asin, true)),
     fnsku_filter: inFilter('upper(fnsku)', cleanList(input.fnsku, true)),
@@ -153,8 +155,8 @@ export function buildTemplateData(
     disposition_filter: inFilter('disposition', cleanList(input.disposition, true)),
     fc_filter: inFilter('fulfillment_center', cleanList(input.fulfillment_center, true)),
     region_filter: inFilter('fc_region', input.region ?? []),
-    country_filter: inFilter('upper(ifNull(fc_country_code, \'\'))', cleanList(input.country, true)),
-    per_day: groupBy.includes('date') ? '1' : '0',
+    country_filter: inFilter("upper(coalesce(fc_country_code, ''))", cleanList(input.country, true)),
+    per_day: groupBy.includes('date') ? 'TRUE' : 'FALSE',
     select_dimensions: selectParts.length > 0 ? `${selectParts.join(',\n  ')},` : '',
     group_by_clause: dims.length > 0 ? `GROUP BY ${dims.map((d) => d.expression).join(', ')}` : '',
     order_by: [`${sortField} ${sortDirection} NULLS LAST`, ...tieBreak].join(', '),
@@ -162,7 +164,7 @@ export function buildTemplateData(
   };
 }
 
-function normalizeRow(row: Record<string, string | null>): Record<string, unknown> {
+function normalizeRow(row: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...row };
   for (const field of NUMERIC_FIELDS) {
     if (field in out) out[field] = out[field] === null ? null : Number(out[field]);
@@ -173,9 +175,9 @@ function normalizeRow(row: Record<string, string | null>): Record<string, unknow
   return out;
 }
 
-async function runLedgerQuery(sql: string) {
-  const result = await runClickHouseQuery({ query: sql, timeoutMs: 60_000 });
-  return (result.rows ?? []).map((row) => normalizeRow(row as Record<string, string | null>));
+async function runLedgerQuery(sql: string, maxRows: number) {
+  const result = await runLakehouseQuery(sql, maxRows);
+  return (result.rows ?? []).map((row) => normalizeRow(row));
 }
 
 export function registerSupplyChainAnalyzeFbaInventoryLedgerTool(registry: ToolRegistry): void {
@@ -208,7 +210,7 @@ export function registerSupplyChainAnalyzeFbaInventoryLedgerTool(registry: ToolR
       const template = await loadTextFile(path.join(__dirname, 'query.sql'));
       const limit = input.limit ?? 200;
 
-      const items = await runLedgerQuery(renderSqlTemplate(template, buildTemplateData(input, range)));
+      const items = await runLedgerQuery(renderSqlTemplate(template, buildTemplateData(input, range)), limit);
 
       // When stock lands in 'Unknown', name the FCs so the FC dictionary can be completed.
       let unmappedFulfillmentCenters: Array<Record<string, unknown>> | undefined;
@@ -222,7 +224,7 @@ export function registerSupplyChainAnalyzeFbaInventoryLedgerTool(registry: ToolR
           sort_direction: 'desc',
           limit: 20,
         };
-        const unknownRows = await runLedgerQuery(renderSqlTemplate(template, buildTemplateData(unknownInput, range)));
+        const unknownRows = await runLedgerQuery(renderSqlTemplate(template, buildTemplateData(unknownInput, range)), 20);
         unmappedFulfillmentCenters = unknownRows.map((r) => ({
           fulfillment_center: r.fulfillment_center,
           ending_balance: r.ending_balance,

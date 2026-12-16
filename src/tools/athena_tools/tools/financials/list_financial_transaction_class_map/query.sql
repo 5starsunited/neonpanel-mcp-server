@@ -1,15 +1,11 @@
--- Tool: financials_list_financial_transaction_class_map
+-- Tool: financials_list_financial_transaction_class_map (Athena / lakehouse)
 -- Purpose: The classification RULEBOOK -- how services (match_keys) map to summary classes and
 --          subclasses. One row per (match_key, sign, fulfillment) rule.
--- Source: staging.financial_transaction_class_map (org-level configuration; the same
--- table used by financials_analyze_financial_transactions and the QuickSight datasets).
+-- Source: lh_marts.amazon_profitability_class_map, the org-level map (literal rows in the lakehouse
+-- repo, merge/cdc_merge/marts_sql/amazon_profitability_class_map.sql), copied row for row from the
+-- ClickHouse staging.financial_transaction_class_map this tool used to read. The same map drives
+-- financials_analyze_financial_transactions and the Amazon Profitability marts.
 
-WITH params AS (
-    SELECT
-        {{search}} AS search,
-        {{summary_classes_array}} AS summary_classes,
-        {{limit_top_n}} AS limit_top_n
-)
 SELECT
     m.match_key            AS service_key,
     m.sign,
@@ -18,11 +14,8 @@ SELECT
     m.summary_subclass,
     m.class_order,
     m.subclass_order
-FROM staging.financial_transaction_class_map m
-CROSS JOIN params p
-WHERE (p.search IS NULL OR lower(m.match_key) LIKE '%' || lower(p.search) || '%'
-       OR lower(m.summary_subclass) LIKE '%' || lower(p.search) || '%')
-  AND (length(p.summary_classes) = 0
-      OR arrayExists(c -> lower(c) = lower(m.summary_class), p.summary_classes))
+FROM lh_marts.amazon_profitability_class_map m
+WHERE {{search_filter}}
+  AND {{summary_classes_filter}}
 ORDER BY m.class_order, m.subclass_order, m.match_key, m.sign, m.fulfillment
 LIMIT {{limit_top_n}}

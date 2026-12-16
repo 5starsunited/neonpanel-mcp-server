@@ -1,61 +1,71 @@
--- Tool: financials_analyze_financial_transactions
--- Source: Invoice V2 (app.invoices_v2 / _items / _item_breakdowns), the processed invoice layer
--- that replaced the retired SP-API financial transaction lines. Classification uses the same
--- staging.financial_transaction_class_map (match_key x sign x fulfillment) with the
--- staging.service_summary_class_map service fallback, as the Amazon Profitability source does.
+-- Tool: financials_analyze_financial_transactions (Athena / lakehouse)
+-- Source: Invoice V2 (lh_aurora.invoices_v2 / _items / _item_breakdowns, the Aurora CDC copies),
+-- the processed invoice layer that replaced the retired SP-API financial transaction lines.
+-- Classification uses lh_marts.amazon_profitability_class_map (match_key x sign x fulfillment) with
+-- the lh_marts.amazon_profitability_service_class_map service fallback, as the Amazon Profitability
+-- mart (lh_marts.amazon_profitability_invoice_lines) does. Both maps are row-for-row copies of the
+-- ClickHouse staging.financial_transaction_class_map / staging.service_summary_class_map.
 -- Coverage is limited to companies/periods loaded into Invoice V2. Amounts are native currency.
 -- The optional {{period_expr}} adds day/week/month/quarter/year time buckets;
 -- periodicity='none' preserves the class/subclass/currency report shape.
-WITH params AS (
-    SELECT
-        toInt64({{company_id}})         AS company_id,
-        {{report_months_array}}         AS report_months,
-        {{marketplaces_array}}          AS marketplaces,
-        {{start_date}}                  AS start_date,
-        {{end_date}}                    AS end_date,
-        {{summary_classes_array}}       AS summary_classes,
-        {{summary_subclasses_array}}    AS summary_subclasses,
-        {{consolidation_currency}}      AS consolidation_currency,
-        {{limit_top_n}}                 AS limit_top_n
+-- Port of the ClickHouse query: unmatched LEFT JOINs give NULL (Trino), so the COALESCE chain and
+-- the fx_missing flag work as written.
+WITH
+rates AS (
+    -- native -> USD per currency and rate date (max rate when a date repeats)
+    SELECT lower(currency) AS currency_key, "date" AS rate_date, max(CAST(rate AS double)) AS rate
+    FROM lh_aurora.currency_rates
+    WHERE "date" IS NOT NULL
+    GROUP BY lower(currency), "date"
 ),
 fx AS (
-    SELECT lower(currency) AS currency_key, date AS rate_date, MAX(toFloat64(rate)) AS rate
-    FROM {{database}}.currency_rates
-    GROUP BY lower(currency), date
+    -- one row per currency and calendar day: the latest rate on or before that day
+    -- (the ClickHouse ASOF JOIN fx.rate_date <= posted day)
+    SELECT r.currency_key, d.day AS rate_date, r.rate
+    FROM (
+        SELECT currency_key, rate_date, rate,
+               lead(rate_date) OVER (PARTITION BY currency_key ORDER BY rate_date) AS next_date
+        FROM rates
+    ) AS r
+    CROSS JOIN UNNEST(sequence(r.rate_date,
+        coalesce(date_add('day', -1, r.next_date), greatest(r.rate_date, date_add('year', 3, current_date))),
+        INTERVAL '1' DAY)) AS d (day)
 ),
 v2_lines AS (
     SELECT
-        toInt64(h.company_id)                                        AS company_id,
-        formatDateTime(toDate(b.date), '%Y-%m')                      AS posted_month,
-        toDate(b.date)                                               AS posted_date_day,
+        h.company_id                                                 AS company_id,
+        date_format(b."date", '%Y-%m')                               AS posted_month,
+        b."date"                                                     AS posted_date_day,
         coalesce(m.amazon_marketplace_id, '')                        AS marketplace_id,
         coalesce(m.name, '')                                         AS marketplace_name,
         i.amount_type                                                AS breakdown_type,
         i.description                                                AS description,
-        lowerUTF8(trimBoth(coalesce(s.name, '')))                    AS service_name,
+        lower(trim(coalesce(s.name, '')))                            AS service_name,
         upper(h.currency)                                            AS currency,
-        toFloat64(b.amount)                                          AS amount
-    FROM app.invoices_v2 h
-    INNER JOIN app.invoices_v2_items i ON i.invoice_id = h.id
-    INNER JOIN app.invoices_v2_item_breakdowns b ON b.item_id = i.id AND b.invoice_id = h.id
-    LEFT JOIN app.services s ON toInt64(s.id) = toInt64(i.service_id)
-    LEFT JOIN app.amazon_marketplaces m ON toInt64(m.id) = toInt64(h.marketplace_id)
+        CAST(b.amount AS double)                                     AS amount
+    FROM lh_aurora.invoices_v2 h
+    INNER JOIN lh_aurora.invoices_v2_items i ON i.invoice_id = h.id
+    INNER JOIN lh_aurora.invoices_v2_item_breakdowns b ON b.item_id = i.id AND b.invoice_id = h.id
+    LEFT JOIN lh_aurora.services s ON s.id = i.service_id
+    LEFT JOIN lh_aurora.amazon_marketplaces m ON m.id = h.marketplace_id
     WHERE h.source = 'amazon'
       AND h.deleted_at IS NULL
-      AND toInt64(h.company_id) = (SELECT company_id FROM params)
+      AND h.company_id = {{company_id}}
 ),
 source_rows AS (
     SELECT r.*
     FROM v2_lines r
-    CROSS JOIN params p
-    WHERE (length(p.report_months) = 0 OR has(p.report_months, r.posted_month))
-      AND (
-          length(p.marketplaces) = 0
-          OR arrayExists(m -> lower(m) = lower(r.marketplace_name), p.marketplaces)
-          OR has(p.marketplaces, r.marketplace_id)
-      )
-      AND (p.start_date IS NULL OR r.posted_date_day >= p.start_date)
-      AND (p.end_date   IS NULL OR r.posted_date_day <= p.end_date)
+    WHERE {{report_months_filter}}
+      AND {{marketplaces_filter}}
+      AND {{start_date_filter}}
+      AND {{end_date_filter}}
+),
+keyed_lines AS (
+    SELECT
+        r.*,
+        regexp_replace(r.service_name, '^(amazon mcf |non-amazon |amazon |shopify )', '') AS service_key
+    FROM source_rows r
+    WHERE r.amount <> 0
 ),
 all_lines AS (
     SELECT
@@ -65,26 +75,26 @@ all_lines AS (
                 THEN 'ChargebackRefund:' || breakdown_type
             WHEN breakdown_type IN ('Base', 'BaseTax', 'Promo')
                 THEN breakdown_type || ':' || COALESCE(description, '')
-            WHEN breakdown_type = 'FBADisposalFee' AND posted_date_day < toDate('2026-06-19')
+            WHEN breakdown_type = 'FBADisposalFee' AND posted_date_day < DATE '2026-06-19'
                 THEN 'FBADisposalFee:legacy'
             -- Tax Amazon charges on the ad invoice is an advertising cost, not sales tax
             -- (clickhouse_etl migration 0098, as in the Amazon Profitability adapter).
             WHEN breakdown_type = 'Tax' AND description = 'ProductAdsPayment'
                 THEN 'Tax:ProductAdsPayment'
             WHEN breakdown_type = 'Tax'
-                 AND (description = 'Adjustment' OR endsWith(service_name, ' adjustment'))
+                 AND (description = 'Adjustment' OR service_name LIKE '% adjustment')
                 THEN breakdown_type || ':' || COALESCE(description, '')
             ELSE breakdown_type
         END                    AS match_key,
-        multiIf(startsWith(service_name, 'non-amazon '), 'MFN',
-                startsWith(service_name, 'amazon mcf '), 'MCF', 'AFN') AS fulfillment_network,
-        replaceRegexpOne(service_name, '^(amazon mcf |non-amazon |amazon |shopify )', '') AS service_key,
-        replaceRegexpOne(service_key, ' (order|refund|other-transaction|liquidations)$', '') AS service_token,
+        CASE WHEN service_name LIKE 'non-amazon %' THEN 'MFN'
+             WHEN service_name LIKE 'amazon mcf %' THEN 'MCF'
+             ELSE 'AFN' END    AS fulfillment_network,
+        service_key,
+        regexp_replace(service_key, ' (order|refund|other-transaction|liquidations)$', '') AS service_token,
         currency,
         posted_date_day,
         amount
-    FROM source_rows
-    WHERE amount <> 0
+    FROM keyed_lines
 ),
 priced_lines AS (
     SELECT
@@ -95,32 +105,34 @@ priced_lines AS (
         COALESCE(l.currency, 'UNKNOWN') AS currency,
         l.posted_date_day,
         l.amount,
-        CASE WHEN p.consolidation_currency IS NOT NULL
+        CASE WHEN {{consolidation_currency}} IS NOT NULL
                   AND fr.rate IS NOT NULL AND fc.rate IS NOT NULL AND fc.rate <> 0
              THEN l.amount * fr.rate / fc.rate
         END AS amount_consolidated,
-        CASE WHEN p.consolidation_currency IS NOT NULL
+        CASE WHEN {{consolidation_currency}} IS NOT NULL
                   AND (fr.rate IS NULL OR fc.rate IS NULL OR fc.rate = 0)
              THEN 1 ELSE 0
         END AS fx_missing
     FROM all_lines l
-    CROSS JOIN params p
-        ASOF LEFT JOIN fx fr
+    LEFT JOIN fx fr
       ON fr.currency_key = lower(l.currency)
-         AND fr.rate_date <= l.posted_date_day
-        ASOF LEFT JOIN fx fc
-      ON fc.currency_key = lower(p.consolidation_currency)
-         AND fc.rate_date <= l.posted_date_day
+     AND fr.rate_date = l.posted_date_day
+    LEFT JOIN fx fc
+      ON fc.currency_key = lower({{consolidation_currency}})
+     AND fc.rate_date = l.posted_date_day
 ),
 transaction_class_map AS (
     SELECT match_key, sign, fulfillment, summary_class, summary_subclass, class_order, subclass_order
-    FROM {{database}}.financial_transaction_class_map
+    FROM lh_marts.amazon_profitability_class_map
 ),
 service_class_map AS (
+    -- one rule per service_key (ClickHouse: ORDER BY service_key, summary_class, summary_subclass LIMIT 1 BY service_key)
     SELECT service_key, summary_class, summary_subclass, class_order, subclass_order
-    FROM {{database}}.service_summary_class_map
-    ORDER BY service_key, summary_class, summary_subclass
-    LIMIT 1 BY service_key
+    FROM (
+        SELECT m.*, row_number() OVER (PARTITION BY service_key ORDER BY summary_class, summary_subclass) AS rn
+        FROM lh_marts.amazon_profitability_service_class_map m
+    )
+    WHERE rn = 1
 ),
 resolved AS (
     SELECT
@@ -154,8 +166,8 @@ combined AS (
         COALESCE(subclass_order, 999)                         AS subclass_order,
         currency,
         -- Time bucket over the marketplace-local posted day. {{period_expr}} is
-        -- CAST(NULL AS Nullable(Date)) when periodicity='none' (single group,
-        -- period=NULL), else toStartOf{Day,Week,Month,Quarter,Year}(posted_date_day).
+        -- CAST(NULL AS date) when periodicity='none' (single group, period=NULL),
+        -- else date_trunc('day'|'week'|'month'|'quarter'|'year', posted_date_day).
         {{period_expr}}                                       AS period,
         amount,
         amount_consolidated,
@@ -182,18 +194,11 @@ subclass_summary AS (
 final_rows AS (
     SELECT s.*
     FROM subclass_summary s
-    CROSS JOIN params p
-    WHERE (
-        length(p.summary_classes) = 0
-        OR arrayExists(c -> lower(c) = lower(s.summary_class), p.summary_classes)
-    )
-      AND (
-        length(p.summary_subclasses) = 0
-        OR arrayExists(sc -> lower(s.summary_subclass) LIKE '%' || lower(sc) || '%', p.summary_subclasses)
-    )
+    WHERE {{summary_classes_filter}}
+      AND {{summary_subclasses_filter}}
 )
 SELECT
-    f.period,
+    CAST(f.period AS varchar) AS period,
     f.class_order,
     f.subclass_order,
     f.summary_class,
@@ -202,13 +207,12 @@ SELECT
     round(f.debits, 2)  AS debits,
     round(f.credits, 2) AS credits,
     round(f.net_amount, 2) AS net_amount,
-    p.consolidation_currency,
+    {{consolidation_currency}} AS consolidation_currency,
     round(f.net_amount_consolidated, 2) AS net_amount_consolidated,
     f.fx_missing_lines,
     f.line_count
 FROM final_rows f
-CROSS JOIN params p
 -- period leads the ordering so time-series results come back chronologically;
 -- when periodicity='none' every period is NULL, so this leading key is a no-op.
-ORDER BY period ASC, {{sort_column}} {{sort_direction}}, class_order ASC, subclass_order ASC, currency ASC
+ORDER BY f.period ASC, {{sort_column}} {{sort_direction}}, f.class_order ASC, f.subclass_order ASC, f.currency ASC
 LIMIT {{limit_top_n}}
