@@ -2,14 +2,17 @@ import { z } from 'zod';
 import type { ToolRegistry } from '../../../../types';
 import {
   MARKETPLACE_COUNTRY_JOIN,
+  NO_FILTER,
   allowedCompanyIds,
   asinSchema,
   companyIdsSql,
+  daysAgoSql,
   inList,
   notAuthorized,
   query,
-  sqlStringLiteral,
+  stringArraySql,
 } from '../_common';
+import { dmCurrent, dmRollup, latestSql, tsOut } from '../_state';
 
 export const inputSchema = z
   .object({
@@ -28,33 +31,35 @@ export const inputSchema = z
 
 export function buildListTrackedAsinsSql(parsed: z.infer<typeof inputSchema>, companyIds: number[]): string {
   const ids = companyIdsSql(companyIds);
-  const tags = parsed.tags?.length
-    ? `hasAny(t.tags, [${parsed.tags.map(sqlStringLiteral).join(', ')}])`
-    : '1';
+  const tags = parsed.tags?.length ? `arrays_overlap(t.tags, ${stringArraySql(parsed.tags)})` : NO_FILTER;
+  // include_inactive reads the latest version of every key; otherwise the is_active = 1 view.
+  const source = parsed.include_inactive
+    ? latestSql('dm_tracked_asins', `company_id IN (${ids})`)
+    : dmCurrent('dm_tracked_asins');
   return `-- delivery_monitor_list_tracked_asins
 SELECT
   t.company_id AS company_id,
-  ifNull(nullIf(mk.country_code, ''), t.marketplace_id) AS marketplace,
+  coalesce(nullif(mk.country_code, ''), t.marketplace_id) AS marketplace,
   t.marketplace_id AS marketplace_id,
   t.asin AS asin,
   t.parent_asin AS parent_asin,
   t.product_family AS product_family,
   t.brand AS brand,
-  nullIf(t.priority, 0) AS priority,
+  nullif(t.priority, 0) AS priority,
   t.expected_seller AS expected_seller,
-  t.region_codes AS region_codes,
-  t.tags AS tags,
+  CAST(t.region_codes AS JSON) AS region_codes,
+  CAST(t.tags AS JSON) AS tags,
   t.notes AS notes,
   t.is_active AS is_active,
-  t.created_at AS created_at,
-  t.updated_at AS updated_at,
+  ${tsOut('t.created_at')} AS created_at,
+  ${tsOut('t.updated_at')} AS updated_at,
   t.updated_by AS updated_by,
   t.reason AS reason,
-  h.last_captured_at AS last_captured_at,
+  ${tsOut('h.last_captured_at')} AS last_captured_at,
   h.last_capture_date AS last_capture_date,
   h.overall_signal AS overall_signal,
   h.severity_score AS severity_score
-FROM analytics.dm_tracked_asins AS t FINAL
+FROM ${source} AS t
 ${MARKETPLACE_COUNTRY_JOIN}
 LEFT JOIN (
   SELECT
@@ -62,16 +67,15 @@ LEFT JOIN (
     marketplace_id,
     asin,
     max(capture_date) AS last_capture_date,
-    argMax(last_captured_at, capture_date) AS last_captured_at,
-    argMax(overall_signal, capture_date) AS overall_signal,
-    argMax(severity_score, capture_date) AS severity_score
-  FROM etl.dm_asin_daily_rollup
-  WHERE company_id IN (${ids}) AND capture_date >= today() - 14
+    max_by(last_captured_at, capture_date) AS last_captured_at,
+    max_by(overall_signal, capture_date) AS overall_signal,
+    max_by(severity_score, capture_date) AS severity_score
+  FROM ${dmRollup()}
+  WHERE company_id IN (${ids}) AND capture_date >= ${daysAgoSql(14)}
   GROUP BY company_id, marketplace_id, asin
 ) AS h
   ON h.company_id = t.company_id AND h.marketplace_id = t.marketplace_id AND h.asin = t.asin
 WHERE t.company_id IN (${ids})
-  AND (${parsed.include_inactive ? '1' : 't.is_active = 1'})
   AND (${inList('t.asin', parsed.asin)})
   AND (${inList('t.parent_asin', parsed.parent_asin)})
   AND (${inList('t.brand', parsed.brand)})
@@ -79,7 +83,7 @@ WHERE t.company_id IN (${ids})
   AND (${inList('t.priority', parsed.priority)})
   AND (${tags})
 ORDER BY t.company_id, t.priority = 0, t.priority, t.asin
-LIMIT ${parsed.limit ?? 500} OFFSET ${parsed.offset ?? 0}`;
+OFFSET ${parsed.offset ?? 0} LIMIT ${parsed.limit ?? 500}`;
 }
 
 export function registerDeliveryMonitorListTrackedAsinsTool(registry: ToolRegistry) {

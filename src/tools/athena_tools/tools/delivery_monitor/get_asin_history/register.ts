@@ -19,6 +19,7 @@ import {
 import { US_MARKETPLACE_ID, marketFor } from '../_markets';
 import { classify, signalFor } from '../_parser';
 import { thresholdsFor } from '../run_check/register';
+import { dmCurrent, latestSql, tsOut } from '../_state';
 
 const MAX_DAYS = 90;
 
@@ -49,12 +50,12 @@ export function resolveWindow(dateFrom: string | undefined, dateTo: string | und
 export function buildHistorySql(companyIds: number[], asins: string[], from: string, to: string, regions?: string[]) {
   return `-- delivery_monitor_get_asin_history
 SELECT
-  company_id, marketplace_id, asin, region_code, zip, capture_date, captured_at, tier, tier_rank, signal,
+  company_id, marketplace_id, asin, region_code, zip, capture_date, ${tsOut('captured_at')} AS captured_at, tier, tier_rank, signal,
   days_to_delivery_fastest, days_to_delivery_standard, delivery_message,
   delivery_message_raw, fastest_delivery_message_raw, delivery_price,
   buybox_seller, is_expected_seller, buybox_price, offer_count, used_offer_count,
   prev_signal, signal_changed, trend, days_in_current_signal, snapshot_task_id, check_url, parse_confidence
-FROM analytics.dm_daily_signals FINAL
+FROM ${dmCurrent('dm_daily_signals')}
 WHERE company_id IN (${companyIdsSql(companyIds)})
   AND asin IN (${asins.map(sqlStringLiteral).join(', ')})
   AND capture_date BETWEEN ${dateLiteral(from)} AND ${dateLiteral(to)}
@@ -66,8 +67,9 @@ export function buildAdhocSql(companyIds: number[], asins: string[], from: strin
   return `-- delivery_monitor_get_asin_history (ad-hoc)
 SELECT
   run_id AS check_id, task_id, requested_by_company_id AS company_id, marketplace_id, asin, zip, location_code, capture_date,
-  speed, status, posted_at, completed_at, captured_at, cost_usd, check_url, response_json
-FROM analytics.dm_snapshots_raw FINAL
+  speed, status, ${tsOut('posted_at')} AS posted_at, ${tsOut('completed_at')} AS completed_at, ${tsOut('captured_at')} AS captured_at,
+  cost_usd, check_url, response_json
+FROM ${dmCurrent('dm_snapshots_raw')}
 WHERE is_adhoc = 1
   AND requested_by_company_id IN (${companyIdsSql(companyIds)})
   AND asin IN (${asins.map(sqlStringLiteral).join(', ')})
@@ -76,18 +78,23 @@ WHERE is_adhoc = 1
 ORDER BY company_id, asin, posted_at`;
 }
 
+export function buildOffersSql(taskIds: string[], from: string, to: string): string {
+  return (
+    `SELECT task_id, offer_rank, is_main_offer, seller_name, condition, price, currency, delivery_date,\n` +
+    `  ${tsOut('fastest_date_from')} AS fastest_date_from, ${tsOut('fastest_date_to')} AS fastest_date_to,\n` +
+    `  delivery_message, delivery_message_raw, fastest_delivery_message_raw,\n` +
+    `  delivery_price, is_prime_eligible\n` +
+    `FROM ${dmCurrent('dm_offers')}\n` +
+    `WHERE capture_date BETWEEN ${dateLiteral(from)} AND ${dateLiteral(to)}\n` +
+    `  AND task_id IN (${taskIds.map(sqlStringLiteral).join(', ')})\n` +
+    `ORDER BY task_id, offer_rank`
+  );
+}
+
 async function loadOffers(taskIds: string[], from: string, to: string) {
   const byTask = new Map<string, Array<Record<string, unknown>>>();
   if (taskIds.length === 0) return byTask;
-  const offers = await query(
-    `SELECT task_id, offer_rank, is_main_offer, seller_name, condition, price, currency, delivery_date,\n` +
-      `  fastest_date_from, fastest_date_to, delivery_message, delivery_message_raw, fastest_delivery_message_raw,\n` +
-      `  delivery_price, is_prime_eligible\n` +
-      `FROM analytics.dm_offers FINAL\n` +
-      `WHERE capture_date BETWEEN ${dateLiteral(from)} AND ${dateLiteral(to)}\n` +
-      `  AND task_id IN (${taskIds.map(sqlStringLiteral).join(', ')})\n` +
-      `ORDER BY task_id, offer_rank`,
-  );
+  const offers = await query(buildOffersSql(taskIds, from, to));
   for (const o of offers) {
     const id = String(o.task_id);
     const { task_id: _ignored, ...rest } = o;
@@ -143,8 +150,10 @@ export function registerDeliveryMonitorGetAsinHistoryTool(registry: ToolRegistry
         query(buildAdhocSql(companyIds, parsed.asin, from, to, zips)),
         loadThresholdRows(companyIds),
         query(
-          `SELECT company_id, marketplace_id, asin, expected_seller FROM analytics.dm_tracked_asins FINAL\n` +
-            `WHERE company_id IN (${companyIdsSql(companyIds)}) AND asin IN (${parsed.asin.map(sqlStringLiteral).join(', ')})`,
+          // Latest version of each tracked ASIN, inactive ones included.
+          `SELECT company_id, marketplace_id, asin, expected_seller\n` +
+            `FROM ${latestSql('dm_tracked_asins', `company_id IN (${companyIdsSql(companyIds)})`)} AS t\n` +
+            `WHERE asin IN (${parsed.asin.map(sqlStringLiteral).join(', ')})`,
         ),
       ]);
       const expected = new Map(

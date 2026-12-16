@@ -59,6 +59,12 @@ const RawConfigSchema = z.object({
     .string()
     .regex(/^[a-z_][a-z0-9_]*$/)
     .default('brand_analytics_iceberg'),
+  // Glue database of the Delivery Monitor state (Iceberg, written by the delivery_monitor_* tools and the
+  // clickhouse_etl etl/delivery_monitor worker). DDL: athena_ddl/delivery_monitor_state/.
+  ATHENA_DELIVERY_MONITOR_DATABASE: z
+    .string()
+    .regex(/^[a-z_][a-z0-9_]*$/)
+    .default('delivery_monitor_iceberg'),
 
   // Financial accounting tables (Athena / Iceberg)
   ATHENA_FINANCIAL_ACCOUNTING_DATABASE: z.string().default('financial_accounting'),
@@ -82,13 +88,6 @@ const RawConfigSchema = z.object({
   LAKEHOUSE_DUCKDB_THREADS: z.coerce.number().int().min(1).max(4).default(1),
   LAKEHOUSE_DUCKDB_MEMORY_LIMIT: z.string().regex(/^\d+(?:MB|GB)$/i).default('512MB'),
   DUCKDB_EXTENSION_DIRECTORY: z.string().optional(),
-
-  // ClickHouse (optional; required only for ClickHouse-backed tools).
-  // Credentials live in AWS Secrets Manager (clickhouse/cloud) and are injected as env vars.
-  CLICKHOUSE_URL: z.string().optional(), // e.g. https://<id>.us-east-1.aws.clickhouse.cloud:8443
-  CLICKHOUSE_USER: z.string().default('bi_service'),
-  CLICKHOUSE_PASSWORD: z.string().optional(),
-  CLICKHOUSE_DATABASE: z.string().default('staging'),
 
   // Product thumbnails (catalog_get_product_thumbnails). Without a bucket the tool
   // still works, caching thumbnails in process memory only.
@@ -155,6 +154,7 @@ function buildConfig() {
       lakehouseWorkgroup: parsed.ATHENA_LAKEHOUSE_WORKGROUP ?? parsed.ATHENA_WORKGROUP,
       lakehouseDatabase: parsed.ATHENA_LAKEHOUSE_DATABASE,
       brandAnalyticsStateDatabase: parsed.ATHENA_BRAND_ANALYTICS_STATE_DATABASE,
+      deliveryMonitorDatabase: parsed.ATHENA_DELIVERY_MONITOR_DATABASE,
       tables: {
         inventoryPlanningSnapshot: parsed.ATHENA_TABLE_INVENTORY_PLANNING_SNAPSHOT,
         financialAccountingDatabase: parsed.ATHENA_FINANCIAL_ACCOUNTING_DATABASE,
@@ -176,12 +176,6 @@ function buildConfig() {
       duckdbThreads: parsed.LAKEHOUSE_DUCKDB_THREADS,
       duckdbMemoryLimit: parsed.LAKEHOUSE_DUCKDB_MEMORY_LIMIT,
       duckdbExtensionDirectory: parsed.DUCKDB_EXTENSION_DIRECTORY,
-    },
-    clickhouse: {
-      url: parsed.CLICKHOUSE_URL,
-      user: parsed.CLICKHOUSE_USER,
-      password: parsed.CLICKHOUSE_PASSWORD,
-      database: parsed.CLICKHOUSE_DATABASE,
     },
     thumbnails: {
       bucket: parsed.THUMBNAIL_BUCKET,

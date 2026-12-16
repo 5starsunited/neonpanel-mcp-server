@@ -136,7 +136,7 @@ test('list_signals answers the four spec questions with the right filters', () =
   assert.match(q3, /x\.days_in_current_signal >= 3/);
 
   const q4 = sql({ view: 'region', tier: ['NO_BUYBOX'], date_from: '2026-11-25', date_to: '2026-12-01' });
-  assert.match(q4, /sig_src\.capture_date >= toDate\('2026-11-25'\)/);
+  assert.match(q4, /sig_src\.capture_date >= DATE '2026-11-25'/);
   assert.doesNotMatch(q4, /latest_date AS/);
 
   // Tenant scope is applied to every source.
@@ -145,8 +145,8 @@ test('list_signals answers the four spec questions with the right filters', () =
     assert.doesNotMatch(q, /company_id IN \(5, /);
   }
   assert.throws(() => listSignalsInput.parse({ company_ids: [5], date: '2026-12-01', date_from: '2026-11-01' }));
-  // String filters are escaped.
-  assert.match(sql({ brand: ["O'Brien"] }), /O\\'Brien/);
+  // String filters are escaped (Trino: quotes doubled).
+  assert.match(sql({ brand: ["O'Brien"] }), /'O''Brien'/);
 });
 
 test('digest buckets, caps and data-completeness', () => {
@@ -320,7 +320,10 @@ test('write_regions builds non-US regions and keeps US ZIPs strict', async () =>
 test('list_signals and digest work per marketplace', async () => {
   const sql = buildListSignalsSql(listSignalsInput.parse({ company_ids: [5], marketplace: ['UK', 'de'] }), [5]).filtered;
   assert.match(sql, /marketplace_id IN \('A1F83G8C2ARO7P', 'A1PA6795UKMFR9'\)/);
-  assert.match(sql, /\(roll_src\.company_id, roll_src\.marketplace_id, roll_src\.capture_date\) IN \(SELECT company_id, marketplace_id, d FROM latest_date\)/);
+  assert.match(
+    sql,
+    /EXISTS \(SELECT 1 FROM latest_date AS ld WHERE ld\.company_id = roll_src\.company_id AND ld\.marketplace_id = roll_src\.marketplace_id AND ld\.d = roll_src\.capture_date\)/,
+  );
   assert.match(sql, /PARTITION BY company_id, marketplace_id/);
   // Regression (2026-12-02, Code 207 "JOIN ... ambiguous identifier 'asin'"): the joined
   // sides of both views expose prefixed key columns, never a second bare `asin`.

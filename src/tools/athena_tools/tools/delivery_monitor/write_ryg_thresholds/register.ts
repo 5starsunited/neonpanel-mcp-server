@@ -10,8 +10,6 @@ import {
   nowVersion,
 } from '../_common';
 
-const COLUMNS = ['company_id', 'threshold_key', 'signal', 'value', 'is_active', 'updated_at', 'updated_by', 'reason', 'version'];
-
 const writeItemSchema = z.union([
   z
     .object({
@@ -118,7 +116,7 @@ export function registerDeliveryMonitorWriteRygThresholdsTool(registry: ToolRegi
         },
       };
       if (dryRun) return { ...result, message: `Dry run: ${out.length} row(s) validated. Set dry_run=false to persist.` };
-      await insert('analytics.dm_thresholds', COLUMNS, out);
+      await insert('dm_thresholds', out);
       return { ...result, written: out.length, message: 'Saved. Signals use the new rules from the next build.' };
     },
   });

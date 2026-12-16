@@ -10,6 +10,7 @@ import {
   allowedCompanyIds,
   asinSchema,
   companyIdsSql,
+  daysAgoSql,
   effectiveThresholds,
   insert,
   loadRegionRows,
@@ -24,20 +25,23 @@ import {
 } from '../_common';
 import { US_MARKETPLACE_ID, marketFor } from '../_markets';
 import { DEFAULT_CUTOFFS, classify, extractOffers, signalFor, type Cutoffs } from '../_parser';
+import { dmColumns, dmCurrent, tsOut } from '../_state';
 
 const MAX_ASINS = 50;
 /** Live is one synchronous request per ASIN x region; keep a call well inside the MCP timeout. */
 export const MAX_LIVE_TASKS = 10;
-const SNAPSHOT_COLUMNS = [
-  'task_id', 'run_id', 'is_adhoc', 'requested_by_company_id', 'marketplace_id', 'asin', 'location_code', 'zip', 'capture_date',
-  'attempt', 'status', 'status_code', 'status_message', 'posted_at', 'completed_at', 'captured_at', 'cost_usd',
-  'speed', 'check_url', 'response_json', 'version',
-];
-const OFFER_COLUMNS = [
-  'task_id', 'marketplace_id', 'asin', 'location_code', 'capture_date', 'offer_rank', 'is_main_offer', 'seller_name', 'condition',
-  'price', 'currency', 'delivery_date', 'fastest_date_from', 'fastest_date_to', 'delivery_message',
-  'delivery_message_raw', 'fastest_delivery_message_raw', 'delivery_price', 'is_prime_eligible', 'inserted_at',
-];
+const SNAPSHOT_COLUMNS = dmColumns('dm_snapshots_raw');
+const SNAPSHOT_TIMESTAMPS = new Set(['posted_at', 'completed_at', 'captured_at', 'version']);
+
+/** The snapshots of one ad-hoc check (latest version of each), for collection. */
+export function buildCheckSnapshotsSql(checkId: string, companyId: number): string {
+  const columns = SNAPSHOT_COLUMNS.map((c) => (SNAPSHOT_TIMESTAMPS.has(c) ? `${tsOut(c)} AS ${c}` : c));
+  return (
+    `SELECT ${columns.join(', ')}\nFROM ${dmCurrent('dm_snapshots_raw')}\n` +
+    `WHERE run_id = ${sqlStringLiteral(checkId)} AND is_adhoc = 1 AND requested_by_company_id = ${companyIdsSql([companyId])}\n` +
+    `  AND capture_date >= ${daysAgoSql(7)}`
+  );
+}
 
 /** dm_offers rows for one completed snapshot, so ad-hoc checks keep per-seller detail like scheduled ones. */
 export function offerRowsFor(snapshot: Record<string, unknown>, result: unknown, insertedAt: string) {
@@ -110,8 +114,8 @@ async function marketplacesFor(companyId: number, asins: string[], explicit?: st
     return out;
   }
   const rows = await query(
-    `SELECT asin, marketplace_id FROM analytics.dm_tracked_asins FINAL\n` +
-      `WHERE company_id = ${companyIdsSql([companyId])} AND is_active = 1 AND asin IN (${asins.map(sqlStringLiteral).join(', ')})`,
+    `SELECT asin, marketplace_id FROM ${dmCurrent('dm_tracked_asins')}\n` +
+      `WHERE company_id = ${companyIdsSql([companyId])} AND asin IN (${asins.map(sqlStringLiteral).join(', ')})`,
   );
   for (const r of rows) out.set(String(r.asin), [...(out.get(String(r.asin)) ?? []), String(r.marketplace_id || US_MARKETPLACE_ID)]);
   return out;
@@ -255,7 +259,7 @@ export function registerDeliveryMonitorRunCheckTool(registry: ToolRegistry) {
             version,
           });
         });
-        await insert('analytics.dm_snapshots_raw', SNAPSHOT_COLUMNS, rows);
+        await insert('dm_snapshots_raw', rows);
         const collected = await collect(checkId, companyId, regions, rows);
         return {
           ...summary,
@@ -297,7 +301,7 @@ export function registerDeliveryMonitorRunCheckTool(registry: ToolRegistry) {
           });
         }
       }
-      await insert('analytics.dm_snapshots_raw', SNAPSHOT_COLUMNS, rows);
+      await insert('dm_snapshots_raw', rows);
       return {
         ...summary,
         check_id: checkId,
@@ -321,16 +325,12 @@ async function collect(
   // Live checks pass the rows they just wrote, so the result does not wait on a read-back.
   const snapshots =
     justWritten ??
-    (await query(
-      `SELECT * FROM analytics.dm_snapshots_raw FINAL\n` +
-        `WHERE run_id = ${sqlStringLiteral(checkId)} AND is_adhoc = 1 AND requested_by_company_id = ${companyIdsSql([companyId])}\n` +
-        `  AND capture_date >= today() - 7`,
-    ));
+    (await query(buildCheckSnapshotsSql(checkId, companyId)));
   if (snapshots.length === 0) return { check_id: checkId, error: 'Unknown check_id for this company (checks are kept 7 days for collection).' };
 
   const thresholds = thresholdsFor(await loadThresholdRows([companyId]), companyId);
   const sellers = await query(
-    `SELECT marketplace_id, asin, expected_seller FROM analytics.dm_tracked_asins FINAL WHERE company_id = ${companyIdsSql([companyId])} AND is_active = 1`,
+    `SELECT marketplace_id, asin, expected_seller FROM ${dmCurrent('dm_tracked_asins')} WHERE company_id = ${companyIdsSql([companyId])}`,
   );
   const expectedSeller = new Map(sellers.map((s) => [`${s.marketplace_id || US_MARKETPLACE_ID}|${s.asin}`, String(s.expected_seller ?? '')]));
   const regionByZip = new Map(regions.map((r) => [`${r.marketplace_id}|${r.zip}`, r]));
@@ -400,8 +400,8 @@ async function collect(
       check_url: c.check_url,
     });
   }
-  await insert('analytics.dm_snapshots_raw', SNAPSHOT_COLUMNS, updates);
-  await insert('analytics.dm_offers', OFFER_COLUMNS, offers);
+  // Different tables, so the two commits cannot conflict with each other.
+  await Promise.all([insert('dm_snapshots_raw', updates), insert('dm_offers', offers)]);
   const pending = items.filter((i) => i.status === 'pending').length;
   return {
     check_id: checkId,

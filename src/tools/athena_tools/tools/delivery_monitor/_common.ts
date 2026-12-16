@@ -1,21 +1,28 @@
 /**
  * Shared helpers for the delivery_monitor_* tools.
  *
- * Data contract: clickhouse_etl migrations 0109_delivery_monitor to 0112_delivery_monitor_marketplaces, and the
- * etl/delivery_monitor worker. Every region belongs to one Amazon marketplace (_markets.ts) and captures only
- * the ASINs a company tracks in that marketplace. State tables are SharedReplacingMergeTree(version):
- * writes append a newer version, reads use FINAL. System defaults live under
+ * Data contract: the Iceberg tables in athena_ddl/delivery_monitor_state/ (Glue database
+ * delivery_monitor_iceberg, see _state.ts), shared with the etl/delivery_monitor worker of the
+ * clickhouse_etl repo. Every region belongs to one Amazon marketplace (_markets.ts) and captures only
+ * the ASINs a company tracks in that marketplace. Tables are append-only and versioned: writes append
+ * a newer version, reads take the latest version per business key. System defaults live under
  * company_id = 0 (regions, thresholds, settings) and company rows override them.
  */
 import { z } from 'zod';
-import { insertClickHouseJsonEachRow, runClickHouseQuery } from '../../../../clients/clickhouse';
 import { neonPanelRequest } from '../../../../clients/neonpanel-api';
-import { logger } from '../../../../logging/logger';
 import type { ToolExecutionContext } from '../../../types';
-import { nowVersion, sqlStringLiteral } from '../brand_analytics/_clickhouse';
 import { US_MARKETPLACE_ID, marketFor, resolveMarket, supportedMarketsText } from './_markets';
+import { dmCurrent, dmLiteral, insertRows, selectRows, type DmTable } from './_state';
 
-export { nowVersion, sqlStringLiteral };
+/** Request-scoped version stamp (ISO-8601 UTC): every row one tool call writes carries the same version. */
+export function nowVersion(): string {
+  return new Date().toISOString();
+}
+
+/** Athena (Trino) string literal: quotes doubled; a backslash is not an escape character in Trino. */
+export function sqlStringLiteral(value: string): string {
+  return dmLiteral(value, 'varchar');
+}
 
 /**
  * DataForSEO Amazon sellers price per task (pricing page, 2026-12). The charge actually
@@ -128,31 +135,41 @@ export function companyIdsSql(ids: readonly number[]): string {
   return safe.join(', ');
 }
 
-/** `column IN ('a','b')`, or `1` when there is nothing to filter on. */
+/** The no-op filter inList and friends return; callers drop it when assembling a WHERE. */
+export const NO_FILTER = 'TRUE';
+
+/** `column IN ('a','b')`, or NO_FILTER when there is nothing to filter on. */
 export function inList(column: string, values: readonly (string | number)[] | undefined): string {
-  if (!values || values.length === 0) return '1';
+  if (!values || values.length === 0) return NO_FILTER;
   const rendered = values.map((v) => (typeof v === 'number' ? String(v) : sqlStringLiteral(v)));
   return `${column} IN (${rendered.join(', ')})`;
 }
 
 export function dateLiteral(value: string): string {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('Dates must use YYYY-MM-DD.');
-  return `toDate(${sqlStringLiteral(value)})`;
+  return `DATE '${value}'`;
+}
+
+/** `ARRAY[...]` of string literals, for arrays_overlap / contains. */
+export function stringArraySql(values: readonly string[]): string {
+  return `ARRAY[${values.map(sqlStringLiteral).join(', ')}]`;
+}
+
+/** Today's date in the Athena session time zone, UTC (as before the move to Athena). */
+export const TODAY_SQL = 'current_date';
+
+/** `current_date - INTERVAL 'n' DAY`. */
+export function daysAgoSql(days: number): string {
+  if (!Number.isSafeInteger(days) || days < 0) throw new Error('daysAgoSql needs a non-negative integer.');
+  return `${TODAY_SQL} - INTERVAL '${days}' DAY`;
 }
 
 export async function query(sql: string): Promise<Array<Record<string, unknown>>> {
-  const result = await runClickHouseQuery({ query: sql });
-  logger.info(
-    { deliveryMonitor: { rows: result.rows.length, elapsedSec: result.stats?.elapsedSec } },
-    'Delivery monitor ClickHouse query completed',
-  );
-  return result.rows ?? [];
+  return selectRows(sql);
 }
 
-export async function insert(table: string, columns: string[], rows: Array<Record<string, unknown>>): Promise<void> {
-  if (rows.length === 0) return;
-  await insertClickHouseJsonEachRow({ table, columns, rows });
-  logger.info({ deliveryMonitor: { table, insertedRows: rows.length } }, 'Delivery monitor state insert completed');
+export async function insert(table: DmTable, rows: Array<Record<string, unknown>>): Promise<void> {
+  await insertRows(table, rows);
 }
 
 export function num(value: unknown): number | null {
@@ -190,7 +207,7 @@ export async function loadRegionRows(companyIds: readonly number[]): Promise<Reg
   const rows = await query(
     `SELECT company_id, region_code, marketplace_id, zip, location_code, location_coordinate, language_code,\n` +
       `  timezone, capture_time, is_active, speed\n` +
-      `FROM analytics.dm_regions FINAL\nWHERE company_id IN (0, ${companyIdsSql(companyIds)})`,
+      `FROM ${dmCurrent('dm_regions')}\nWHERE company_id IN (0, ${companyIdsSql(companyIds)})`,
   );
   return rows.map((r) => ({
     company_id: Number(r.company_id),
@@ -284,8 +301,8 @@ export type ThresholdRow = { company_id: number; threshold_key: string; signal: 
 
 export async function loadThresholdRows(companyIds: readonly number[]): Promise<ThresholdRow[]> {
   const rows = await query(
-    `SELECT company_id, threshold_key, signal, value\nFROM analytics.dm_thresholds FINAL\n` +
-      `WHERE is_active = 1 AND company_id IN (0, ${companyIdsSql(companyIds)})`,
+    `SELECT company_id, threshold_key, signal, value\nFROM ${dmCurrent('dm_thresholds')}\n` +
+      `WHERE company_id IN (0, ${companyIdsSql(companyIds)})`,
   );
   return rows.map((r) => ({
     company_id: Number(r.company_id),
@@ -309,8 +326,8 @@ export type CompanySettings = { max_tracked_asins: number };
 
 export async function loadSettings(companyId: number): Promise<CompanySettings> {
   const rows = await query(
-    `SELECT company_id, max_tracked_asins\nFROM analytics.dm_company_settings FINAL\n` +
-      `WHERE is_active = 1 AND company_id IN (0, ${companyIdsSql([companyId])})\nORDER BY company_id`,
+    `SELECT company_id, max_tracked_asins\nFROM ${dmCurrent('dm_company_settings')}\n` +
+      `WHERE company_id IN (0, ${companyIdsSql([companyId])})\nORDER BY company_id`,
   );
   let max = DEFAULT_MAX_TRACKED_ASINS;
   for (const r of rows) {
@@ -338,25 +355,30 @@ export function projectedMonthlyCostByMarket(
 }
 
 /** Month-to-date spend: scheduled share in dm_daily_signals plus ad-hoc checks. */
-export async function monthToDateSpend(companyIds: readonly number[]): Promise<Map<number, number>> {
+export function buildMonthToDateSpendSql(companyIds: readonly number[]): string {
   const ids = companyIdsSql(companyIds);
-  const rows = await query(
+  const monthStart = `date_trunc('month', ${TODAY_SQL})`;
+  return (
     `SELECT company_id, sum(cost) AS spend FROM (\n` +
-      `  SELECT company_id, cost_usd AS cost FROM analytics.dm_daily_signals FINAL\n` +
-      `  WHERE company_id IN (${ids}) AND capture_date >= toStartOfMonth(today())\n` +
-      `  UNION ALL\n` +
-      `  SELECT requested_by_company_id AS company_id, cost_usd AS cost FROM analytics.dm_snapshots_raw FINAL\n` +
-      `  WHERE is_adhoc = 1 AND requested_by_company_id IN (${ids}) AND capture_date >= toStartOfMonth(today())\n` +
-      `) GROUP BY company_id`,
+    `  SELECT company_id, cost_usd AS cost FROM ${dmCurrent('dm_daily_signals')}\n` +
+    `  WHERE company_id IN (${ids}) AND capture_date >= ${monthStart}\n` +
+    `  UNION ALL\n` +
+    `  SELECT requested_by_company_id AS company_id, cost_usd AS cost FROM ${dmCurrent('dm_snapshots_raw')}\n` +
+    `  WHERE is_adhoc = 1 AND requested_by_company_id IN (${ids}) AND capture_date >= ${monthStart}\n` +
+    `) AS spend_rows\nGROUP BY company_id`
   );
+}
+
+export async function monthToDateSpend(companyIds: readonly number[]): Promise<Map<number, number>> {
+  const rows = await query(buildMonthToDateSpendSql(companyIds));
   return new Map(rows.map((r) => [Number(r.company_id), Number(r.spend ?? 0)]));
 }
 
 /** Marketplace ids each company tracks active ASINs in. */
 export async function trackedMarketplaces(companyIds: readonly number[]): Promise<Map<number, Set<string>>> {
   const rows = await query(
-    `SELECT DISTINCT company_id, marketplace_id FROM analytics.dm_tracked_asins FINAL\n` +
-      `WHERE company_id IN (${companyIdsSql(companyIds)}) AND is_active = 1`,
+    `SELECT DISTINCT company_id, marketplace_id FROM ${dmCurrent('dm_tracked_asins')}\n` +
+      `WHERE company_id IN (${companyIdsSql(companyIds)})`,
   );
   const out = new Map<number, Set<string>>(companyIds.map((id) => [id, new Set<string>()]));
   for (const r of rows) out.get(Number(r.company_id))?.add(String(r.marketplace_id || US_MARKETPLACE_ID));
@@ -371,13 +393,31 @@ export function regionsInUse(rows: readonly RegionRow[], companyId: number, mark
 /** Active tracked ASINs per marketplace id. */
 export async function activeTrackedCounts(companyId: number): Promise<Map<string, number>> {
   const rows = await query(
-    `SELECT marketplace_id, count() AS n FROM analytics.dm_tracked_asins FINAL\n` +
-      `WHERE company_id = ${companyIdsSql([companyId])} AND is_active = 1 GROUP BY marketplace_id`,
+    `SELECT marketplace_id, count(*) AS n FROM ${dmCurrent('dm_tracked_asins')}\n` +
+      `WHERE company_id = ${companyIdsSql([companyId])} GROUP BY marketplace_id`,
   );
   return new Map(rows.map((r) => [String(r.marketplace_id || US_MARKETPLACE_ID), Number(r.n ?? 0)]));
 }
 
-/** Marketplace country codes resolve through etl.ba_marketplaces (shared with Brand Analytics). */
+/** Marketplace country codes resolve through lh_marts.ba_marketplaces (shared with Brand Analytics). */
 export const MARKETPLACE_COUNTRY_JOIN =
-  `LEFT JOIN (SELECT marketplace_id, any(country_code) AS country_code FROM etl.ba_marketplaces GROUP BY marketplace_id) AS mk\n` +
+  `LEFT JOIN (SELECT marketplace_id, arbitrary(country_code) AS country_code FROM lh_marts.ba_marketplaces GROUP BY marketplace_id) AS mk\n` +
   `  ON mk.marketplace_id = t.marketplace_id`;
+
+/**
+ * One title per (company, marketplace, asin) from lh_marts.ba_asin_attributes (shared with Brand
+ * Analytics), as a LEFT JOIN aliased `alias` with columns <alias>_company_id, <alias>_marketplace_id,
+ * <alias>_asin and title. company_id NULL rows count as company 0.
+ */
+export function titleJoinSql(ids: string, base: string, alias = 'ti'): string {
+  return (
+    `LEFT JOIN (\n` +
+    `  SELECT coalesce(a.company_id, 0) AS ${alias}_company_id, a.marketplace_id AS ${alias}_marketplace_id, a.asin AS ${alias}_asin,\n` +
+    `    arbitrary(a.title) AS title\n` +
+    `  FROM lh_marts.ba_asin_attributes AS a\n` +
+    `  WHERE coalesce(a.company_id, 0) IN (${ids})\n` +
+    `  GROUP BY coalesce(a.company_id, 0), a.marketplace_id, a.asin\n` +
+    `) AS ${alias} ON ${alias}.${alias}_company_id = ${base}.company_id AND ${alias}.${alias}_marketplace_id = ${base}.marketplace_id` +
+    ` AND ${alias}.${alias}_asin = ${base}.asin`
+  );
+}

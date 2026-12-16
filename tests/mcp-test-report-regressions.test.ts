@@ -4,22 +4,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { summarizeClickHouseError } from '../src/clients/clickhouse';
 
 const toolsRoot = path.join(process.cwd(), 'src/tools/athena_tools/tools');
 const read = (rel: string) => fs.readFileSync(path.join(toolsRoot, rel), 'utf8');
-
-test('ClickHouse errors keep the exception text, minus the version suffix', () => {
-  const body =
-    'Code: 241. DB::Exception: Memory limit (total) exceeded: would use 14.00 GiB. (MEMORY_LIMIT_EXCEEDED) (version 24.8.1.1)\n' +
-    '0. stack frame\n';
-  assert.equal(
-    summarizeClickHouseError(body),
-    'Code: 241. DB::Exception: Memory limit (total) exceeded: would use 14.00 GiB. (MEMORY_LIMIT_EXCEEDED)',
-  );
-  assert.equal(summarizeClickHouseError(''), '');
-  assert.ok(summarizeClickHouseError('x'.repeat(5000)).length <= 601);
-});
 
 test('SQP detail query bounds its scan before the raw_payload extraction', () => {
   const sql = read('brand_analytics/analyze_search_query_performance/query.sql');
