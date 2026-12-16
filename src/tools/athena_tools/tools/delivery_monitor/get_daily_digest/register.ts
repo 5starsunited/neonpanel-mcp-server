@@ -4,6 +4,7 @@ import {
   allowedCompanyIds,
   companyIdsSql,
   dateLiteral,
+  daysAgoSql,
   inList,
   isoDateSchema,
   loadRegionRows,
@@ -11,8 +12,10 @@ import {
   notAuthorized,
   query,
   regionsInUse,
+  titleJoinSql,
   trackedMarketplaces,
 } from '../_common';
+import { dmCurrent, dmRollup, dmTable } from '../_state';
 import { marketFor } from '../_markets';
 
 const LIST_CAP = 50;
@@ -41,33 +44,36 @@ export function buildDigestSql(companyIds: number[], asOf?: string, since?: stri
   const ids = companyIdsSql(companyIds);
   const mk = inList('marketplace_id', marketplaceIds);
   const asOfSql = asOf
-    ? `SELECT company_id, marketplace_id, ${dateLiteral(asOf)} AS d FROM analytics.dm_daily_signals WHERE company_id IN (${ids}) AND ${mk} GROUP BY company_id, marketplace_id`
-    : `SELECT company_id, marketplace_id, max(capture_date) AS d FROM analytics.dm_daily_signals WHERE company_id IN (${ids}) AND ${mk} AND capture_date >= today() - 14 GROUP BY company_id, marketplace_id`;
+    ? `SELECT company_id, marketplace_id, ${dateLiteral(asOf)} AS d FROM ${dmTable('dm_daily_signals')} WHERE company_id IN (${ids}) AND ${mk} GROUP BY company_id, marketplace_id`
+    : `SELECT company_id, marketplace_id, max(capture_date) AS d FROM ${dmTable('dm_daily_signals')} WHERE company_id IN (${ids}) AND ${mk} AND capture_date >= ${daysAgoSql(14)} GROUP BY company_id, marketplace_id`;
   const thenCond = since ? `capture_date <= ${dateLiteral(since)}` : 'capture_date < as_of_d';
+  const now = 'capture_date = as_of_d';
+  // A region with no capture in a window yields '' / 0 rather than NULL (the earlier contract), so e.g.
+  // a first-ever red still compares signal_then ('') != 'red'.
   return `-- delivery_monitor_get_daily_digest
 WITH
 as_of AS (${asOfSql}),
 hist AS (
   SELECT s.*, a.d AS as_of_d
-  FROM analytics.dm_daily_signals AS s FINAL
+  FROM ${dmCurrent('dm_daily_signals')} AS s
   INNER JOIN as_of AS a ON a.company_id = s.company_id AND a.marketplace_id = s.marketplace_id
-  WHERE s.company_id IN (${ids}) AND s.capture_date <= a.d AND s.capture_date >= a.d - 30
+  WHERE s.company_id IN (${ids}) AND s.capture_date <= a.d AND s.capture_date >= a.d - INTERVAL '30' DAY
 ),
 state AS (
   SELECT
     company_id, marketplace_id, asin, region_code,
-    any(as_of_d) AS as_of_date,
-    argMaxIf(signal, capture_date, capture_date = as_of_d) AS signal_now,
-    argMaxIf(tier, capture_date, capture_date = as_of_d) AS tier_now,
-    argMaxIf(delivery_message, capture_date, capture_date = as_of_d) AS message_now,
-    argMaxIf(days_in_current_signal, capture_date, capture_date = as_of_d) AS days_in_signal,
-    argMaxIf(check_url, capture_date, capture_date = as_of_d) AS check_url,
-    countIf(capture_date = as_of_d) > 0 AS captured_now,
-    maxIf(capture_date, ${thenCond}) AS then_date,
-    argMaxIf(signal, capture_date, ${thenCond}) AS signal_then,
-    argMaxIf(tier, capture_date, ${thenCond}) AS tier_then,
-    any(brand) AS brand,
-    any(priority) AS priority
+    arbitrary(as_of_d) AS as_of_date,
+    coalesce(max_by(signal, capture_date) FILTER (WHERE ${now}), '') AS signal_now,
+    coalesce(max_by(tier, capture_date) FILTER (WHERE ${now}), '') AS tier_now,
+    coalesce(max_by(delivery_message, capture_date) FILTER (WHERE ${now}), '') AS message_now,
+    coalesce(max_by(days_in_current_signal, capture_date) FILTER (WHERE ${now}), 0) AS days_in_signal,
+    coalesce(max_by(check_url, capture_date) FILTER (WHERE ${now}), '') AS check_url,
+    count_if(${now}) > 0 AS captured_now,
+    max(capture_date) FILTER (WHERE ${thenCond}) AS then_date,
+    coalesce(max_by(signal, capture_date) FILTER (WHERE ${thenCond}), '') AS signal_then,
+    coalesce(max_by(tier, capture_date) FILTER (WHERE ${thenCond}), '') AS tier_then,
+    arbitrary(brand) AS brand,
+    arbitrary(priority) AS priority
   FROM hist
   GROUP BY company_id, marketplace_id, asin, region_code
 )
@@ -91,22 +97,22 @@ SELECT
   r.severity_score AS severity_score,
   r.pattern AS pattern,
   ti.title AS title,
-  multiIf(
-    NOT captured_now, 'not_captured',
-    signal_now = 'red' AND signal_then != 'red', 'new_red',
-    signal_then = 'red' AND signal_now IN ('yellow', 'green'), 'recovered',
-    signal_now = 'red' AND days_in_signal >= 3, 'persistent_red',
-    signal_now = 'red', 'red',
-    'other') AS digest_bucket
+  CASE
+    WHEN NOT st.captured_now THEN 'not_captured'
+    WHEN st.signal_now = 'red' AND st.signal_then != 'red' THEN 'new_red'
+    WHEN st.signal_then = 'red' AND st.signal_now IN ('yellow', 'green') THEN 'recovered'
+    WHEN st.signal_now = 'red' AND st.days_in_signal >= 3 THEN 'persistent_red'
+    WHEN st.signal_now = 'red' THEN 'red'
+    ELSE 'other'
+  END AS digest_bucket
 FROM state AS st
-LEFT JOIN etl.dm_asin_daily_rollup AS r
-  ON r.company_id = st.company_id AND r.marketplace_id = st.marketplace_id AND r.asin = st.asin AND r.capture_date = st.as_of_date
 LEFT JOIN (
-  SELECT ifNull(company_id, 0) AS company_id, marketplace_id, asin, any(title) AS title
-  FROM etl.ba_asin_attributes
-  WHERE has([${ids}], ifNull(company_id, 0))
-  GROUP BY company_id, marketplace_id, asin
-) AS ti ON ti.company_id = st.company_id AND ti.marketplace_id = st.marketplace_id AND ti.asin = st.asin`;
+  SELECT company_id, marketplace_id, asin, capture_date, severity_score, pattern
+  FROM ${dmRollup()}
+  WHERE company_id IN (${ids})
+) AS r
+  ON r.company_id = st.company_id AND r.marketplace_id = st.marketplace_id AND r.asin = st.asin AND r.capture_date = st.as_of_date
+${titleJoinSql(ids, 'st')}`;
 }
 
 type Row = Record<string, unknown>;

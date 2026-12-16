@@ -219,7 +219,7 @@ export function registerDeliveryMonitorWriteRegionsTool(registry: ToolRegistry) 
         projected_monthly_cost_change_usd: Math.round((costAfter - projectedMonthlyCostByMarket(tracked, activeBefore)) * 100) / 100,
       };
       if (dryRun) return { ...result, message: `Dry run: ${rowsToWrite.length} region row(s) validated. Set dry_run=false to persist.` };
-      await insert('analytics.dm_regions', REGION_COLUMNS, rowsToWrite);
+      await insert('dm_regions', rowsToWrite);
       return { ...result, written: rowsToWrite.length };
     },
   });

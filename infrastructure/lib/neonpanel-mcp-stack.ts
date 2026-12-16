@@ -37,16 +37,8 @@ export class NeonpanelMcpStack extends cdk.Stack {
       'arn:aws:acm:us-east-1:303498144074:certificate/a38e88c3-526f-44c2-a76c-a5cef1222a64'
     );
 
-    // ClickHouse Cloud bi_service credentials (created out-of-band; see clickhouse_etl repo docs).
-    // Reached via PrivateLink endpoint vpce-04cd1afac96d1f27d in this VPC — the private DNS
-    // hostname in CLICKHOUSE_URL only resolves inside the VPC.
-    const clickhouseSecret = secretsmanager.Secret.fromSecretNameV2(
-      this,
-      'ClickhouseSecret',
-      'neonpanel-mcp/clickhouse',
-    );
     // DataForSEO credentials for delivery_monitor_run_check (keys `login`, `password`).
-    // Same secret the clickhouse_etl delivery monitor worker uses.
+    // Same secret the etl/delivery_monitor worker uses.
     const dataforseoSecret = secretsmanager.Secret.fromSecretNameV2(
       this,
       'DataForSeoSecret',
@@ -80,9 +72,9 @@ export class NeonpanelMcpStack extends cdk.Stack {
           NODE_ENV: 'production',
           PORT: '3030',
           AWS_REGION: 'us-east-1',
-          // libuv threadpool handles DNS getaddrinfo + crypto; default 4 lets a
-          // busy Athena tool starve the ClickHouse connection's DNS lookup under
-          // concurrency. 16 gives headroom for concurrent tool calls.
+          // libuv threadpool handles DNS getaddrinfo + crypto; the default 4 lets
+          // busy tools starve each other's lookups under concurrency. 16 gives
+          // headroom for concurrent tool calls.
           UV_THREADPOOL_SIZE: '16',
           NEONPANEL_API_BASE: 'https://my.neonpanel.com',
           NEONPANEL_OPENAPI_URL: 'https://my.neonpanel.com/api/v1/openapi',
@@ -101,16 +93,10 @@ export class NeonpanelMcpStack extends cdk.Stack {
           // ATHENA_OUTPUT_LOCATION: 's3://your-athena-results-prefix/',
           // Optional: cross-account access (e.g. assume role in aap-prod-administrator account)
           ATHENA_ASSUME_ROLE_ARN: 'arn:aws:iam::451729026804:role/NeonpanelMcpAthenaReadRole',
-          // ClickHouse-backed financial analytics. URL is the PrivateLink private DNS
-          // name and resolves only inside this VPC.
-          CLICKHOUSE_URL: 'https://ixux5u39tf.us-east-1.vpce.aws.clickhouse.cloud:8443',
-          CLICKHOUSE_USER: 'bi_service',
-          CLICKHOUSE_DATABASE: 'staging',
           THUMBNAIL_BUCKET: thumbnailBucket.bucketName,
-          BUILD_VERSION: 'v3.2.0' // Canonical ClickHouse financial transaction analysis
+          BUILD_VERSION: 'v3.2.0',
         },
         secrets: {
-          CLICKHOUSE_PASSWORD: ecs.Secret.fromSecretsManager(clickhouseSecret, 'password'),
           DATAFORSEO_LOGIN: ecs.Secret.fromSecretsManager(dataforseoSecret, 'login'),
           DATAFORSEO_PASSWORD: ecs.Secret.fromSecretsManager(dataforseoSecret, 'password'),
         },

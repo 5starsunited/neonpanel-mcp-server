@@ -2,9 +2,11 @@ import { z } from 'zod';
 import type { ToolRegistry } from '../../../../types';
 import {
   activeTrackedCounts,
+  TODAY_SQL,
   allowedCompanyIds,
   companyIdsSql,
   dateLiteral,
+  daysAgoSql,
   isoDateSchema,
   loadRegionRows,
   monthToDateSpend,
@@ -15,6 +17,7 @@ import {
   withMarketplaceLabel,
 } from '../_common';
 import { marketFor } from '../_markets';
+import { dmCurrent, tsOut } from '../_state';
 
 export const inputSchema = z
   .object({
@@ -27,13 +30,14 @@ export const inputSchema = z
 export function buildRunsSql(companyIds: number[], from?: string, to?: string): string {
   return `-- delivery_monitor_get_run_status
 SELECT
-  run_id, region_code, marketplace_id, zip, location_code, timezone, capture_date, scheduled_for, started_at, finished_at, status,
+  run_id, region_code, marketplace_id, zip, location_code, timezone, capture_date,
+  ${tsOut('scheduled_for')} AS scheduled_for, ${tsOut('started_at')} AS started_at, ${tsOut('finished_at')} AS finished_at, status,
   tasks_posted, tasks_completed, tasks_failed, tasks_unknown, median_latency_sec,
-  cost_usd AS run_cost_usd, length(company_ids) AS companies_sharing, notes
-FROM analytics.dm_runs FINAL
-WHERE hasAny(company_ids, [${companyIdsSql(companyIds)}])
-  AND capture_date >= ${from ? dateLiteral(from) : 'today() - 7'}
-  AND capture_date <= ${to ? dateLiteral(to) : 'today()'}
+  cost_usd AS run_cost_usd, cardinality(company_ids) AS companies_sharing, notes
+FROM ${dmCurrent('dm_runs')}
+WHERE arrays_overlap(company_ids, CAST(ARRAY[${companyIdsSql(companyIds)}] AS ARRAY(bigint)))
+  AND capture_date >= ${from ? dateLiteral(from) : daysAgoSql(7)}
+  AND capture_date <= ${to ? dateLiteral(to) : TODAY_SQL}
 ORDER BY capture_date DESC, scheduled_for DESC`;
 }
 

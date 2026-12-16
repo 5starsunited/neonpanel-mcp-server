@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { ToolRegistry } from '../../../../types';
 import {
+  NO_FILTER,
   PATTERNS,
   SIGNALS,
   TIERS,
@@ -9,15 +10,18 @@ import {
   asinSchema,
   companyIdsSql,
   dateLiteral,
+  daysAgoSql,
   inList,
   isoDateSchema,
   marketplaceSchema,
   notAuthorized,
   query,
   regionCodeSchema,
-  sqlStringLiteral,
+  stringArraySql,
+  titleJoinSql,
   withMarketplaceLabel,
 } from '../_common';
+import { dmCurrent, dmRollup, latestSql, tsOut } from '../_state';
 
 export const inputSchema = z
   .object({
@@ -55,11 +59,14 @@ function dateFilterSql(p: ListSignalsInput, alias: string): string {
   if (p.date) return `${alias}.capture_date = ${dateLiteral(p.date)}`;
   if (p.date_from || p.date_to) {
     return [
-      p.date_from ? `${alias}.capture_date >= ${dateLiteral(p.date_from)}` : '1',
-      p.date_to ? `${alias}.capture_date <= ${dateLiteral(p.date_to)}` : '1',
+      p.date_from ? `${alias}.capture_date >= ${dateLiteral(p.date_from)}` : NO_FILTER,
+      p.date_to ? `${alias}.capture_date <= ${dateLiteral(p.date_to)}` : NO_FILTER,
     ].join(' AND ');
   }
-  return `(${alias}.company_id, ${alias}.marketplace_id, ${alias}.capture_date) IN (SELECT company_id, marketplace_id, d FROM latest_date)`;
+  return (
+    `EXISTS (SELECT 1 FROM latest_date AS ld WHERE ld.company_id = ${alias}.company_id` +
+    ` AND ld.marketplace_id = ${alias}.marketplace_id AND ld.d = ${alias}.capture_date)`
+  );
 }
 
 /**
@@ -68,17 +75,17 @@ function dateFilterSql(p: ListSignalsInput, alias: string): string {
  */
 function latestDateCte(ids: string): string {
   return `latest_date AS (
-  SELECT company_id, marketplace_id, maxIf(capture_date, n >= full_n) AS d
+  SELECT company_id, marketplace_id, max(capture_date) FILTER (WHERE n >= full_n) AS d
   FROM (
     SELECT company_id, marketplace_id, capture_date, n,
       max(n) OVER (PARTITION BY company_id, marketplace_id) AS full_n
     FROM (
-      SELECT company_id, marketplace_id, capture_date, uniqExact(region_code) AS n
-      FROM analytics.dm_daily_signals FINAL
-      WHERE company_id IN (${ids}) AND capture_date >= today() - 7
+      SELECT company_id, marketplace_id, capture_date, count(DISTINCT region_code) AS n
+      FROM ${dmCurrent('dm_daily_signals')}
+      WHERE company_id IN (${ids}) AND capture_date >= ${daysAgoSql(7)}
       GROUP BY company_id, marketplace_id, capture_date
-    )
-  )
+    ) AS per_day
+  ) AS with_full
   GROUP BY company_id, marketplace_id
 )`;
 }
@@ -92,7 +99,7 @@ function regionFilters(p: ListSignalsInput, alias: string, includeSignal: boolea
   if (p.signal_changed !== undefined) f.push(`${alias}.signal_changed = ${p.signal_changed ? 1 : 0}`);
   if (p.min_days_in_signal !== undefined) f.push(`${alias}.days_in_current_signal >= ${p.min_days_in_signal}`);
   if (p.is_expected_seller !== undefined) f.push(`${alias}.is_expected_seller = ${p.is_expected_seller ? 1 : 0}`);
-  return f.filter((x) => x !== '1');
+  return f.filter((x) => x !== NO_FILTER);
 }
 
 function attributeFilters(p: ListSignalsInput, alias: string, trackedAlias: string): string[] {
@@ -104,27 +111,19 @@ function attributeFilters(p: ListSignalsInput, alias: string, trackedAlias: stri
     inList(`${alias}.product_family`, p.product_family),
     inList(`${alias}.priority`, p.priority),
   ];
-  if (p.tags?.length) f.push(`hasAny(${trackedAlias}.tags, [${p.tags.map(sqlStringLiteral).join(', ')}])`);
-  return f.filter((x) => x !== '1');
+  if (p.tags?.length) f.push(`arrays_overlap(${trackedAlias}.tags, ${stringArraySql(p.tags)})`);
+  return f.filter((x) => x !== NO_FILTER);
 }
 
 /*
- * Every joined side exposes its own column names (t_asin, ti_asin, d_asin, r_asin, ...).
- * When two sides of a JOIN both carried `asin`, production ClickHouse rejected the query
- * with "JOIN ... ambiguous identifier 'asin'" (Code 207), in both views.
+ * Every joined side exposes its own column names (t_asin, ti_asin, d_asin, r_asin, ...), so no
+ * unqualified column is ambiguous across a JOIN.
+ * Tags come from the latest version of each tracked ASIN, inactive ones included.
  */
 const TRACKED_JOIN = (ids: string, base: string) => `LEFT JOIN (
   SELECT company_id AS t_company_id, marketplace_id AS t_marketplace_id, asin AS t_asin, tags
-  FROM analytics.dm_tracked_asins FINAL
-  WHERE company_id IN (${ids})
+  FROM ${latestSql('dm_tracked_asins', `company_id IN (${ids})`)} AS t_src
 ) AS t ON t.t_company_id = ${base}.company_id AND t.t_marketplace_id = ${base}.marketplace_id AND t.t_asin = ${base}.asin`;
-
-const TITLE_JOIN = (ids: string, base: string) => `LEFT JOIN (
-  SELECT ifNull(a.company_id, 0) AS ti_company_id, a.marketplace_id AS ti_marketplace_id, a.asin AS ti_asin, any(a.title) AS title
-  FROM etl.ba_asin_attributes AS a
-  WHERE has([${ids}], ifNull(a.company_id, 0))
-  GROUP BY ti_company_id, ti_marketplace_id, ti_asin
-) AS ti ON ti.ti_company_id = ${base}.company_id AND ti.ti_marketplace_id = ${base}.marketplace_id AND ti.ti_asin = ${base}.asin`;
 
 /** Returns the filtered row set (no ORDER/LIMIT) and the expression to sort by. */
 export function buildListSignalsSql(p: ListSignalsInput, companyIds: number[]): { filtered: string; orderBy: string } {
@@ -135,11 +134,11 @@ export function buildListSignalsSql(p: ListSignalsInput, companyIds: number[]): 
   const ctes = [
     withLatest ? latestDateCte(ids) : null,
     `sig AS (
-  SELECT * FROM analytics.dm_daily_signals AS sig_src FINAL
+  SELECT * FROM ${dmCurrent('dm_daily_signals')} AS sig_src
   WHERE sig_src.company_id IN (${ids}) AND ${dateFilterSql(p, 'sig_src')}
 )`,
     `roll AS (
-  SELECT * FROM etl.dm_asin_daily_rollup AS roll_src
+  SELECT * FROM ${dmRollup()} AS roll_src
   WHERE roll_src.company_id IN (${ids}) AND ${dateFilterSql(p, 'roll_src')}
 )`,
   ].filter(Boolean);
@@ -149,12 +148,12 @@ export function buildListSignalsSql(p: ListSignalsInput, companyIds: number[]): 
       ...regionFilters(p, 's', true),
       ...attributeFilters(p, 's', 't'),
       inList('r.pattern', p.pattern),
-      p.min_severity !== undefined ? `r.severity_score >= ${p.min_severity}` : '1',
-    ].filter((x) => x !== '1');
+      p.min_severity !== undefined ? `r.severity_score >= ${p.min_severity}` : NO_FILTER,
+    ].filter((x) => x !== NO_FILTER);
     const filtered = `WITH ${ctes.join(',\n')}
 SELECT
   s.company_id AS company_id, s.capture_date AS capture_date, s.marketplace_id AS marketplace_id, s.asin AS asin, ti.title AS title,
-  s.parent_asin AS parent_asin, s.brand AS brand, s.product_family AS product_family, nullIf(s.priority, 0) AS priority,
+  s.parent_asin AS parent_asin, s.brand AS brand, s.product_family AS product_family, nullif(s.priority, 0) AS priority,
   s.region_code AS region_code, s.zip AS zip, s.tier AS tier, s.tier_rank AS tier_rank, s.signal AS signal,
   s.days_to_delivery_fastest AS days_to_delivery_fastest, s.days_to_delivery_standard AS days_to_delivery_standard,
   s.delivery_message AS delivery_message, s.delivery_price AS delivery_price,
@@ -163,7 +162,7 @@ SELECT
   s.prev_signal AS prev_signal, s.prev_tier AS prev_tier, s.signal_changed AS signal_changed, s.trend AS trend,
   s.days_in_current_signal AS days_in_current_signal, s.best_tier_7d AS best_tier_7d, s.worst_tier_7d AS worst_tier_7d,
   r.overall_signal AS overall_signal, r.pattern AS pattern, r.severity_score AS severity_score,
-  s.captured_at AS captured_at, s.check_url AS check_url, s.parse_confidence AS parse_confidence
+  ${tsOut('s.captured_at')} AS captured_at, s.check_url AS check_url, s.parse_confidence AS parse_confidence
 FROM sig AS s
 LEFT JOIN (
   SELECT company_id AS r_company_id, marketplace_id AS r_marketplace_id, asin AS r_asin, capture_date AS r_capture_date,
@@ -171,8 +170,8 @@ LEFT JOIN (
   FROM roll
 ) AS r ON r.r_company_id = s.company_id AND r.r_marketplace_id = s.marketplace_id AND r.r_asin = s.asin AND r.r_capture_date = s.capture_date
 ${TRACKED_JOIN(ids, 's')}
-${TITLE_JOIN(ids, 's')}
-WHERE ${where.length ? where.join('\n  AND ') : '1'}`;
+${titleJoinSql(ids, 's')}
+WHERE ${where.length ? where.join('\n  AND ') : NO_FILTER}`;
     const orderBy = {
       severity_score: 'severity_score DESC, tier_rank DESC, asin, region_code',
       days_in_current_signal: 'days_in_current_signal DESC, severity_score DESC, asin, region_code',
@@ -186,36 +185,37 @@ WHERE ${where.length ? where.join('\n  AND ') : '1'}`;
   const where = [
     inList('r.overall_signal', p.signal),
     inList('r.pattern', p.pattern),
-    p.min_severity !== undefined ? `r.severity_score >= ${p.min_severity}` : '1',
+    p.min_severity !== undefined ? `r.severity_score >= ${p.min_severity}` : NO_FILTER,
     ...attributeFilters(p, 'r', 't'),
     regionWhere.length
-      ? `(r.company_id, r.marketplace_id, r.asin, r.capture_date) IN (SELECT x.company_id, x.marketplace_id, x.asin, x.capture_date FROM sig AS x WHERE ${regionWhere.join(' AND ')})`
-      : '1',
-  ].filter((x) => x !== '1');
+      ? `EXISTS (SELECT 1 FROM sig AS x WHERE x.company_id = r.company_id AND x.marketplace_id = r.marketplace_id` +
+        ` AND x.asin = r.asin AND x.capture_date = r.capture_date AND ${regionWhere.join(' AND ')})`
+      : NO_FILTER,
+  ].filter((x) => x !== NO_FILTER);
   const filtered = `WITH ${ctes.join(',\n')}
 SELECT
   r.company_id AS company_id, r.capture_date AS capture_date, r.marketplace_id AS marketplace_id, r.asin AS asin, ti.title AS title,
-  r.parent_asin AS parent_asin, r.brand AS brand, r.product_family AS product_family, nullIf(r.priority, 0) AS priority,
+  r.parent_asin AS parent_asin, r.brand AS brand, r.product_family AS product_family, nullif(r.priority, 0) AS priority,
   r.overall_signal AS overall_signal, r.overall_signal AS signal, r.pattern AS pattern, r.severity_score AS severity_score,
   r.worst_tier AS worst_tier, r.worst_tier_rank AS tier_rank,
   r.regions_captured AS regions_captured, r.regions_green AS regions_green, r.regions_yellow AS regions_yellow,
-  r.regions_red AS regions_red, r.regions_grey AS regions_grey, r.red_regions AS red_regions,
-  r.days_in_red AS days_in_current_signal, r.any_signal_changed AS signal_changed, r.last_captured_at AS captured_at,
-  d.regions AS regions
+  r.regions_red AS regions_red, r.regions_grey AS regions_grey, CAST(r.red_regions AS JSON) AS red_regions,
+  r.days_in_red AS days_in_current_signal, r.any_signal_changed AS signal_changed, ${tsOut('r.last_captured_at')} AS captured_at,
+  CAST(d.regions AS JSON) AS regions
 FROM roll AS r
 LEFT JOIN (
   SELECT company_id AS d_company_id, marketplace_id AS d_marketplace_id, asin AS d_asin, capture_date AS d_capture_date,
-    groupArray(CAST(tuple(region_code, tier, signal, days_to_delivery_fastest, days_in_current_signal, trend,
-      buybox_seller, is_expected_seller, delivery_message, captured_at, check_url)
-      AS Tuple(region_code String, tier String, signal String, days_to_delivery_fastest Nullable(Int16),
-        days_in_current_signal UInt16, trend String, buybox_seller String, is_expected_seller Nullable(UInt8),
-        delivery_message String, captured_at Nullable(DateTime64(3, 'UTC')), check_url String))) AS regions
+    array_agg(CAST(ROW(region_code, tier, signal, days_to_delivery_fastest, days_in_current_signal, trend,
+      buybox_seller, is_expected_seller, delivery_message, ${tsOut('captured_at')}, check_url)
+      AS ROW(region_code varchar, tier varchar, signal varchar, days_to_delivery_fastest bigint,
+        days_in_current_signal bigint, trend varchar, buybox_seller varchar, is_expected_seller bigint,
+        delivery_message varchar, captured_at varchar, check_url varchar)) ORDER BY region_code) AS regions
   FROM sig
   GROUP BY company_id, marketplace_id, asin, capture_date
 ) AS d ON d.d_company_id = r.company_id AND d.d_marketplace_id = r.marketplace_id AND d.d_asin = r.asin AND d.d_capture_date = r.capture_date
 ${TRACKED_JOIN(ids, 'r')}
-${TITLE_JOIN(ids, 'r')}
-WHERE ${where.length ? where.join('\n  AND ') : '1'}`;
+${titleJoinSql(ids, 'r')}
+WHERE ${where.length ? where.join('\n  AND ') : NO_FILTER}`;
   const orderBy = {
     severity_score: 'severity_score DESC, tier_rank DESC, asin',
     days_in_current_signal: 'days_in_current_signal DESC, severity_score DESC, asin',
@@ -250,7 +250,7 @@ export function registerDeliveryMonitorListSignalsTool(registry: ToolRegistry) {
       const limit = parsed.limit ?? 100;
       const [items, counts] = await Promise.all([
         query(`${filtered}\nORDER BY ${orderBy}\nLIMIT ${limit}`),
-        query(`SELECT signal, count() AS n FROM (${filtered}) GROUP BY signal`),
+        query(`SELECT signal, count(*) AS n FROM (${filtered}) AS matching GROUP BY signal`),
       ]);
       const countsBySignal: Record<string, number> = { red: 0, yellow: 0, green: 0, grey: 0 };
       for (const c of counts) countsBySignal[String(c.signal)] = Number(c.n);

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
+import { allowListedSql } from '../src/tools/athena_tools/tools/brand_analytics/_lakehouse';
 
 /**
  * Guards for the Brand Analytics tool group, which runs entirely on Athena:
@@ -70,7 +71,7 @@ test('no Brand Analytics tool or helper touches ClickHouse', () => {
   const violations: string[] = [];
   const helperFiles = fs
     .readdirSync(groupRoot)
-    .filter((name) => /^_.*\.ts$/.test(name) && name !== '_clickhouse.ts')
+    .filter((name) => /^_.*\.ts$/.test(name))
     .map((name) => ({
       file: path.join(groupRoot, name),
       text: stripComments(fs.readFileSync(path.join(groupRoot, name), 'utf8'), '.ts'),
@@ -288,4 +289,10 @@ test('growth_machine organic-share signals use the ASIN purchase share and NULL 
     }
     assert.doesNotMatch(body, /ba_ppc_search_terms_weekly/, `${file} reads the dropped PPC table`);
   }
+});
+
+test('allowListedSql only renders allow-listed dimensions', () => {
+  const dimensions = { company: 'company_id', week: 'date_trunc(\'week\', week_start)' } as const;
+  assert.equal(allowListedSql('week', dimensions, 'company'), "date_trunc('week', week_start)");
+  assert.equal(allowListedSql('company_id; DROP TABLE', dimensions, 'company'), 'company_id');
 });

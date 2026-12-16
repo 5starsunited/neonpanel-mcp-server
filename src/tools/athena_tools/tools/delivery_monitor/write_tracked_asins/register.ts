@@ -17,13 +17,21 @@ import {
   regionCodeSchema,
 } from '../_common';
 import { US_MARKETPLACE_ID, marketFor, supportedMarketsText } from '../_markets';
+import { dmColumns, latestSql, tsOut } from '../_state';
 
-const STATE_TABLE = 'analytics.dm_tracked_asins';
-const STATE_COLUMNS = [
-  'company_id', 'marketplace_id', 'asin', 'parent_asin', 'product_family', 'brand', 'priority',
-  'expected_seller', 'region_codes', 'tags', 'notes', 'is_active', 'created_at', 'updated_at',
-  'updated_by', 'reason', 'version',
-];
+/**
+ * Every column of the latest version of each of a company's tracked ASINs, inactive ones included
+ * (a write re-activates, a deactivate copies the stored row). Arrays come back as JSON, timestamps in
+ * the 'YYYY-MM-DD hh:mm:ss.fff' text form, both of which round-trip into the INSERT.
+ */
+export function buildCurrentTrackedSql(companyId: number): string {
+  const columns = dmColumns('dm_tracked_asins').map((c) => {
+    if (c === 'region_codes' || c === 'tags') return `CAST(${c} AS JSON) AS ${c}`;
+    if (c === 'created_at' || c === 'updated_at' || c === 'version') return `${tsOut(c)} AS ${c}`;
+    return c;
+  });
+  return `SELECT ${columns.join(', ')}\nFROM ${latestSql('dm_tracked_asins', `company_id = ${companyIdsSql([companyId])}`)} AS t`;
+}
 
 const writeItemSchema = z
   .object({
@@ -116,9 +124,7 @@ export function registerDeliveryMonitorWriteTrackedAsinsTool(registry: ToolRegis
         return { dry_run: dryRun, action, error: `writes array is required for action=${action}.` };
       }
 
-      const current = (await query(
-        `SELECT * FROM analytics.dm_tracked_asins FINAL WHERE company_id = ${companyIdsSql([companyId])}`,
-      )) as Existing[];
+      const current = (await query(buildCurrentTrackedSql(companyId))) as Existing[];
       const key = (m: string, a: string) => `${m}|${a}`;
       const byKey = new Map(current.map((r) => [key(String(r.marketplace_id), String(r.asin)), r]));
       const countByMarket = (rows: Existing[]) => {
@@ -220,7 +226,7 @@ export function registerDeliveryMonitorWriteTrackedAsinsTool(registry: ToolRegis
       }
       if (dryRun) return { ...result, message: `Dry run: ${rows.length} row(s) validated. Set dry_run=false to persist.` };
 
-      await insert(STATE_TABLE, STATE_COLUMNS, rows);
+      await insert('dm_tracked_asins', rows);
       return { ...result, written: rows.length, message: `${rows.length} tracked ASIN row(s) written for company_id=${companyId}.` };
     },
   });
