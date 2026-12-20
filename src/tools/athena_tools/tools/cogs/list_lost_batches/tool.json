@@ -58,6 +58,16 @@
                 },
                 "description": "Optional: Filter by country code (e.g., 'US', 'DE', 'UK')"
               },
+              "revenue_abcd_class": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["A", "B", "C", "D"] },
+                "description": "Optional revenue ABCD classes (A=top 70% of revenue, B=next 20%, C=next 8%, D=bottom 2%)."
+              },
+              "pareto_abc_class": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["A", "B", "C"] },
+                "description": "Optional Pareto ABC classes (A=top 80%, B=next 15%, C=bottom 5%)."
+              },
               "document_type": {
                 "type": "array",
                 "items": {

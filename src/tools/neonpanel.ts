@@ -1,4 +1,11 @@
 import { z } from 'zod';
+import {
+  apiPageForDescending,
+  summarizeLandedCost,
+  toAscendingPage,
+  toDescendingPage,
+  type LandedCostPage,
+} from './landed-cost-rest';
 import { neonPanelRequest, NeonPanelApiError } from '../clients/neonpanel-api';
 import type { ToolRegistry } from './types';
 import { companyIdentifierSchema, resolveCompanyUuid } from './neonpanel-common';
@@ -262,7 +269,11 @@ const inventoryLandedCostInputSchema = z.object({
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   page: z.number().int().min(1).optional(),
   perPage: z.number().int().min(10).max(60).optional(),
+  order: z.enum(['asc', 'desc']).optional().describe('asc = oldest batch first (API order); desc = newest first, so page 1 holds the latest order.'),
+  summaryOnly: z.boolean().optional().describe('Read all pages and return only totals per cost type and category plus the latest batch, without the batch list.'),
 }).refine((d) => d.company_id || d.companyUuid, { message: 'Provide company_id or companyUuid' });
+
+const LANDED_COST_SUMMARY_MAX_PAGES = 30;
 
 const inventoryLandedCostOutputSchema = {
   type: 'object',
@@ -884,7 +895,7 @@ export function registerNeonPanelTools(registry: ToolRegistry) {
     })
     .register({
       name: 'cogs_get_inventory_landed_cost',
-      description: 'Retrieve landed cost (manufacturing expenses) for an inventory item (NeonPanel: GET /api/v1/companies/{uuid}/inventory-items/{id}/landed-cost).\n\nReturns: company, inventory, warehouse, currency, total amount, total quantity, and paginated data[] of cost batches. Each batch has: batch document, currency, amount, quantity, and details[] (type: "Purchase Price" etc., document, amount, quantity).\n\nRequired: warehouseUuid (from inventory_list_warehouses), startDate (YYYY-MM-DD). endDate defaults to today.\n\nPagination: page (default 1), per_page (10–60, default 30).\n\nRelated: For COGS (cost of goods sold = cost allocated to sales), use cogs_get_inventory_cogs instead. Landed cost covers manufacturing/purchase expenses regardless of sales.',
+      description: 'Retrieve landed cost (manufacturing expenses) for an inventory item (NeonPanel: GET /api/v1/companies/{uuid}/inventory-items/{id}/landed-cost).\n\nReturns: company, inventory, warehouse, currency, total amount, total quantity, and paginated data[] of cost batches. Each batch has: batch document, currency, amount, quantity, and details[] (type: "Purchase Price" etc., document, amount, quantity).\n\nRequired: warehouseUuid (from inventory_list_warehouses), startDate (YYYY-MM-DD). endDate defaults to today.\n\nPagination: page (default 1), per_page (10–60, default 30). The API returns batches oldest first; pass order="desc" to get the newest batches first (page 1 then holds the latest order).\n\nEvery cost line gets cost_category (purchase_price, assembled_cost, freight, customs_duty, inspection, fba_inbound_3pl, packing_labeling, other), so differently named services ("Freight Cost by Volume (Landed Cost)", "V  Shipping Freight (Landed Cost)") group together. Each batch gets po_date (the purchase-price document date), since batch.date is null on FbaInboundShipment batches.\n\nsummaryOnly=true reads every page (up to 30 × 60 batches) and returns only totals per cost type and per category, per unit, plus the latest batch, without the batch list.\n\nCaveat: startDate/endDate are applied by the API to cost documents, not to batch receipt dates, so older batches can appear.\n\nFor many SKUs or warehouses at once, use cogs_analyze_landed_cost_components (Athena, one call for all SKUs, 12-month average and latest order, ABCD filter).\n\nRelated: For COGS (cost of goods sold = cost allocated to sales), use cogs_get_inventory_cogs instead. Landed cost covers manufacturing/purchase expenses regardless of sales.',
       isConsequential: false,
       inputSchema: inventoryLandedCostInputSchema,
       outputSchema: inventoryLandedCostOutputSchema,
@@ -903,17 +914,51 @@ export function registerNeonPanelTools(registry: ToolRegistry) {
       execute: async (args, context) => {
         const parsed = inventoryLandedCostInputSchema.parse(args);
         const companyUuid = await resolveCompanyUuid(parsed, context.userToken);
-        return neonPanelRequest({
-          token: context.userToken,
-          path: `/api/v1/companies/${encodeURIComponent(companyUuid)}/inventory-items/${encodeURIComponent(String(parsed.inventoryId))}/landed-cost`,
-          query: {
-            warehouse_uuid: parsed.warehouseUuid,
-            start_date: parsed.startDate,
-            end_date: parsed.endDate,
-            page: parsed.page,
-            per_page: parsed.perPage,
-          },
-        });
+        const fetchPage = (page: number | undefined, perPage: number | undefined) =>
+          neonPanelRequest<LandedCostPage>({
+            token: context.userToken,
+            path: `/api/v1/companies/${encodeURIComponent(companyUuid)}/inventory-items/${encodeURIComponent(String(parsed.inventoryId))}/landed-cost`,
+            query: {
+              warehouse_uuid: parsed.warehouseUuid,
+              start_date: parsed.startDate,
+              end_date: parsed.endDate,
+              page,
+              per_page: perPage,
+            },
+          });
+
+        if (parsed.summaryOnly) {
+          const first = await fetchPage(1, 60);
+          const lastPage = Math.max(1, Number(first.last_page ?? 1));
+          const pagesToRead = Math.min(lastPage, LANDED_COST_SUMMARY_MAX_PAGES);
+          const batches = [...(first.data ?? [])];
+          for (let page = 2; page <= pagesToRead; page += 1) {
+            const next = await fetchPage(page, 60);
+            batches.push(...(next.data ?? []));
+          }
+          const { data: _data, current_page: _cp, per_page: _pp, last_page: _lp, ...header } = first;
+          return {
+            ...header,
+            summary: summarizeLandedCost(batches),
+            pages_read: pagesToRead,
+            last_page: lastPage,
+            truncated: pagesToRead < lastPage,
+            note: pagesToRead < lastPage
+              ? `Only the first ${pagesToRead} of ${lastPage} pages were read; latest_batch is the last batch read, not the latest overall. Use cogs_analyze_landed_cost_components for full history.`
+              : undefined,
+          };
+        }
+
+        if (parsed.order === 'desc') {
+          const page = parsed.page ?? 1;
+          const probe = await fetchPage(1, parsed.perPage);
+          const lastPage = Math.max(1, Number(probe.last_page ?? 1));
+          const apiPage = apiPageForDescending(page, lastPage);
+          const raw = apiPage === 1 ? probe : await fetchPage(apiPage, parsed.perPage);
+          return toDescendingPage(raw, page);
+        }
+
+        return toAscendingPage(await fetchPage(parsed.page, parsed.perPage));
       },
     })
     .register({

@@ -37,6 +37,8 @@ filtered_transactions AS (
     AND ({{sku_filter}})
     AND ({{marketplace_filter}})
     AND ({{country_filter}})
+    AND ({{revenue_abcd_class_filter}})
+    AND ({{pareto_abc_class_filter}})
     
     -- Only sales invoices have relevant cost data
     AND ft.document_type = 'Invoice'

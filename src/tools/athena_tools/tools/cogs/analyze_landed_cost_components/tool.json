@@ -1,0 +1,306 @@
+{
+  "name": "cogs_analyze_landed_cost_components",
+  "description": "Landed cost per unit SPLIT BY COST TYPE for stock received into each warehouse, per SKU (or any grouping), averaged over a window AND for the latest order, in ONE call. Use this instead of calling cogs_get_inventory_landed_cost once per SKU and warehouse.\n\nWHAT IS MEASURED\n- Receipts: FIFO transactions with quantity > 0 into a warehouse (FBA/AWD shipments, transfers, PO receipts, assembly output), not invoices. Filter destination_warehouse to e.g. \"Amazon FBA US\" to get the full landed cost of units that arrived at FBA.\n- Cost lines come from lh_compat.inventory_transaction_landed_cost_details, computed exactly like item_landed_cost in fifo_transactions_snapshot, so total_landed_per_unit reconciles with the FIFO tools.\n- Amounts are in each company's main (base) currency. Per-unit averages are weighted by units received.\n\nCOST CATEGORIES (raw cost-type names are mapped, so \"Freight Cost by Volume (Landed Cost)\", \"Freight Cost by Weight (Landed Cost)\" and \"V  Shipping Freight (Landed Cost)\" all land in freight):\npurchase_price, assembled_cost, freight, customs_duty, inspection, fba_inbound_3pl, packing_labeling, other. Names that match no rule go to other and are listed in other_cost_types. Use detail_level='cost_type' to see every raw cost type with its category.\n\nORDERS AND batch_mode\nAn order (batch) is the source batch of the units: the inventory order (IO-<id>), else the assembly order (AO-<id>), else the batch document. The latest order per group is the one with the most recent date on date_basis.\n- batch_mode='all' (default): averages over every order in the window.\n- batch_mode='latest': only the latest order per group. 'latest_n' with latest_n=N: the last N orders.\nThe latest_* columns (latest_batch_ref, latest_batch_date, latest_freight_per_unit, latest_total_landed_per_unit, ...) are ALWAYS returned, so one call with batch_mode='all' gives both the window average and the latest order.\n\nDATES\nstart_date/end_date filter on date_basis. Defaults: end_date = today, start_date = end_date minus 365 days.\n- date_basis='transaction_date' (default): the date the units arrived in that warehouse.\n- date_basis='received_date': the date the source PO was received (assembly date for AO).\n\nPLACEHOLDERS\nexclude_adjustments (default true) drops inventory adjustments and placeholder orders whose name/ref contains LOST20xx or ACQ (opening balances), which otherwise drag averages down. exclude_zero_cost (default true) drops receipts with no cost at all; units_missing_cost counts zero-cost units that remain when it is false.\nNote: freight/customs bills are often posted weeks after a shipment arrives, so a very recent latest order may show purchase price only.\n\nOUTPUT (detail_level='summary')\nGroup columns, batches_count, receipts_count, units_received, units_missing_cost, purchase_price_per_unit, assembled_cost_per_unit, freight_per_unit, customs_duty_per_unit, inspection_per_unit, fba_inbound_3pl_per_unit, packing_labeling_per_unit, other_per_unit, product_cost_per_unit (purchase + assembled), total_landed_per_unit, total_landed_amount, first_receipt_date, last_receipt_date, latest_batch_key, latest_batch_name, latest_batch_ref, latest_batch_date, latest_batch_units, latest_<category>_per_unit, latest_total_landed_per_unit, other_cost_types.\ndetail_level='cost_type': one row per group, cost_category and raw cost_type with amount and per_unit (amount / all units received in the group, so rows add up to total_landed_per_unit).\n\nEXAMPLE: landed cost by type per SKU per FBA warehouse, 12-month average and latest order:\n{\"query\": {\"filters\": {\"company_id\": [106], \"destination_warehouse\": [\"Amazon FBA US\", \"Amazon FBA CA\", \"Amazon FBA UK\", \"Amazon FBA EU\", \"Amazon FBA AU\"], \"revenue_abcd_class\": [\"A\", \"B\"]}, \"aggregation\": {\"group_by\": [\"destination_warehouse\", \"sku\"]}, \"sort\": {\"field\": \"group\", \"direction\": \"asc\"}, \"limit\": 5000}}",
+  "isConsequential": false,
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "object",
+        "required": [
+          "filters"
+        ],
+        "properties": {
+          "filters": {
+            "type": "object",
+            "required": [
+              "company_id"
+            ],
+            "properties": {
+              "company_id": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "minItems": 1,
+                "description": "Company IDs. Required."
+              },
+              "start_date": {
+                "type": "string",
+                "format": "date",
+                "description": "Window start, inclusive, YYYY-MM-DD, on date_basis. Default: end_date minus 365 days."
+              },
+              "end_date": {
+                "type": "string",
+                "format": "date",
+                "description": "Window end, inclusive, YYYY-MM-DD. Default: today."
+              },
+              "date_basis": {
+                "type": "string",
+                "enum": [
+                  "transaction_date",
+                  "received_date"
+                ],
+                "default": "transaction_date",
+                "description": "transaction_date = arrival in the warehouse; received_date = source PO received (or assembled) date."
+              },
+              "sku": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "SKUs."
+              },
+              "inventory_id": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "description": "Inventory item IDs."
+              },
+              "brand": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Brands."
+              },
+              "product_family": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Product families."
+              },
+              "child_asin": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Child ASINs."
+              },
+              "parent_asin": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Parent ASINs."
+              },
+              "vendor": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Vendors (suppliers)."
+              },
+              "marketplace": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Marketplace names, e.g. Amazon.com."
+              },
+              "country": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Country names or 2-letter codes, e.g. United States or US."
+              },
+              "revenue_abcd_class": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "A",
+                    "B",
+                    "C",
+                    "D"
+                  ]
+                },
+                "description": "Revenue ABCD class (A=top 70% of revenue, B=next 20%, C=next 8%, D=bottom 2%)."
+              },
+              "pareto_abc_class": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "A",
+                    "B",
+                    "C"
+                  ]
+                },
+                "description": "Pareto ABC class (A=top 80%, B=next 15%, C=bottom 5%)."
+              },
+              "destination_warehouse": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Receiving warehouse names, e.g. Amazon FBA US."
+              },
+              "warehouse": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Alias of destination_warehouse."
+              },
+              "origin_warehouse": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Origin warehouse names."
+              },
+              "io_batch_id": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "description": "Inventory order (PO) IDs."
+              },
+              "exclude_adjustments": {
+                "type": "boolean",
+                "default": true,
+                "description": "Drop adjustments and LOST20xx / ACQ placeholder orders."
+              },
+              "exclude_zero_cost": {
+                "type": "boolean",
+                "default": true,
+                "description": "Drop receipts that carry no cost."
+              }
+            },
+            "additionalProperties": false
+          },
+          "aggregation": {
+            "type": "object",
+            "properties": {
+              "group_by": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "sku",
+                    "inventory_id",
+                    "fnsku",
+                    "brand",
+                    "product_family",
+                    "child_asin",
+                    "parent_asin",
+                    "vendor",
+                    "marketplace",
+                    "country",
+                    "marketplace_currency",
+                    "revenue_abcd_class",
+                    "pareto_abc_class",
+                    "destination_warehouse",
+                    "warehouse",
+                    "origin_warehouse",
+                    "batch",
+                    "month"
+                  ]
+                },
+                "default": [
+                  "destination_warehouse",
+                  "sku"
+                ],
+                "description": "Grouping. 'warehouse' = destination_warehouse; 'batch' = one row per order; 'month' = month of date_basis. Empty array = one total row."
+              }
+            },
+            "additionalProperties": false
+          },
+          "batch_mode": {
+            "type": "string",
+            "enum": [
+              "all",
+              "latest",
+              "latest_n"
+            ],
+            "default": "all",
+            "description": "Which orders per group feed the averages. latest_* columns are returned in every mode."
+          },
+          "latest_n": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 3,
+            "description": "Orders per group when batch_mode='latest_n'."
+          },
+          "detail_level": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "cost_type"
+            ],
+            "default": "summary",
+            "description": "summary = one wide row per group; cost_type = one row per group and raw cost type."
+          },
+          "sort": {
+            "type": "object",
+            "properties": {
+              "field": {
+                "type": "string",
+                "enum": [
+                  "total_landed_amount",
+                  "total_landed_per_unit",
+                  "units_received",
+                  "last_receipt_date",
+                  "latest_batch_date",
+                  "freight_per_unit",
+                  "customs_duty_per_unit",
+                  "group"
+                ],
+                "default": "total_landed_amount",
+                "description": "'group' sorts by the group columns. Ignored for detail_level='cost_type' (sorted by group, then amount)."
+              },
+              "direction": {
+                "type": "string",
+                "enum": [
+                  "asc",
+                  "desc"
+                ],
+                "default": "desc"
+              }
+            },
+            "additionalProperties": false
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000,
+            "default": 1000,
+            "description": "Maximum rows."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "outputSchema": {
+    "type": "object",
+    "properties": {
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "meta": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "required": [
+      "items"
+    ]
+  }
+}

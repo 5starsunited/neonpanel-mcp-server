@@ -19,6 +19,8 @@ const inputSchema = z.object({
       sku: z.array(z.string()).optional().describe('Filter by specific SKUs'),
       marketplace: z.array(z.string()).optional().describe('Filter by marketplace'),
       country: z.array(z.string()).optional().describe('Filter by country code'),
+      revenue_abcd_class: z.array(z.enum(['A', 'B', 'C', 'D'])).optional().describe('Filter by revenue ABCD class'),
+      pareto_abc_class: z.array(z.enum(['A', 'B', 'C'])).optional().describe('Filter by Pareto ABC class'),
       start_date: z.string().optional().describe('Start date (YYYY-MM-DD)'),
       end_date: z.string().optional().describe('End date (YYYY-MM-DD)'),
     }).required({ company_id: true }),
@@ -111,7 +113,8 @@ export function registerCogsExportUnitCostsTool(registry: ToolRegistry) {
 
       // Build template data with complete SQL expressions
       const templateData: any = {
-        company_id_list: filters.company_id.join(', '),
+        // Only companies the user is permitted to see.
+        company_id_list: allowedCompanyIds.join(', '),
         start_date: '',
         end_date: '',
         sort_field: '',
@@ -120,6 +123,12 @@ export function registerCogsExportUnitCostsTool(registry: ToolRegistry) {
         sku_filter: '',
         marketplace_filter: '',
         country_filter: '',
+        revenue_abcd_class_filter: filters.revenue_abcd_class?.length
+          ? `upper(ft.revenue_abcd_class) IN (${filters.revenue_abcd_class.map((c) => `'${c}'`).join(', ')})`
+          : '1=1',
+        pareto_abc_class_filter: filters.pareto_abc_class?.length
+          ? `upper(ft.pareto_abc_class) IN (${filters.pareto_abc_class.map((c) => `'${c}'`).join(', ')})`
+          : '1=1',
       };
 
       // Build filter expressions (1=1 when no filter, IN clause when filter provided)
