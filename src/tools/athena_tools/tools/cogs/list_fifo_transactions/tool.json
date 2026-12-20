@@ -1,6 +1,6 @@
 {
   "name": "cogs_list_fifo_transactions",
-  "description": "List raw FIFO transactions from lh_compat.fifo_transactions_snapshot. Use this when the user asks for FIFO transaction rows, not aggregated COGS. Requires company_id and a bounded period (start_date/end_date). Optional filters support inventory, SKU, marketplace, warehouse, IO/source batch, final batch, document, document type, document reference, and transaction ID.",
+  "description": "List raw FIFO transactions from lh_compat.fifo_transactions_snapshot. Use this when the user asks for FIFO transaction rows, not aggregated COGS. Requires company_id and a bounded period (start_date/end_date). Optional filters support inventory, SKU, marketplace, revenue ABCD class, Pareto ABC class, warehouse, IO/source batch, final batch, document, document type, document reference, and transaction ID.",
   "isConsequential": false,
   "inputSchema": {
     "type": "object",
@@ -43,6 +43,16 @@
                 "type": "array",
                 "items": { "type": "string" },
                 "description": "Optional marketplace names, e.g. Amazon.com."
+              },
+              "revenue_abcd_class": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["A", "B", "C", "D"] },
+                "description": "Optional revenue ABCD classes (A=top 70% of revenue, B=next 20%, C=next 8%, D=bottom 2%)."
+              },
+              "pareto_abc_class": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["A", "B", "C"] },
+                "description": "Optional Pareto ABC classes (A=top 80%, B=next 15%, C=bottom 5%)."
               },
               "warehouse": {
                 "type": "array",

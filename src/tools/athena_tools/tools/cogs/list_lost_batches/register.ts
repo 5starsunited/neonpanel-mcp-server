@@ -24,6 +24,8 @@ const inputSchema = z.object({
       inventory_id: z.array(z.number().int().positive()).optional().describe('Filter by inventory item IDs'),
       marketplace: z.array(z.string()).optional().describe('Filter by marketplace'),
       country: z.array(z.string()).optional().describe('Filter by country code'),
+      revenue_abcd_class: z.array(z.enum(['A', 'B', 'C', 'D'])).optional().describe('Filter by revenue ABCD class'),
+      pareto_abc_class: z.array(z.enum(['A', 'B', 'C'])).optional().describe('Filter by Pareto ABC class'),
       document_type: z.array(z.string()).optional().describe('Filter by document type, e.g. Invoice, Shipment, Transfer, Assembly Order'),
       warehouse: z.array(z.string()).optional().describe('Matches origin_warehouse or destination_warehouse'),
       start_date: isoDate.optional().describe('Start date (YYYY-MM-DD)'),
@@ -146,6 +148,12 @@ export function registerCogsListLostBatchesTool(registry: ToolRegistry) {
         inventory_filter: filters.inventory_id?.length ? `ft.inventory_id IN (${filters.inventory_id.join(', ')})` : '1=1',
         marketplace_filter: filters.marketplace?.length ? `ft.marketplace IN (${sqlList(filters.marketplace)})` : '1=1',
         country_filter: filters.country?.length ? `ft.market_country_code IN (${sqlList(filters.country)})` : '1=1',
+        revenue_abcd_class_filter: filters.revenue_abcd_class?.length
+          ? `upper(ft.revenue_abcd_class) IN (${sqlList(filters.revenue_abcd_class)})`
+          : '1=1',
+        pareto_abc_class_filter: filters.pareto_abc_class?.length
+          ? `upper(ft.pareto_abc_class) IN (${sqlList(filters.pareto_abc_class)})`
+          : '1=1',
         document_type_filter: filters.document_type?.length ? `ft.document_type IN (${sqlList(filters.document_type)})` : '1=1',
         warehouse_filter: filters.warehouse?.length
           ? `(ft.origin_warehouse IN (${sqlList(filters.warehouse)}) OR ft.destination_warehouse IN (${sqlList(filters.warehouse)}))`

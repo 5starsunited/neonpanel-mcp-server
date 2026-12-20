@@ -10,6 +10,8 @@ WITH params AS (
     {{inventory_ids_array}} AS inventory_ids,
     {{skus_array}} AS skus,
     {{marketplaces_array}} AS marketplaces,
+    {{revenue_abcd_classes_array}} AS revenue_abcd_classes,
+    {{pareto_abc_classes_array}} AS pareto_abc_classes,
     {{warehouses_array}} AS warehouses,
     {{origin_warehouses_array}} AS origin_warehouses,
     {{destination_warehouses_array}} AS destination_warehouses,
@@ -39,6 +41,8 @@ filtered_transactions AS (
     ft.marketplace_currency,
     ft.country,
     ft.market_country_code,
+    ft.revenue_abcd_class,
+    ft.pareto_abc_class,
     ft.mode,
     ft.status,
     ft.io_batch_id,
@@ -78,6 +82,8 @@ filtered_transactions AS (
     AND (cardinality(p.inventory_ids) = 0 OR contains(p.inventory_ids, ft.inventory_id))
     AND (cardinality(p.skus) = 0 OR contains(p.skus, ft.sku))
     AND (cardinality(p.marketplaces) = 0 OR contains(p.marketplaces, ft.marketplace))
+    AND (cardinality(p.revenue_abcd_classes) = 0 OR contains(p.revenue_abcd_classes, upper(ft.revenue_abcd_class)))
+    AND (cardinality(p.pareto_abc_classes) = 0 OR contains(p.pareto_abc_classes, upper(ft.pareto_abc_class)))
     AND (cardinality(p.warehouses) = 0 OR contains(p.warehouses, ft.origin_warehouse) OR contains(p.warehouses, ft.destination_warehouse) OR contains(p.warehouses, ft.shipment_destination))
     AND (cardinality(p.origin_warehouses) = 0 OR contains(p.origin_warehouses, ft.origin_warehouse))
     AND (cardinality(p.destination_warehouses) = 0 OR contains(p.destination_warehouses, ft.destination_warehouse))
@@ -106,6 +112,8 @@ SELECT
   marketplace_currency,
   country,
   market_country_code,
+  revenue_abcd_class,
+  pareto_abc_class,
   mode,
   status,
   io_batch_id,

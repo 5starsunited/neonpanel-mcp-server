@@ -99,6 +99,8 @@ flagged AS (
     AND ({{inventory_filter}})
     AND ({{marketplace_filter}})
     AND ({{country_filter}})
+    AND ({{revenue_abcd_class_filter}})
+    AND ({{pareto_abc_class_filter}})
     AND ({{document_type_filter}})
     AND ({{warehouse_filter}})
 ),
