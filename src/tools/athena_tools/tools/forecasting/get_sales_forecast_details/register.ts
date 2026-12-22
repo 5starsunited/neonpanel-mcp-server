@@ -158,7 +158,10 @@ async function getAllowedCompanyIds(requestedCompanyId: number | undefined, cont
 // Plan assembly: automatic plan (Athena) with forecast plans (NeonPanel Forecasts API) laid over it
 // ---------------------------------------------------------------------------
 
-type PlanPoint = { currency: string; period: string } & Amounts;
+/** Which forecast a month comes from; set only when an approved forecast applies to the item. */
+type PointSource = 'forecast' | 'automatic' | 'mixed';
+
+type PlanPoint = { currency: string; period: string; source?: PointSource } & Amounts;
 
 type SelectedRun = {
   dataset: string | null;
@@ -179,7 +182,14 @@ export type PlanSelection = {
   currentPeriod: string;
 };
 
-type MonthAmounts = { currency: string | null; period: string; units_sold: number; sales_amount: number | null };
+type MonthAmounts = {
+  currency: string | null;
+  period: string;
+  units_sold: number;
+  sales_amount: number | null;
+  country_code?: string;
+  source?: PointSource;
+};
 
 /** Per (currency, period) totals, sorted by period. */
 function sumByCurrencyPeriod(points: MonthAmounts[]): PlanPoint[] {
@@ -189,21 +199,55 @@ function sumByCurrencyPeriod(points: MonthAmounts[]): PlanPoint[] {
     const key = `${currency}\u0000${point.period}`;
     const total = totals.get(key) ?? { currency, period: point.period, ...emptyAmounts() };
     addAmounts(total, point.units_sold, point.sales_amount);
+    if (point.source) total.source = total.source && total.source !== point.source ? 'mixed' : point.source;
     totals.set(key, total);
   }
   return [...totals.values()].sort((a, b) => a.period.localeCompare(b.period));
 }
 
-/** The {currency, period, units_sold, sales_amount} arrays of query.sql. */
-function parseAthenaPoints(json: unknown): PlanPoint[] {
-  return sumByCurrencyPeriod(
-    parseJsonArray<Record<string, unknown>>(json).map((point) => ({
-      currency: point.currency == null ? null : String(point.currency),
-      period: String(point.period),
-      units_sold: Number(point.units_sold ?? 0) || 0,
-      sales_amount: Number(point.sales_amount ?? 0) || 0,
-    })),
-  );
+/** The {currency, period, units_sold, sales_amount} arrays of query.sql; the plan's also have country_code. */
+function parseAthenaPoints(json: unknown): MonthAmounts[] {
+  return parseJsonArray<Record<string, unknown>>(json).map((point) => ({
+    currency: point.currency == null ? null : String(point.currency),
+    period: String(point.period),
+    country_code: String(point.country_code ?? '').trim().toUpperCase(),
+    units_sold: Number(point.units_sold ?? 0) || 0,
+    sales_amount: Number(point.sales_amount ?? 0) || 0,
+  }));
+}
+
+/** The marketplace code of automatic forecasts of items kept on the EU pool. */
+const EU_POOL = 'EU';
+/** Its countries: the children of EU in lh_aurora.amazon_marketplaces. UK, AT or CH are not among them. */
+const EU_POOL_COUNTRIES = new Set(['EU', 'BE', 'CZ', 'DE', 'ES', 'FR', 'IE', 'IT', 'NL', 'PL', 'SE', 'SK']);
+
+/**
+ * The approved months laid over the automatic run, per marketplace and month: the API stores months
+ * left out of a forecast as 0, so a month without units uses the automatic forecast, like a month the
+ * forecast doesn't cover. Sales channels are added up first. An automatic forecast of the EU pool
+ * can't be split by country, so approved units of any of its countries replace it. A month neither has is 0.
+ */
+function overlayApproved(rows: ForecastRow[], automatic: MonthAmounts[], currentPeriod: string): MonthAmounts[] {
+  const planned = new Map<string, Set<string>>();
+  const plannedCountries = (period: string) => planned.get(period) ?? new Set<string>();
+  for (const row of rows) {
+    if (row.units_sold > 0) planned.set(row.forecast_period, plannedCountries(row.forecast_period).add(row.country_code));
+  }
+  const kept = automatic.filter((point) => {
+    const countries = plannedCountries(point.period);
+    const code = point.country_code ?? '';
+    const replaced =
+      code === EU_POOL
+        ? [...countries].some((country) => EU_POOL_COUNTRIES.has(country))
+        : code === '' ? countries.size > 0 : countries.has(code); // no country: any approved units replace it
+    return point.period >= currentPeriod && !replaced;
+  });
+  const automaticMonths = new Set(kept.map((point) => point.period));
+  const approved = rows.filter((row) => row.units_sold > 0 || !automaticMonths.has(row.forecast_period));
+  return [
+    ...approved.map((row) => ({ ...row, period: row.forecast_period, source: 'forecast' as const })),
+    ...kept.map((point) => ({ ...point, source: 'automatic' as const })),
+  ];
 }
 
 /**
@@ -212,14 +256,17 @@ function parseAthenaPoints(json: unknown): PlanPoint[] {
  * in several approved forecasts at once (sales channels, or countries sharing an EU pool item): they
  * are parts of one plan and are added up. Past months are left out, as the horizon counts from now,
  * unless the request pins a forecast or a calc_period; a plan with only past months doesn't apply.
+ * Months without units come from the automatic run, except in a pinned forecast, shown as it is.
  */
-export function selectPlan(rows: ForecastRow[], selection: PlanSelection): SelectedRun | null {
+export function selectPlan(rows: ForecastRow[], automatic: MonthAmounts[], selection: PlanSelection): SelectedRun | null {
   const pinned = selection.scenarios.some((value) => value.trim().toLowerCase() !== PLAN_DATASET);
   const eligible = rows.filter((row) => {
     if (pinned) return true;
     return selection.calcPeriod ? row.calc_period === selection.calcPeriod : row.forecast_period >= selection.currentPeriod;
   });
   if (eligible.length === 0) return null;
+  // Nothing planned: the automatic run applies as a whole.
+  if (!pinned && automatic.length > 0 && !eligible.some((row) => row.units_sold > 0)) return null;
   const newest = eligible.reduce((a, b) => ((b.updated_at ?? '') > (a.updated_at ?? '') ? b : a));
   return {
     dataset: PLAN_DATASET,
@@ -229,7 +276,11 @@ export function selectPlan(rows: ForecastRow[], selection: PlanSelection): Selec
     updated_at: newest.updated_at,
     forecast_uuids: [...new Set(eligible.map((row) => row.forecast_uuid))].sort(),
     forecast_status: newest.forecast_status,
-    plan: sumByCurrencyPeriod(eligible.map((row) => ({ ...row, period: row.forecast_period }))),
+    plan: sumByCurrencyPeriod(
+      pinned
+        ? eligible.map((row) => ({ ...row, period: row.forecast_period }))
+        : overlayApproved(eligible, automatic, selection.calcPeriod ? '' : selection.currentPeriod),
+    ),
   };
 }
 
@@ -257,7 +308,8 @@ export function buildItemCurrencyRows(
   selection: PlanSelection,
   horizonMonths: number,
 ): ItemCurrencyRow[] {
-  const forecastPlan = selectPlan(planRows, selection);
+  const automatic = parseAthenaPoints(item.auto_plan_json);
+  const forecastPlan = selectPlan(planRows, automatic, selection);
   const run: SelectedRun = forecastPlan ?? {
     dataset: item.sales_forecast_scenario_name == null ? null : String(item.sales_forecast_scenario_name),
     scenario_uuid: item.sales_forecast_scenario_uuid == null ? null : String(item.sales_forecast_scenario_uuid),
@@ -266,9 +318,9 @@ export function buildItemCurrencyRows(
     updated_at: item.forecast_run_updated_at == null ? null : String(item.forecast_run_updated_at),
     forecast_uuids: null,
     forecast_status: null,
-    plan: parseAthenaPoints(item.auto_plan_json),
+    plan: sumByCurrencyPeriod(automatic),
   };
-  const actuals = parseAthenaPoints(item.actuals_json);
+  const actuals = sumByCurrencyPeriod(parseAthenaPoints(item.actuals_json));
   const hasRun = forecastPlan !== null || item.auto_plan_json != null;
   const currencies = [...new Set([...run.plan, ...actuals].map((point) => point.currency))].sort();
   const sku = item.sku ?? (forecastPlan ? planRows.find((row) => row.sku)?.sku ?? null : null);
@@ -331,7 +383,11 @@ export function toDetailRow(
   return {
     ...row.fields,
     forecast_series_json: options.includePlanSeries
-      ? JSON.stringify(row.plan.map((point) => ({ ...seriesPoint(point), seasonality_index: seasonalityIndex(row.fields.seasonality_pattern, point.period) })))
+      ? JSON.stringify(row.plan.map((point) => ({
+          ...seriesPoint(point),
+          seasonality_index: seasonalityIndex(row.fields.seasonality_pattern, point.period),
+          ...(point.source ? { source: point.source } : {}),
+        })))
       : null,
     actuals_series_json: options.includeActuals && row.actuals.length > 0 ? JSON.stringify(row.actuals.map(seriesPoint)) : null,
     forecast_horizon_months: options.horizonMonths,

@@ -204,8 +204,8 @@ test('get_sales_forecast_details: approved forecasts of an item add up and start
   assert.equal(row.forecast_run_updated_at, '2026-12-16 08:00:00.000');
   // DE 100 x 10 + FR 10 x 20, DE 200 x 10 + FR 20 x 20; the past months 2026-11 and 2026-12 don't use up the horizon.
   assert.deepEqual(JSON.parse(String(row.forecast_series_json)), [
-    { period: '2027-01', units_sold: 110, sales_amount: 1200, unit_price: 10.909, seasonality_index: 1 },
-    { period: '2027-02', units_sold: 220, sales_amount: 2400, unit_price: 10.909, seasonality_index: 1 },
+    { period: '2027-01', units_sold: 110, sales_amount: 1200, unit_price: 10.909, seasonality_index: 1, source: 'forecast' },
+    { period: '2027-02', units_sold: 220, sales_amount: 2400, unit_price: 10.909, seasonality_index: 1, source: 'forecast' },
   ]);
   assert.deepEqual(JSON.parse(String(row.actuals_series_json)), [{ period: '2026-11', units_sold: 5, sales_amount: 50, unit_price: 10 }]);
 });
@@ -227,6 +227,42 @@ test('get_sales_forecast_details: a pinned draft shows all its months; calc_peri
   assert.equal(other.fields.sales_forecast_scenario_name, 'rwlt_monthly_plan');
 });
 
+test('get_sales_forecast_details: months without approved units use the automatic forecast of the marketplace', async () => {
+  const rows = await rowsOf([], [1]); // DE has units in 2027-01 and 2027-02 (100, 200), FR too (10, 20); 0 from 2027-03 on
+  const auto = (country: string, period: string, sold: number) => ({ currency: 'EUR', country_code: country, period, units_sold: sold, sales_amount: sold * 5 });
+  const series = (planRows: typeof rows, automatic: unknown[], currentPeriod = '2027-01', scenarios: string[] = []) => {
+    const [row] = details.buildItemCurrencyRows({ ...autoItem, auto_plan_json: JSON.stringify(automatic) }, planRows, { scenarios, currentPeriod }, 3);
+    return JSON.parse(String(details.toDetailRow(row, { ...seriesOptions, horizonMonths: 3 }).forecast_series_json))
+      .map((point: any) => [point.period, point.units_sold, point.source]);
+  };
+  const de = rows.filter((row) => row.country_code === 'DE');
+  const months = ['2027-01', '2027-02', '2027-03'];
+
+  // The EU pool forecast is replaced where any country has units, and used where none has.
+  assert.deepEqual(series(rows, months.map((period) => auto('EU', period, 7))),
+    [['2027-01', 110, 'forecast'], ['2027-02', 220, 'forecast'], ['2027-03', 7, 'automatic']]);
+  // Approved units of a country outside the pool (many items are in both US and EU) leave it alone.
+  const us = rows.filter((row) => row.country_code === 'DE').map((row) => ({ ...row, country_code: 'US' }));
+  assert.deepEqual(series(us, [auto('EU', '2027-01', 7), auto('US', '2027-01', 5)])[0], ['2027-01', 107, 'mixed']);
+  // Another country's automatic forecast stays next to the approved one.
+  assert.deepEqual(series(de, months.flatMap((period) => [auto('DE', period, 7), auto('FR', period, 3)])),
+    [['2027-01', 103, 'mixed'], ['2027-02', 203, 'mixed'], ['2027-03', 10, 'automatic']]);
+  // No automatic value either: 0.
+  assert.deepEqual(series(de, []), [['2027-01', 100, 'forecast'], ['2027-02', 200, 'forecast'], ['2027-03', 0, 'forecast']]);
+  // Months before the forecast starts are automatic, past ones are left out.
+  const fr = rows.filter((row) => row.country_code === 'FR');
+  assert.deepEqual(series(fr, [auto('FR', '2026-11', 1), auto('FR', '2026-12', 2), auto('FR', '2027-01', 3)], '2026-12'),
+    [['2026-12', 2, 'automatic'], ['2027-01', 10, 'forecast'], ['2027-02', 20, 'forecast']]);
+  // Nothing planned from now on: the automatic run as a whole.
+  assert.deepEqual(series(de, [auto('DE', '2027-03', 7)], '2027-03'), [['2027-03', 7, undefined]]);
+  // A sales channel without units doesn't bring the automatic forecast back.
+  const shopify = de.map((row) => ({ ...row, sales_channel: 'Shopify', units_sold: 0, sales_amount: 0 }));
+  assert.deepEqual(series([...de, ...shopify], [auto('DE', '2027-01', 7)])[0], ['2027-01', 100, 'forecast']);
+  // A pinned forecast is shown as stored.
+  assert.deepEqual(series(await rowsOf(['de-draft'], [1]), [auto('DE', '2026-11', 7)], '2027-01', ['de-draft']),
+    [['2026-11', 0, undefined], ['2026-12', 0, undefined], ['2027-01', 999, undefined]]);
+});
+
 test('units without a price: sales are unknown, not 0, and do not distort the unit price of a group', async () => {
   const rows = await rowsOf(['de-approved']);
   assert.match(read.missingPriceWarning(rows) ?? '', /^1 forecast item/);
@@ -235,7 +271,7 @@ test('units without a price: sales are unknown, not 0, and do not distort the un
   const itemRows = [1, 2].flatMap((id) =>
     details.buildItemCurrencyRows({ ...autoItem, inventory_id: id, actuals_json: null }, rows.filter((row) => row.inventory_id === id), selection, 1));
   assert.deepEqual(JSON.parse(String(details.toDetailRow(itemRows[1], seriesOptions).forecast_series_json))[0],
-    { period: '2027-01', units_sold: 1, sales_amount: null, unit_price: null, seasonality_index: 1 });
+    { period: '2027-01', units_sold: 1, sales_amount: null, unit_price: null, seasonality_index: 1, source: 'forecast' });
   const [group] = details.buildGroupedRows(itemRows, ['company'], { limit: 10, horizonMonths: 1, includePlanSeries: true, includeActuals: false });
   assert.deepEqual([group.units_sold, group.sales_amount, group.unit_price], [101, 1000, 10]);
 });
