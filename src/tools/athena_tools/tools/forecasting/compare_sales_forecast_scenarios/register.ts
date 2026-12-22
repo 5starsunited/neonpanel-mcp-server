@@ -7,13 +7,16 @@ import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { athenaBigintArray, athenaVarcharArray, runLakehouseQuery } from '../../supply_chain/lakehouse';
 import {
+  addAmounts,
+  amountFields,
   compareNullable,
-  fetchManualForecastRowsByCompany,
-  groupManualRuns,
-  manualScenarioLabel,
-  matchesScenarioSelector,
-  round,
-  unitPrice,
+  emptyAmounts,
+  expandPlan,
+  loadForecastPlans,
+  loadForecastReferenceSafe,
+  missingPriceWarning,
+  planLabel,
+  type Amounts,
   type ForecastRow,
 } from '../forecast-read';
 
@@ -344,8 +347,9 @@ export function registerForecastingCompareSalesForecastScenariosTool(registry: T
         };
       }
 
-      // A selector matches the dataset / method (rwlt_monthly_plan), scenario uuid, scenario name or
-      // id, or the 'manual:<uuid>' label. scenario_ids, when given, take precedence over the others.
+      // A selector matches the dataset / method (rwlt_monthly_plan), scenario uuid, scenario name or id
+      // of automatic runs, or forecast plans: 'manual' (the approved ones), a forecast uuid or its
+      // 'manual:<uuid>' label. scenario_ids, when given, take precedence over the others.
       const scenarioIds = (Array.isArray(compare.scenario_ids) ? compare.scenario_ids : []).map((id: number) => String(Math.trunc(id)));
       const scenarioSelectors = (
         scenarioIds.length > 0
@@ -445,30 +449,48 @@ export function registerForecastingCompareSalesForecastScenariosTool(registry: T
         isAggregated ? { ...templateVars, ...buildGroupTemplateVars(dims) } : templateVars,
       );
 
-      // ---- Automatic runs and actuals (Athena), selected items, manual forecasts (Forecast API) ----
-      const [autoResult, itemResult, manualByCompany] = await Promise.all([
+      // ---- Automatic runs and actuals (Athena), selected items, forecast plans (NeonPanel API) ----
+      const [autoResult, itemResult, reference, loaded] = await Promise.all([
         runLakehouseQuery(renderedQuery, maxRows),
         runLakehouseQuery(itemsSql, MAX_ITEMS),
-        fetchManualForecastRowsByCompany(context.userToken, allowedCompanyIds, skuList.length === 1 ? { sku: skuList[0] } : {}, warnings),
+        loadForecastReferenceSafe(companyId, warnings),
+        loadForecastPlans(context.userToken, companyId, { selectors: scenarioSelectors, salesChannels }),
       ]);
+      warnings.push(...loaded.warnings);
 
-      const manualRows = selectManualCompareRows(manualByCompany.get(companyId) ?? [], {
-        scenarioSelectors,
-        compareMode,
-        runSelectorType,
-        latestN: Number(compare.run_selector?.n ?? 3),
-        updatedAtFrom: updatedAtFrom.iso,
-        updatedAtTo: updatedAtTo.iso,
-        periodStart,
-        periodEnd,
-        salesChannels,
-      });
       const items = itemResult.rows as Array<Record<string, unknown>>;
-      const manualOutput = isAggregated
-        ? groupManualCompareRows(manualRows, items, dims.map((d) => d.alias))
-        : manualCompareDetailRows(manualRows, items);
+      const selectedItemIds = new Set(items.map((item) => Number(item.inventory_id)));
+      const planRows = selectPlanCompareRows(
+        loaded.plans.flatMap((plan) => expandPlan(plan, reference, selectedItemIds)),
+        {
+          scenarioSelectors,
+          compareMode,
+          runSelectorType,
+          updatedAtFrom: updatedAtFrom.iso,
+          updatedAtTo: updatedAtTo.iso,
+          periodStart,
+          periodEnd,
+        },
+      );
+      const priceWarning = missingPriceWarning(planRows);
+      if (priceWarning) warnings.push(priceWarning);
+      const compared = new Set(planRows.map((row) => row.forecast_uuid));
+      const forecasts = loaded.plans
+        .filter((plan) => compared.has(plan.header.uuid))
+        .map(({ header }) => ({
+          scenario_name: planLabel(header.uuid),
+          forecast_uuid: header.uuid,
+          status: header.status,
+          source: header.source,
+          marketplace: header.marketplace,
+          sales_channel: header.sales_channel,
+          period: header.period,
+        }));
+      const planOutput = isAggregated
+        ? groupPlanCompareRows(planRows, items, dims.map((d) => d.alias))
+        : planCompareDetailRows(planRows, items);
 
-      const rows = mergeCompareRows(autoResult.rows as Array<Record<string, unknown>>, manualOutput, rowLimit)
+      const rows = mergeCompareRows(autoResult.rows as Array<Record<string, unknown>>, planOutput, rowLimit)
         // Defensive: enforce company_id filter client-side.
         .filter((r) => String(r.company_id) === String(companyId));
 
@@ -478,6 +500,7 @@ export function registerForecastingCompareSalesForecastScenariosTool(registry: T
           warnings,
           group_by: isAggregated ? groupBy : undefined,
           applied_compare: compare,
+          forecasts: forecasts.length > 0 ? forecasts : undefined,
           debug_sql: debugSqlEnabled ? renderedQuery : undefined,
         },
       };
@@ -486,65 +509,45 @@ export function registerForecastingCompareSalesForecastScenariosTool(registry: T
 }
 
 // ---------------------------------------------------------------------------
-// Manual forecasts (live NeonPanel Forecast API) in the comparison
+// Forecast plans (live NeonPanel Forecasts API) in the comparison
 // ---------------------------------------------------------------------------
 
 const MAX_ITEMS = 10000;
 
-export type ManualCompareSelection = {
+export type PlanCompareSelection = {
   scenarioSelectors: string[];
   compareMode: string;
   runSelectorType: string;
-  latestN: number;
   updatedAtFrom: string | null;
   updatedAtTo: string | null;
   periodStart: string | null;
   periodEnd: string | null;
-  salesChannels: string[];
 };
 
-/** Manual rows that join the comparison, each labelled with its run (one per manual scenario). */
-export type ManualCompareRow = ForecastRow & { scenario_label: string; run_updated_at: string | null };
-
 /**
- * Each manual scenario is one series 'manual:<scenario_uuid>' with a single run dated by its newest
- * row, so latest_n always keeps it and date_range keeps it when that date is in range.
+ * The plan rows that join the comparison. Each forecast is one series 'manual:<forecast_uuid>' with a
+ * single run, so latest_n always keeps it and date_range keeps it when its last change is in range.
  */
-export function selectManualCompareRows(rows: ForecastRow[], selection: ManualCompareSelection): ManualCompareRow[] {
+export function selectPlanCompareRows(rows: ForecastRow[], selection: PlanCompareSelection): ForecastRow[] {
   if (selection.compareMode === 'runs' && selection.scenarioSelectors.length === 0) return [];
-  if (selection.runSelectorType === 'latest_n' && selection.latestN < 1) return [];
-  const selected: ManualCompareRow[] = [];
-  for (const run of groupManualRuns(rows)) {
-    const label = manualScenarioLabel(run);
-    if (!matchesScenarioSelector(selection.scenarioSelectors, run.rows[0], [label])) continue;
+  return rows.filter((row) => {
     if (selection.runSelectorType === 'date_range') {
-      if (selection.updatedAtFrom && (run.updated_at ?? '') < selection.updatedAtFrom) continue;
-      if (selection.updatedAtTo && (run.updated_at ?? '') >= selection.updatedAtTo) continue;
+      if (selection.updatedAtFrom && (row.updated_at ?? '') < selection.updatedAtFrom) return false;
+      if (selection.updatedAtTo && (row.updated_at ?? '') >= selection.updatedAtTo) return false;
     }
-    for (const row of run.rows) {
-      if (selection.periodStart && row.forecast_period < selection.periodStart) continue;
-      if (selection.periodEnd && row.forecast_period > selection.periodEnd) continue;
-      if (selection.salesChannels.length > 0 && !selection.salesChannels.includes((row.sales_channel ?? '').trim().toLowerCase())) continue;
-      selected.push({ ...row, scenario_label: label, run_updated_at: run.updated_at });
-    }
-  }
-  return selected;
+    return (
+      (!selection.periodStart || row.forecast_period >= selection.periodStart) &&
+      (!selection.periodEnd || row.forecast_period <= selection.periodEnd)
+    );
+  });
 }
 
-type Totals = { units: number; sales: number; inventoryIds: Set<unknown>; skus: Set<unknown> };
-
-function totalsFields(totals: Totals) {
-  return {
-    units_sold: Math.round(totals.units),
-    sales_amount: round(totals.sales, 2),
-    unit_price: unitPrice(totals.units, totals.sales),
-  };
-}
+type Totals = Amounts & { inventoryIds: Set<unknown>; skus: Set<unknown> };
 
 function accumulate<T extends Record<string, unknown>>(
-  rows: ManualCompareRow[],
+  rows: ForecastRow[],
   items: Array<Record<string, unknown>>,
-  keyFields: (item: Record<string, unknown>, row: ManualCompareRow) => T,
+  keyFields: (item: Record<string, unknown>, row: ForecastRow) => T,
 ): Array<{ fields: T; totals: Totals }> {
   const byItem = new Map(items.map((item) => [`${item.company_id}:${item.inventory_id}`, item]));
   const groups = new Map<string, { fields: T; totals: Totals }>();
@@ -555,19 +558,18 @@ function accumulate<T extends Record<string, unknown>>(
     const key = JSON.stringify(fields);
     let group = groups.get(key);
     if (!group) {
-      group = { fields, totals: { units: 0, sales: 0, inventoryIds: new Set(), skus: new Set() } };
+      group = { fields, totals: { ...emptyAmounts(), inventoryIds: new Set(), skus: new Set() } };
       groups.set(key, group);
     }
-    group.totals.units += row.units_sold;
-    group.totals.sales += row.sales_amount;
+    addAmounts(group.totals, row.units_sold, row.sales_amount);
     group.totals.inventoryIds.add(item.inventory_id);
     if (item.sku !== null && item.sku !== undefined) group.totals.skus.add(item.sku);
   }
   return [...groups.values()];
 }
 
-/** Detail rows (one per item x manual scenario x period x currency) of the selected items only. */
-export function manualCompareDetailRows(rows: ManualCompareRow[], items: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+/** Detail rows (one per item x forecast x period) of the selected items only. */
+export function planCompareDetailRows(rows: ForecastRow[], items: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
   return accumulate(rows, items, (item, row) => ({
     company_id: item.company_id,
     inventory_id: item.inventory_id,
@@ -581,19 +583,19 @@ export function manualCompareDetailRows(rows: ManualCompareRow[], items: Array<R
     brand: item.brand,
     snapshot_date: item.snapshot_date,
     series_type: 'forecast',
-    scenario_name: row.scenario_label,
-    run_updated_at: row.run_updated_at,
+    scenario_name: planLabel(row.forecast_uuid),
+    run_updated_at: row.updated_at,
     period: row.forecast_period,
     currency: row.currency,
   })).map(({ fields, totals }) => {
     const { currency, ...rest } = fields;
-    return { ...rest, ...totalsFields(totals), currency };
+    return { ...rest, ...amountFields(totals), currency };
   });
 }
 
-/** Grouped rows of the manual scenarios, in the shape query_grouped.sql returns. */
-export function groupManualCompareRows(
-  rows: ManualCompareRow[],
+/** Grouped rows of the forecast plans, in the shape query_grouped.sql returns. */
+export function groupPlanCompareRows(
+  rows: ForecastRow[],
   items: Array<Record<string, unknown>>,
   dimensionAliases: string[],
 ): Array<Record<string, unknown>> {
@@ -609,26 +611,26 @@ export function groupManualCompareRows(
     return {
       ...fields,
       series_type: 'forecast',
-      scenario_name: row.scenario_label,
-      run_updated_at: row.run_updated_at,
+      scenario_name: planLabel(row.forecast_uuid),
+      run_updated_at: row.updated_at,
       period: row.forecast_period,
       currency: row.currency,
     };
   }).map(({ fields, totals }) => ({
     ...fields,
-    ...totalsFields(totals),
+    ...amountFields(totals),
     inventory_count: totals.inventoryIds.size,
     sku_count: totals.skus.size,
   }));
 }
 
 /**
- * Automatic and manual rows in the comparison's order: the most recent `limit` rows (period DESC,
+ * Automatic and forecast plan rows in the comparison's order: the most recent `limit` rows (period DESC,
  * scenario, series, run DESC), returned chronologically.
  */
 export function mergeCompareRows(
   autoRows: Array<Record<string, unknown>>,
-  manualRows: Array<Record<string, unknown>>,
+  planRows: Array<Record<string, unknown>>,
   limit: number,
 ): Array<Record<string, unknown>> {
   const order = (periodDirection: 'asc' | 'desc') => (a: Record<string, unknown>, b: Record<string, unknown>) =>
@@ -636,5 +638,5 @@ export function mergeCompareRows(
     compareNullable(a.scenario_name, b.scenario_name) ||
     compareNullable(a.series_type, b.series_type) ||
     compareNullable(a.run_updated_at, b.run_updated_at, 'desc');
-  return [...autoRows, ...manualRows].sort(order('desc')).slice(0, limit).sort(order('asc'));
+  return [...autoRows, ...planRows].sort(order('desc')).slice(0, limit).sort(order('asc'));
 }

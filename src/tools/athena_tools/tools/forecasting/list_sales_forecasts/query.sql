@@ -3,7 +3,7 @@
 --   Each row = one distinct run (company_id, calc_period, updated_at, dataset, scenario_uuid).
 -- Source: lh_marts.sales_forecast_all (Athena), the forecasting Glue job's runs and actuals for every
 --   period (deduplicated by the mart; lh_marts.sales_forecast_current keeps only the current and later
---   months). Manual forecasts come live from the NeonPanel Forecast API (register.ts), so the mart's
+--   months). NeonPanel forecasts come live from the NeonPanel Forecasts API (register.ts), so the mart's
 --   manual rows are left out here.
 -- Notes:
 -- - company_id filtering is REQUIRED for authorization.

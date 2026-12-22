@@ -7,13 +7,17 @@ import { loadTextFile } from '../../../runtime/load-assets';
 import { renderSqlTemplate } from '../../../runtime/render-sql';
 import { athenaBigintArray, athenaVarcharArray, runLakehouseQuery } from '../../supply_chain/lakehouse';
 import {
+  addAmounts,
+  amountFields,
   compareNullable,
-  fetchManualForecastRowsByCompany,
-  groupManualRuns,
-  matchesScenarioSelector,
+  emptyAmounts,
+  expandPlan,
+  loadForecastPlans,
+  loadForecastReferenceSafe,
+  missingPriceWarning,
   parseJsonArray,
-  round,
-  unitPrice,
+  PLAN_DATASET,
+  type Amounts,
   type ForecastRow,
 } from '../forecast-read';
 
@@ -151,10 +155,10 @@ async function getAllowedCompanyIds(requestedCompanyId: number | undefined, cont
 
 
 // ---------------------------------------------------------------------------
-// Plan assembly: automatic plan (Athena) with manual forecasts (Forecast API) laid over it
+// Plan assembly: automatic plan (Athena) with forecast plans (NeonPanel Forecasts API) laid over it
 // ---------------------------------------------------------------------------
 
-type PlanPoint = { currency: string; period: string; units_sold: number; sales_amount: number };
+type PlanPoint = { currency: string; period: string } & Amounts;
 
 type SelectedRun = {
   dataset: string | null;
@@ -162,56 +166,70 @@ type SelectedRun = {
   scenario_id: number | null;
   calc_period: string | null;
   updated_at: string | null;
+  forecast_uuids: string[] | null;
+  forecast_status: string | null;
   plan: PlanPoint[];
 };
 
-export type ManualSelection = { scenarios: string[]; calcPeriod?: string; salesChannels: string[]; countryCodes: string[] };
+export type PlanSelection = {
+  /** tool_specific.scenario_uuid, if given. */
+  scenarios: string[];
+  calcPeriod?: string;
+  /** The current month, YYYY-MM. */
+  currentPeriod: string;
+};
+
+type MonthAmounts = { currency: string | null; period: string; units_sold: number; sales_amount: number | null };
 
 /** Per (currency, period) totals, sorted by period. */
-function sumByCurrencyPeriod(points: PlanPoint[]): PlanPoint[] {
+function sumByCurrencyPeriod(points: MonthAmounts[]): PlanPoint[] {
   const totals = new Map<string, PlanPoint>();
   for (const point of points) {
     const currency = point.currency ?? 'UNKNOWN';
     const key = `${currency}\u0000${point.period}`;
-    const total = totals.get(key) ?? { currency, period: point.period, units_sold: 0, sales_amount: 0 };
-    total.units_sold += Number(point.units_sold ?? 0) || 0;
-    total.sales_amount += Number(point.sales_amount ?? 0) || 0;
+    const total = totals.get(key) ?? { currency, period: point.period, ...emptyAmounts() };
+    addAmounts(total, point.units_sold, point.sales_amount);
     totals.set(key, total);
   }
   return [...totals.values()].sort((a, b) => a.period.localeCompare(b.period));
 }
 
-/**
- * The item's manual plan, if any: the newest manual scenario run among the rows that pass the run
- * selection (scenario, calc_period) and the sales channel / country filters. A manual forecast
- * outranks any automatic run regardless of age, the precedence selected_sales_forecast applies.
- */
-export function selectManualRun(rows: ForecastRow[], selection: ManualSelection): SelectedRun | null {
-  const eligible = rows.filter(
-    (row) =>
-      matchesScenarioSelector(selection.scenarios, row) &&
-      (selection.salesChannels.length === 0 || selection.salesChannels.includes((row.sales_channel ?? '').trim().toLowerCase())) &&
-      (selection.countryCodes.length === 0 || selection.countryCodes.includes((row.country_code ?? '').trim().toLowerCase())),
+/** The {currency, period, units_sold, sales_amount} arrays of query.sql. */
+function parseAthenaPoints(json: unknown): PlanPoint[] {
+  return sumByCurrencyPeriod(
+    parseJsonArray<Record<string, unknown>>(json).map((point) => ({
+      currency: point.currency == null ? null : String(point.currency),
+      period: String(point.period),
+      units_sold: Number(point.units_sold ?? 0) || 0,
+      sales_amount: Number(point.sales_amount ?? 0) || 0,
+    })),
   );
-  const runs = groupManualRuns(eligible)
-    .filter((run) => !selection.calcPeriod || run.calc_period === selection.calcPeriod)
-    .sort(
-      (a, b) =>
-        (b.calc_period ?? '').localeCompare(a.calc_period ?? '') ||
-        (b.updated_at ?? '').localeCompare(a.updated_at ?? '') ||
-        compareNullable(a.scenario_id, b.scenario_id),
-    );
-  const run = runs[0];
-  if (!run) return null;
+}
+
+/**
+ * The item's forecast plan, if any, from the rows of the forecasts the request selected. It outranks
+ * any automatic run regardless of age, the precedence selected_sales_forecast applies. An item can be
+ * in several approved forecasts at once (sales channels, or countries sharing an EU pool item): they
+ * are parts of one plan and are added up. Past months are left out, as the horizon counts from now,
+ * unless the request pins a forecast or a calc_period; a plan with only past months doesn't apply.
+ */
+export function selectPlan(rows: ForecastRow[], selection: PlanSelection): SelectedRun | null {
+  const pinned = selection.scenarios.some((value) => value.trim().toLowerCase() !== PLAN_DATASET);
+  const eligible = rows.filter((row) => {
+    if (pinned) return true;
+    return selection.calcPeriod ? row.calc_period === selection.calcPeriod : row.forecast_period >= selection.currentPeriod;
+  });
+  if (eligible.length === 0) return null;
+  const newest = eligible.reduce((a, b) => ((b.updated_at ?? '') > (a.updated_at ?? '') ? b : a));
   return {
-    dataset: 'manual',
-    scenario_uuid: run.scenario_uuid,
-    scenario_id: run.scenario_id,
-    calc_period: run.calc_period,
-    updated_at: run.updated_at,
-    plan: sumByCurrencyPeriod(
-      run.rows.map((row) => ({ currency: row.currency ?? 'UNKNOWN', period: row.forecast_period, units_sold: row.units_sold, sales_amount: row.sales_amount })),
-    ),
+    dataset: PLAN_DATASET,
+    scenario_uuid: newest.scenario_uuid,
+    scenario_id: newest.scenario_id,
+    calc_period: newest.calc_period,
+    updated_at: newest.updated_at,
+    forecast_uuids: [...new Set(eligible.map((row) => row.forecast_uuid))].sort(),
+    forecast_status: newest.forecast_status,
+    plan: sumByCurrencyPeriod(eligible.map((row) => ({ ...row, period: row.forecast_period }))),
   };
 }
 
@@ -231,27 +249,29 @@ export type ItemCurrencyRow = {
 
 /**
  * Splits an item row of query.sql by currency (one row per currency of its plan or actuals, or a
- * single 'UNKNOWN' row) and picks its plan: the manual run if one exists, else the automatic run.
+ * single 'UNKNOWN' row) and picks its plan: the forecast plan if one applies, else the automatic run.
  */
 export function buildItemCurrencyRows(
   item: Record<string, unknown>,
-  manualRows: ForecastRow[],
-  selection: ManualSelection,
+  planRows: ForecastRow[],
+  selection: PlanSelection,
   horizonMonths: number,
 ): ItemCurrencyRow[] {
-  const manual = selectManualRun(manualRows, selection);
-  const run: SelectedRun = manual ?? {
+  const forecastPlan = selectPlan(planRows, selection);
+  const run: SelectedRun = forecastPlan ?? {
     dataset: item.sales_forecast_scenario_name == null ? null : String(item.sales_forecast_scenario_name),
     scenario_uuid: item.sales_forecast_scenario_uuid == null ? null : String(item.sales_forecast_scenario_uuid),
     scenario_id: item.sales_forecast_scenario_id == null ? null : Number(item.sales_forecast_scenario_id),
     calc_period: item.forecast_run_period == null ? null : String(item.forecast_run_period),
     updated_at: item.forecast_run_updated_at == null ? null : String(item.forecast_run_updated_at),
-    plan: sumByCurrencyPeriod(parseJsonArray<PlanPoint>(item.auto_plan_json)),
+    forecast_uuids: null,
+    forecast_status: null,
+    plan: parseAthenaPoints(item.auto_plan_json),
   };
-  const actuals = sumByCurrencyPeriod(parseJsonArray<PlanPoint>(item.actuals_json));
-  const hasRun = manual !== null || item.auto_plan_json != null;
+  const actuals = parseAthenaPoints(item.actuals_json);
+  const hasRun = forecastPlan !== null || item.auto_plan_json != null;
   const currencies = [...new Set([...run.plan, ...actuals].map((point) => point.currency))].sort();
-  const sku = item.sku ?? (manual ? manualRows.find((row) => row.sku)?.sku ?? null : null);
+  const sku = item.sku ?? (forecastPlan ? planRows.find((row) => row.sku)?.sku ?? null : null);
 
   return (currencies.length > 0 ? currencies : ['UNKNOWN']).map((currency) => ({
     fields: {
@@ -292,6 +312,8 @@ export function buildItemCurrencyRows(
       snapshot_date: item.snapshot_date,
       forecast_run_period: hasRun ? run.calc_period : null,
       forecast_run_updated_at: hasRun ? run.updated_at : null,
+      forecast_uuids: run.forecast_uuids,
+      forecast_status: run.forecast_status,
     },
     plan: run.plan.filter((point) => point.currency === currency).slice(0, horizonMonths),
     actuals: actuals.filter((point) => point.currency === currency),
@@ -299,12 +321,7 @@ export function buildItemCurrencyRows(
 }
 
 function seriesPoint(point: PlanPoint) {
-  return {
-    period: point.period,
-    units_sold: Math.round(point.units_sold),
-    sales_amount: round(point.sales_amount, 2),
-    unit_price: unitPrice(point.units_sold, point.sales_amount),
-  };
+  return { period: point.period, ...amountFields(point) };
 }
 
 export function toDetailRow(
@@ -366,9 +383,8 @@ export function buildGroupedRows(
   const groups = new Map<string, Group>();
   const num = (value: unknown) => Number(value ?? 0) || 0;
   const add = (target: Map<string, PlanPoint>, point: PlanPoint) => {
-    const total = target.get(point.period) ?? { currency: point.currency, period: point.period, units_sold: 0, sales_amount: 0 };
-    total.units_sold += point.units_sold;
-    total.sales_amount += point.sales_amount;
+    const total = target.get(point.period) ?? { currency: point.currency, period: point.period, ...emptyAmounts() };
+    addAmounts(total, point.units_sold, point.sales_amount, point.priced_units);
     target.set(point.period, total);
   };
 
@@ -458,7 +474,7 @@ export function registerForecastingGetSalesForecastDetailsTool(registry: ToolReg
 
   registry.register({
     name: 'forecasting_get_sales_forecast_details',
-    description: 'Get forecast plan details per item. By default returns the latest forecast run (a manual forecast outranks automatic runs); optionally pin to a specific run via scenario_uuid + calc_period (query envelope).',
+    description: 'Get forecast plan details per item. By default returns the approved NeonPanel forecast of the item, else its latest automatic run; optionally pin to a specific run via scenario_uuid + calc_period, or to a forecast (a draft included) by its uuid (query envelope).',
     isConsequential: false,
     inputSchema,
     outputSchema: specJson?.outputSchema ?? fallbackOutputSchema,
@@ -523,7 +539,11 @@ export function registerForecastingGetSalesForecastDetailsTool(registry: ToolReg
       const runScenarios = toolSpecific.scenario_uuid?.trim() ? [toolSpecific.scenario_uuid.trim()] : [];
       const salesChannels = ((filters.sales_channel ?? []) as unknown[]).map((s) => String(s).trim().toLowerCase()).filter((s) => s.length > 0);
       const countryCodes = ((filters.country_code ?? []) as unknown[]).map((c) => String(c).trim().toLowerCase()).filter((c) => c.length > 0);
-      const manualSelection: ManualSelection = { scenarios: runScenarios, calcPeriod: toolSpecific.calc_period, salesChannels, countryCodes };
+      const planSelection: PlanSelection = {
+        scenarios: runScenarios,
+        calcPeriod: toolSpecific.calc_period,
+        currentPeriod: new Date().toISOString().slice(0, 7),
+      };
 
       // Grouped totals cover every matching item, so the item query is not cut to the top N.
       const itemLimit = isAggregated ? MAX_SNAPSHOT_ITEMS : limitTopN;
@@ -553,25 +573,36 @@ export function registerForecastingGetSalesForecastDetailsTool(registry: ToolReg
         warnings.push(`Grouped totals cover the first ${MAX_SNAPSHOT_ITEMS} items only; narrow the filters.`);
       }
 
-      // ---- Manual forecasts (live NeonPanel Forecast API) for the companies of the result ----
-      const manualByCompany = await fetchManualForecastRowsByCompany(
-        context.userToken,
-        [...new Set(items.map((row) => Number(row.company_id)))],
-        skuList.length === 1 ? { sku: skuList[0] } : {},
-        warnings,
-      );
-      const manualByItem = new Map<string, ForecastRow[]>();
-      for (const [rowCompanyId, rows] of manualByCompany) {
-        for (const row of rows) {
-          const key = `${rowCompanyId}:${row.inventory_id}`;
-          const list = manualByItem.get(key);
-          if (list) list.push(row);
-          else manualByItem.set(key, [row]);
-        }
+      // ---- Forecast plans (live NeonPanel Forecasts API) for the companies of the result ----
+      const inventoryIdsByCompany = new Map<number, Set<number>>();
+      for (const item of items) {
+        const id = Number(item.company_id);
+        inventoryIdsByCompany.set(id, (inventoryIdsByCompany.get(id) ?? new Set<number>()).add(Number(item.inventory_id)));
+      }
+      const planRows = (
+        await Promise.all(
+          [...inventoryIdsByCompany].map(async ([id, inventoryIds]) => {
+            const [reference, loaded] = await Promise.all([
+              loadForecastReferenceSafe(id, warnings),
+              loadForecastPlans(context.userToken, id, { selectors: runScenarios, countryCodes, salesChannels }),
+            ]);
+            warnings.push(...loaded.warnings);
+            return loaded.plans.flatMap((plan) => expandPlan(plan, reference, inventoryIds));
+          }),
+        )
+      ).flat();
+      const priceWarning = missingPriceWarning(planRows);
+      if (priceWarning) warnings.push(priceWarning);
+      const planRowsByItem = new Map<string, ForecastRow[]>();
+      for (const row of planRows) {
+        const key = `${row.company_id}:${row.inventory_id}`;
+        const list = planRowsByItem.get(key);
+        if (list) list.push(row);
+        else planRowsByItem.set(key, [row]);
       }
 
       const itemCurrencyRows = items.flatMap((item) =>
-        buildItemCurrencyRows(item, manualByItem.get(`${Number(item.company_id)}:${Number(item.inventory_id)}`) ?? [], manualSelection, horizonMonths),
+        buildItemCurrencyRows(item, planRowsByItem.get(`${Number(item.company_id)}:${Number(item.inventory_id)}`) ?? [], planSelection, horizonMonths),
       );
       const seriesOptions = {
         horizonMonths,
