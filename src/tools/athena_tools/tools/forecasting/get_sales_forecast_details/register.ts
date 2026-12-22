@@ -269,7 +269,7 @@ export function selectPlan(rows: ForecastRow[], automatic: MonthAmounts[], selec
   if (!pinned && automatic.length > 0 && !eligible.some((row) => row.units_sold > 0)) return null;
   const newest = eligible.reduce((a, b) => ((b.updated_at ?? '') > (a.updated_at ?? '') ? b : a));
   return {
-    dataset: PLAN_DATASET,
+    dataset: newest.dataset,
     scenario_uuid: newest.scenario_uuid,
     scenario_id: newest.scenario_id,
     calc_period: newest.calc_period,

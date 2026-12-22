@@ -10,6 +10,7 @@ import {
   addAmounts,
   addMonths,
   emptyAmounts,
+  forecastDataset,
   formatTimestamp,
   isPinnedForecast,
   loadForecastPlans,
@@ -266,7 +267,8 @@ export type ForecastRunSummary = {
 const PLAN_MONTHS = 24;
 
 /**
- * One run per forecast: the approved ones (or the requested statuses) and any asked for by uuid.
+ * One run per forecast: the approved plans (or the requested statuses) and any asked for by uuid. The
+ * forecasting job's own forecasts are listed by status or uuid only: their runs come from the Lakehouse.
  * Totals need the items, which are read for approved and pinned forecasts only.
  */
 export function listForecastRuns(
@@ -279,10 +281,10 @@ export function listForecastRuns(
   const planByUuid = new Map(plans.map((plan) => [plan.header.uuid, plan]));
   const matching = headers.filter((header) => matchesHeaderFilters(header, filters));
   // A status asks for all forecasts in it, unless the selectors name something else.
-  const anyPlan = filters.selectors.length === 0 || filters.selectors.some((value) => value.toLowerCase() === PLAN_DATASET);
+  const datasets = new Set(filters.selectors.map((value) => value.toLowerCase()));
   const listed = filters.statuses.length === 0
     ? selectForecasts(matching, filters.selectors)
-    : matching.filter((header) => filters.statuses.includes(header.status) && (anyPlan || isPinnedForecast(header, filters.selectors)));
+    : matching.filter((header) => filters.statuses.includes(header.status) && (datasets.size === 0 || datasets.has(forecastDataset(header)) || isPinnedForecast(header, filters.selectors)));
   return listed.map((header) => summarizeForecast(header, planByUuid.get(header.uuid), reference, companyId));
 }
 
@@ -298,7 +300,7 @@ function summarizeForecast(
     company_id: companyId,
     calc_period: updatedAt?.slice(0, 7),
     updated_at: updatedAt,
-    dataset: PLAN_DATASET,
+    dataset: forecastDataset(header),
     item_count: header.items_count ?? plan?.items.length,
     period_count: PLAN_MONTHS,
     period_start: header.period,

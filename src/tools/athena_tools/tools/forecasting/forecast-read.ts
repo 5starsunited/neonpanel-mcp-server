@@ -12,6 +12,7 @@ import { getForecast, listForecastHeaders, type ForecastHeader, type ForecastIte
  * - Forecast plans: the NeonPanel Forecasts API (Aurora forecasts_v2), read live so an approval shows
  *   up at once. Only an approved forecast is the plan of its marketplace and sales channel and outranks
  *   the automatic runs; a draft or superseded one is read only when it is asked for by its uuid. The
+ *   forecasting job writes its results there too: those are automatic runs, see isAutomaticForecast. The
  *   mart's own copy of them (dataset 'manual') is never read, so nothing is counted twice.
  */
 
@@ -20,6 +21,7 @@ export type ForecastRow = {
   company_id: number;
   forecast_uuid: string;
   forecast_status: ForecastStatus;
+  dataset: ForecastDataset;
   inventory_id: number;
   sku: string | null;
   country_code: string;
@@ -91,6 +93,24 @@ export function formatTimestamp(value: unknown): string | null {
 
 /** The dataset name of forecast plans in the tools' output and selectors, as in the Lakehouse marts. */
 export const PLAN_DATASET = 'manual';
+/** The dataset name of the forecasting job's forecasts in the NeonPanel API, when one is asked for. */
+export const AUTO_DATASET = 'auto';
+export type ForecastDataset = typeof PLAN_DATASET | typeof AUTO_DATASET;
+
+/**
+ * Whether a forecast is the forecasting job's own: calculated, and not approved by a person. The job
+ * approves its latest forecast where no person's plan is approved, but that makes it no more than the
+ * automatic run the Lakehouse already has: it must not outrank automatic runs or be listed twice. The
+ * job creates and approves as the same system user (or none). The Lakehouse marts use the same rule.
+ */
+export function isAutomaticForecast(header: ForecastHeader): boolean {
+  const approver = header.approved_by?.id ?? null;
+  return header.source === 'auto' && header.author_type === 'system' && (approver === null || approver === (header.user?.id ?? null));
+}
+
+export function forecastDataset(header: ForecastHeader): ForecastDataset {
+  return isAutomaticForecast(header) ? AUTO_DATASET : PLAN_DATASET;
+}
 
 /** A forecast with its items. */
 export type ForecastPlan = { company_id: number; header: ForecastHeader; items: ForecastItem[] };
@@ -102,25 +122,27 @@ export function addMonths(period: string, offset: number): string {
 }
 
 /** The label of a forecast in the comparison output, also accepted as a selector. */
-export function planLabel(uuid: string): string {
-  return `${PLAN_DATASET}:${uuid}`;
+export function planLabel(uuid: string, dataset: ForecastDataset = PLAN_DATASET): string {
+  return `${dataset}:${uuid}`;
 }
 
 /**
- * The forecasts a request asks for. Without selectors: the approved ones. 'manual' is the approved
- * ones too; a forecast uuid (or 'manual:<uuid>') is that forecast in any status. Any other selector
+ * The forecasts a request asks for. Without selectors: the approved plans. 'manual' is the approved
+ * plans too; a forecast uuid (or its 'manual:<uuid>' / 'auto:<uuid>' label) is that forecast in any status. Any other selector
  * (method, scenario name / id / uuid) names automatic runs: the scenario of a plan's item only tells
  * how it was forecast, and by default is the same system scenario the automatic runs use.
  */
 export function selectForecasts(headers: ForecastHeader[], selectors: string[]): ForecastHeader[] {
   const wanted = new Set(selectors.map((value) => value.trim().toLowerCase()).filter((value) => value.length > 0));
   const approved = wanted.size === 0 || wanted.has(PLAN_DATASET);
-  return headers.filter((header) => (approved && header.status === 'approved') || isPinned(header, wanted));
+  return headers.filter(
+    (header) => (approved && header.status === 'approved' && !isAutomaticForecast(header)) || isPinned(header, wanted),
+  );
 }
 
 function isPinned(header: ForecastHeader, wanted: Set<string>): boolean {
   const uuid = header.uuid.toLowerCase();
-  return wanted.has(uuid) || wanted.has(planLabel(uuid));
+  return wanted.has(uuid) || wanted.has(planLabel(uuid)) || wanted.has(planLabel(uuid, AUTO_DATASET));
 }
 
 /** Whether one of the selectors is the uuid of this forecast. */
@@ -129,17 +151,18 @@ export function isPinnedForecast(header: ForecastHeader, selectors: string[]): b
 }
 
 /**
- * Drafts of plans that have no approved forecast: the user may expect their numbers to apply.
+ * People's drafts where no person's plan is approved: the user may expect their numbers to apply.
  * Null when there are none.
  */
 export function unapprovedDraftsWarning(headers: ForecastHeader[]): string | null {
   const planKey = (header: ForecastHeader) => `${header.marketplace}|${header.sales_channel ?? ''}`.toLowerCase();
-  const approved = new Set(headers.filter((header) => header.status === 'approved').map(planKey));
-  const drafts = headers.filter((header) => header.status === 'draft' && !approved.has(planKey(header)));
+  const manual = headers.filter((header) => !isAutomaticForecast(header));
+  const approved = new Set(manual.filter((header) => header.status === 'approved').map(planKey));
+  const drafts = manual.filter((header) => header.status === 'draft' && !approved.has(planKey(header)));
   if (drafts.length === 0) return null;
   const shown = drafts.slice(0, 5).map((header) => `${header.uuid} (${header.marketplace} ${header.sales_channel ?? ''} from ${header.period})`);
   const more = drafts.length > shown.length ? ` and ${drafts.length - shown.length} more` : '';
-  return `Not applied: ${drafts.length} draft forecast(s) with no approved forecast for their marketplace and sales channel. Only an approved forecast overrides the automatic one. Drafts: ${shown.join(', ')}${more}.`;
+  return `Not applied: ${drafts.length} draft forecast(s) with no approved manual forecast for their marketplace and sales channel. Only an approved forecast overrides the automatic one. Drafts: ${shown.join(', ')}${more}.`;
 }
 
 const PARALLEL_READS = 4;
@@ -208,7 +231,7 @@ export async function loadForecastPlans(
   }
   for (const selector of request.selectors) {
     const value = selector.trim().toLowerCase();
-    if (value.startsWith(`${PLAN_DATASET}:`) && !matching.some((header) => planLabel(header.uuid.toLowerCase()) === value)) {
+    if (/^(manual|auto):/.test(value) && !matching.some((header) => isPinnedForecast(header, [value]))) {
       warnings.push(`No forecast ${selector.trim()} in company ${companyId} for the given filters.`);
     }
   }
@@ -229,6 +252,7 @@ export function expandPlan(plan: ForecastPlan, reference: ForecastReference | nu
         company_id: plan.company_id,
         forecast_uuid: header.uuid,
         forecast_status: header.status,
+        dataset: forecastDataset(header),
         inventory_id: item.inventory_id,
         sku: nullableString(item.sku),
         country_code: header.marketplace.toUpperCase(),

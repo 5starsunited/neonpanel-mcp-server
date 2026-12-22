@@ -122,7 +122,7 @@
               "scenario_uuids": {
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Optional: scenario identifier(s) to include, case-insensitive: an automatic method slug (e.g. 'rwlt_monthly_plan'), a scenario uuid, 'manual' for the approved NeonPanel forecasts, a forecast_uuid in any status (from forecasting_list_sales_forecasts), or a 'manual:<forecast_uuid>' label from a previous result. Combined with scenario_names."
+                "description": "Optional: scenario identifier(s) to include, case-insensitive: an automatic method slug (e.g. 'rwlt_monthly_plan'), a scenario uuid, 'manual' for the approved NeonPanel forecasts of people, a forecast_uuid in any status (from forecasting_list_sales_forecasts), or a 'manual:<forecast_uuid>' / 'auto:<forecast_uuid>' label from a previous result. Combined with scenario_names."
               },
               "scenario_names": {
                 "type": "array",
