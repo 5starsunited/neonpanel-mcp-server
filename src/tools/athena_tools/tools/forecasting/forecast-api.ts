@@ -19,6 +19,10 @@ export type ForecastHeader = {
   parent_uuid: string | null;
   items_count: number | null;
   origin: string | null;
+  /** user, ai or system (a system client, e.g. the forecasting job). */
+  author_type?: string | null;
+  user?: { id: number } | null;
+  approved_by?: { id: number } | null;
   updated_at: string | null;
 };
 

@@ -12,6 +12,7 @@ import {
   compareNullable,
   emptyAmounts,
   expandPlan,
+  forecastDataset,
   loadForecastPlans,
   loadForecastReferenceSafe,
   missingPriceWarning,
@@ -478,7 +479,7 @@ export function registerForecastingCompareSalesForecastScenariosTool(registry: T
       const forecasts = loaded.plans
         .filter((plan) => compared.has(plan.header.uuid))
         .map(({ header }) => ({
-          scenario_name: planLabel(header.uuid),
+          scenario_name: planLabel(header.uuid, forecastDataset(header)),
           forecast_uuid: header.uuid,
           status: header.status,
           source: header.source,
@@ -583,7 +584,7 @@ export function planCompareDetailRows(rows: ForecastRow[], items: Array<Record<s
     brand: item.brand,
     snapshot_date: item.snapshot_date,
     series_type: 'forecast',
-    scenario_name: planLabel(row.forecast_uuid),
+    scenario_name: planLabel(row.forecast_uuid, row.dataset),
     run_updated_at: row.updated_at,
     period: row.forecast_period,
     currency: row.currency,
@@ -611,7 +612,7 @@ export function groupPlanCompareRows(
     return {
       ...fields,
       series_type: 'forecast',
-      scenario_name: planLabel(row.forecast_uuid),
+      scenario_name: planLabel(row.forecast_uuid, row.dataset),
       run_updated_at: row.updated_at,
       period: row.forecast_period,
       currency: row.currency,

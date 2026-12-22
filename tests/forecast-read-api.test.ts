@@ -24,6 +24,16 @@ const forecasts: Record<string, Fixture[]> = {
     { header: header('de-draft', { status: 'draft', parent_uuid: 'de-approved' }), items: [item(1, months(0, 0, 999))] },
     { header: header('us-draft', { status: 'draft', marketplace: 'US', currency: 'USD', period: '2027-01' }), items: [item(3, months(7))] },
   ],
+  // The forecasting job's forecasts next to people's.
+  'cu-12': [
+    { header: header('job-us', { source: 'auto', author_type: 'system', user: { id: 1 }, marketplace: 'US', approved_by: { id: 1 } }), items: [item(1, months(1, 1, 50))] },
+    { header: header('job-ca', { source: 'auto', author_type: 'system', marketplace: 'CA' }), items: [item(1, months(1, 1, 60))] },
+    { header: header('chosen-uk', { source: 'auto', author_type: 'system', user: { id: 1 }, marketplace: 'UK', approved_by: { id: 5 } }), items: [item(1, months(1, 1, 70))] },
+    { header: header('person-eu', { marketplace: 'EU', user: { id: 5 }, approved_by: { id: 5 } }), items: [item(1, months(1, 1, 80))] },
+    { header: header('job-eu-draft', { source: 'auto', author_type: 'system', marketplace: 'EU', status: 'draft' }), items: [item(1, months(1, 1, 90))] },
+    { header: header('job-mx-draft', { source: 'auto', author_type: 'system', marketplace: 'MX', status: 'draft' }), items: [item(1, months(1))] },
+    { header: header('person-us-draft', { marketplace: 'US', status: 'draft' }), items: [item(1, months(1))] },
+  ],
   'cu-10': [{ header: header('ok'), items: [item(1, months(1, 1, 1))] }, { header: header('broken', { marketplace: 'FR' }), items: [] }],
 };
 
@@ -37,8 +47,8 @@ const server = http.createServer((req, res) => {
   if (url.pathname === '/api/v1/companies') {
     // 63 companies, 60 per page: company 9 is on page 2.
     const all = [
-      { id: 7, uuid: 'cu-7' }, { id: 8, uuid: 'cu-8' }, { id: 10, uuid: 'cu-10' }, { id: 11, uuid: 'cu-11' },
-      ...Array.from({ length: 58 }, (_, i) => ({ id: 100 + i, uuid: `cu-${100 + i}` })), { id: 9, uuid: 'cu-9' },
+      { id: 7, uuid: 'cu-7' }, { id: 8, uuid: 'cu-8' }, { id: 10, uuid: 'cu-10' }, { id: 11, uuid: 'cu-11' }, { id: 12, uuid: 'cu-12' },
+      ...Array.from({ length: 57 }, (_, i) => ({ id: 100 + i, uuid: `cu-${100 + i}` })), { id: 9, uuid: 'cu-9' },
     ];
     const page = Number(url.searchParams.get('page') ?? 1);
     return send(200, { data: all.slice((page - 1) * 60, page * 60) });
@@ -153,6 +163,41 @@ test('selectors: a uuid pins any status, manual means approved, scenarios mean a
   assert.deepEqual(french.plans.map((plan) => plan.header.uuid), ['fr-approved']);
 });
 
+test("the job's own approved forecasts are automatic runs, not plans", async () => {
+  const load = (...selectors: string[]) => read.loadForecastPlans('t', 12, { selectors });
+  const uuids = async (...selectors: string[]) => (await load(...selectors)).plans.map((plan) => plan.header.uuid);
+  // A forecast the job calculated but a person approved is a plan; so is one of the EU marketplace.
+  assert.deepEqual(await uuids(), ['chosen-uk', 'person-eu']);
+  assert.deepEqual(await uuids('manual'), ['chosen-uk', 'person-eu']);
+  assert.deepEqual(await uuids('job-us'), ['job-us']);
+  assert.deepEqual(await uuids('auto:job-ca'), ['job-ca']);
+  // The person's US draft is reported although the job approved a US forecast; the job's drafts are not.
+  const { headers, plans, warnings } = await load();
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /1 draft forecast\(s\).*person-us-draft/);
+  assert.match((await load('auto:nope')).warnings[0], /No forecast auto:nope/);
+
+  const listed = (selectors: string[], statuses: string[]) =>
+    list.listForecastRuns(headers, plans, reference, 12, { selectors, statuses, countryCodes: [], salesChannels: [] })
+      .map((run) => `${run.dataset}:${run.forecast_uuid}`);
+  assert.deepEqual(listed([], []), ['manual:chosen-uk', 'manual:person-eu']);
+  assert.deepEqual(listed([], ['approved']), ['auto:job-us', 'auto:job-ca', 'manual:chosen-uk', 'manual:person-eu']);
+  assert.deepEqual(listed(['manual'], ['draft']), ['manual:person-us-draft']);
+  assert.deepEqual(listed(['auto'], ['draft']), ['auto:job-eu-draft', 'auto:job-mx-draft']);
+
+  // Pinned, it keeps its own name in the details and in the comparison.
+  const rows = (await load('job-us')).plans.flatMap((plan) => read.expandPlan(plan, reference));
+  assert.equal(details.selectPlan(rows, [], { scenarios: ['job-us'], currentPeriod: '2027-01' })?.dataset, 'auto');
+  assert.equal(compare.planCompareDetailRows(rows, [{ company_id: 12, inventory_id: 1 }])[0].scenario_name, 'auto:job-us');
+});
+
+test('an approved EU forecast replaces the automatic EU pool forecast', async () => {
+  const rows = (await read.loadForecastPlans('t', 12, { selectors: ['person-eu'] })).plans.flatMap((plan) => read.expandPlan(plan, reference));
+  const automatic = [{ currency: 'EUR', country_code: 'EU', period: '2027-01', units_sold: 7, sales_amount: 70 }];
+  const run = details.selectPlan(rows, automatic, { scenarios: [], currentPeriod: '2027-01' });
+  assert.deepEqual(run?.plan.filter((point) => point.period === '2027-01').map((point) => [point.units_sold, point.source]), [[80, 'forecast']]);
+});
+
 test('units become months counted from the period, across year ends', async () => {
   assert.equal(read.addMonths('2026-11', 1), '2026-12');
   assert.equal(read.addMonths('2026-11', 2), '2027-01');
@@ -161,7 +206,7 @@ test('units become months counted from the period, across year ends', async () =
   assert.equal(rows.length, 24);
   assert.equal(rows.at(-1)?.forecast_period, '2028-10');
   assert.deepEqual(rows[2], {
-    company_id: 7, forecast_uuid: 'de-approved', forecast_status: 'approved', inventory_id: 1, sku: 'SKU-1', country_code: 'DE',
+    company_id: 7, forecast_uuid: 'de-approved', forecast_status: 'approved', dataset: 'manual', inventory_id: 1, sku: 'SKU-1', country_code: 'DE',
     sales_channel: 'Amazon', forecast_period: '2027-01', units_sold: 100, sales_amount: 1000, currency: 'EUR',
     scenario_uuid: 'rwlt_monthly_plan', scenario_id: 42, scenario_name: 'Recency-Weighted Growth', calc_period: '2026-12',
     updated_at: '2026-12-15 09:30:00.000',

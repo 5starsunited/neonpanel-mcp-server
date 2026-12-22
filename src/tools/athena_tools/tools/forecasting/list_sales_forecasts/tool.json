@@ -25,7 +25,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Filter by dataset/scenario (case-insensitive): method slug or dataset (e.g. 'rwlt_monthly_plan', 'actual'), scenario uuid, scenario name or numeric scenario id of automatic runs; 'manual' for the approved NeonPanel forecasts, or a forecast_uuid."
+                "description": "Filter by dataset/scenario (case-insensitive): method slug or dataset (e.g. 'rwlt_monthly_plan', 'actual'), scenario uuid, scenario name or numeric scenario id of automatic runs; 'manual' for the approved NeonPanel forecasts of people, or a forecast_uuid."
               },
               "marketplace": {
                 "type": "array",
@@ -66,7 +66,7 @@
                     "superseded"
                   ]
                 },
-                "description": "List only NeonPanel forecasts in these statuses. Omit to list approved forecasts and the automatic runs."
+                "description": "List only NeonPanel forecasts in these statuses. Omit to list the approved forecasts of people and the automatic runs. With a status, forecasts written by the forecasting job are listed too, as dataset 'auto'."
               }
             },
             "required": [
