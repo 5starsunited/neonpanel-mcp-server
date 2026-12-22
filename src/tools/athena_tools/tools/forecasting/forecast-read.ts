@@ -1,6 +1,6 @@
 import { runLakehouseQuery } from '../supply_chain/lakehouse';
 import { resolveCompanyUuid } from '../supply_chain/planning-rest';
-import { listForecasts, type ForecastListFilters, type ForecastListItem } from './write_sales_forecast/forecast-api';
+import { getForecast, listForecastHeaders, type ForecastHeader, type ForecastItem, type ForecastStatus } from './forecast-api';
 
 /**
  * Shared sources of the forecasting read tools.
@@ -9,30 +9,31 @@ import { listForecasts, type ForecastListFilters, type ForecastListItem } from '
  *   period of the forecasting Glue job's runs, deduplicated (newest updated_at per row) and with
  *   ClickHouse's 24-month calc_period TTL. The tools read it rather than lh_marts.sales_forecast_current
  *   because they also need past months (run history, actuals, runs pinned to an old calc_period).
- * - Manual forecasts: the NeonPanel Forecast API (Aurora forecasts_v2), read live so a row written
- *   with forecasting_write_sales_forecast shows up at once. The mart's manual rows (dataset 'manual')
- *   are never read, so nothing is counted twice.
+ * - Forecast plans: the NeonPanel Forecasts API (Aurora forecasts_v2), read live so an approval shows
+ *   up at once. Only an approved forecast is the plan of its marketplace and sales channel and outranks
+ *   the automatic runs; a draft or superseded one is read only when it is asked for by its uuid. The
+ *   mart's own copy of them (dataset 'manual') is never read, so nothing is counted twice.
  */
 
-/** One forecast row in the shape of lh_marts.sales_forecast_current. */
+/** One month of one item of a forecast plan. */
 export type ForecastRow = {
   company_id: number;
-  inventory_id: number | null;
+  forecast_uuid: string;
+  forecast_status: ForecastStatus;
+  inventory_id: number;
   sku: string | null;
-  amazon_marketplace_id: string | null;
-  country_code: string | null;
+  country_code: string;
   sales_channel: string | null;
   forecast_period: string;
   units_sold: number;
-  sales_amount: number;
+  /** units x price; null when the item has units but no price. */
+  sales_amount: number | null;
   currency: string | null;
-  dataset: string;
   scenario_uuid: string | null;
   scenario_id: number | null;
   scenario_name: string | null;
   calc_period: string | null;
   updated_at: string | null;
-  origin: string | null;
 };
 
 export type ForecastReference = {
@@ -88,57 +89,194 @@ export function formatTimestamp(value: unknown): string | null {
   return date.toISOString().replace('T', ' ').slice(0, 23);
 }
 
-export function toManualForecastRow(
-  item: ForecastListItem,
-  companyId: number,
-  reference: ForecastReference | null,
-): ForecastRow {
-  const scenarioId = item.scenario && Number.isInteger(Number(item.scenario.id)) ? Number(item.scenario.id) : null;
-  const scenario = scenarioId !== null ? reference?.scenarios.get(scenarioId) : undefined;
-  const countryCode = nullableString(item.marketplace)?.toUpperCase() ?? null;
-  const updatedAt = formatTimestamp(item.updated_at);
-  return {
-    company_id: companyId,
-    inventory_id: item.inventory_id === null || item.inventory_id === undefined ? null : Number(item.inventory_id),
-    sku: nullableString(item.sku),
-    amazon_marketplace_id: countryCode ? reference?.marketplaceIds.get(countryCode) ?? null : null,
-    country_code: countryCode,
-    sales_channel: nullableString(item.sales_channel),
-    forecast_period: String(item.period),
-    units_sold: Number(item.units_sold ?? 0) || 0,
-    sales_amount: Number(item.sales_amount ?? 0) || 0,
-    currency: nullableString(item.currency),
-    dataset: 'manual',
-    scenario_uuid: scenario?.uuid ?? null,
-    scenario_id: scenarioId,
-    scenario_name: nullableString(item.scenario?.name) ?? scenario?.name ?? null,
-    calc_period: updatedAt ? updatedAt.slice(0, 7) : null,
-    updated_at: updatedAt,
-    origin: nullableString(item.origin),
-  };
+/** The dataset name of forecast plans in the tools' output and selectors, as in the Lakehouse marts. */
+export const PLAN_DATASET = 'manual';
+
+/** A forecast with its items. */
+export type ForecastPlan = { company_id: number; header: ForecastHeader; items: ForecastItem[] };
+
+/** Month `offset` months after `period` (YYYY-MM). */
+export function addMonths(period: string, offset: number): string {
+  const months = Number(period.slice(0, 4)) * 12 + Number(period.slice(5, 7)) - 1 + offset;
+  return `${String(Math.floor(months / 12)).padStart(4, '0')}-${String((months % 12) + 1).padStart(2, '0')}`;
+}
+
+/** The label of a forecast in the comparison output, also accepted as a selector. */
+export function planLabel(uuid: string): string {
+  return `${PLAN_DATASET}:${uuid}`;
 }
 
 /**
- * Live manual forecast rows of a company. A failure (e.g. the user lacks the forecasts permission)
- * does not fail the read tool: it returns no manual rows and a warning instead.
+ * The forecasts a request asks for. Without selectors: the approved ones. 'manual' is the approved
+ * ones too; a forecast uuid (or 'manual:<uuid>') is that forecast in any status. Any other selector
+ * (method, scenario name / id / uuid) names automatic runs: the scenario of a plan's item only tells
+ * how it was forecast, and by default is the same system scenario the automatic runs use.
  */
-export async function fetchManualForecastRows(
+export function selectForecasts(headers: ForecastHeader[], selectors: string[]): ForecastHeader[] {
+  const wanted = new Set(selectors.map((value) => value.trim().toLowerCase()).filter((value) => value.length > 0));
+  const approved = wanted.size === 0 || wanted.has(PLAN_DATASET);
+  return headers.filter((header) => (approved && header.status === 'approved') || isPinned(header, wanted));
+}
+
+function isPinned(header: ForecastHeader, wanted: Set<string>): boolean {
+  const uuid = header.uuid.toLowerCase();
+  return wanted.has(uuid) || wanted.has(planLabel(uuid));
+}
+
+/** Whether one of the selectors is the uuid of this forecast. */
+export function isPinnedForecast(header: ForecastHeader, selectors: string[]): boolean {
+  return isPinned(header, new Set(selectors.map((value) => value.trim().toLowerCase())));
+}
+
+/**
+ * Drafts of plans that have no approved forecast: the user may expect their numbers to apply.
+ * Null when there are none.
+ */
+export function unapprovedDraftsWarning(headers: ForecastHeader[]): string | null {
+  const planKey = (header: ForecastHeader) => `${header.marketplace}|${header.sales_channel ?? ''}`.toLowerCase();
+  const approved = new Set(headers.filter((header) => header.status === 'approved').map(planKey));
+  const drafts = headers.filter((header) => header.status === 'draft' && !approved.has(planKey(header)));
+  if (drafts.length === 0) return null;
+  const shown = drafts.slice(0, 5).map((header) => `${header.uuid} (${header.marketplace} ${header.sales_channel ?? ''} from ${header.period})`);
+  const more = drafts.length > shown.length ? ` and ${drafts.length - shown.length} more` : '';
+  return `Not applied: ${drafts.length} draft forecast(s) with no approved forecast for their marketplace and sales channel. Only an approved forecast overrides the automatic one. Drafts: ${shown.join(', ')}${more}.`;
+}
+
+const PARALLEL_READS = 4;
+
+export type ForecastPlanRequest = {
+  selectors: string[];
+  /** Lower-cased; empty means all. */
+  countryCodes?: string[];
+  salesChannels?: string[];
+};
+
+export function matchesHeaderFilters(header: ForecastHeader, request: Pick<ForecastPlanRequest, 'countryCodes' | 'salesChannels'>): boolean {
+  const countryCodes = request.countryCodes ?? [];
+  const salesChannels = request.salesChannels ?? [];
+  return (
+    (countryCodes.length === 0 || countryCodes.includes(header.marketplace.trim().toLowerCase())) &&
+    (salesChannels.length === 0 || salesChannels.includes((header.sales_channel ?? '').trim().toLowerCase()))
+  );
+}
+
+/**
+ * The forecasts of a company that a request asks for, with their items, and the headers of all of
+ * them. A failure (e.g. the user lacks the permission) does not fail the read tool: it is a warning,
+ * and what could be read is returned.
+ */
+export async function loadForecastPlans(
   token: string,
   companyId: number,
-  reference: Promise<ForecastReference | null>,
-  filters: ForecastListFilters = {},
-): Promise<{ rows: ForecastRow[]; warnings: string[] }> {
+  request: ForecastPlanRequest,
+): Promise<{ plans: ForecastPlan[]; headers: ForecastHeader[]; warnings: string[] }> {
+  const warnings: string[] = [];
+  const plans: ForecastPlan[] = [];
+  let headers: ForecastHeader[] = [];
+  const describe = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+  let companyUuid: string;
   try {
-    const companyUuid = await resolveCompanyUuid({ company_id: companyId }, token);
-    const [listed, ref] = await Promise.all([listForecasts(token, companyUuid, filters), reference]);
-    const warnings = listed.truncated
-      ? [`Only the first ${listed.rows.length} of ${listed.total} manual forecast rows were read from the NeonPanel Forecast API.`]
-      : [];
-    return { rows: listed.rows.map((item) => toManualForecastRow(item, companyId, ref)), warnings };
+    companyUuid = await resolveCompanyUuid({ company_id: companyId }, token);
+    headers = await listForecastHeaders(token, companyUuid);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return { rows: [], warnings: [`Manual forecasts could not be read from the NeonPanel Forecast API; showing automatic forecasts only. ${message}`] };
+    return {
+      plans,
+      headers: [],
+      warnings: [`Forecast plans of company ${companyId} could not be read from the NeonPanel Forecasts API; showing automatic forecasts only. ${describe(error)}`],
+    };
   }
+
+  const matching = headers.filter((header) => matchesHeaderFilters(header, request));
+  const selected = selectForecasts(matching, request.selectors);
+  for (let index = 0; index < selected.length; index += PARALLEL_READS) {
+    const batch = selected.slice(index, index + PARALLEL_READS);
+    const results = await Promise.allSettled(batch.map((header) => getForecast(token, companyUuid, header.uuid)));
+    results.forEach((result, position) => {
+      if (result.status === 'fulfilled') {
+        plans.push({ company_id: companyId, ...result.value });
+      } else {
+        const header = batch[position];
+        warnings.push(`Forecast ${header.uuid} (${header.marketplace} ${header.sales_channel ?? ''}, ${header.status}) could not be read and is missing from the result. ${describe(result.reason)}`);
+      }
+    });
+  }
+
+  if (request.selectors.length === 0 || request.selectors.some((value) => value.trim().toLowerCase() === PLAN_DATASET)) {
+    const drafts = unapprovedDraftsWarning(matching);
+    if (drafts) warnings.push(drafts);
+  }
+  for (const selector of request.selectors) {
+    const value = selector.trim().toLowerCase();
+    if (value.startsWith(`${PLAN_DATASET}:`) && !matching.some((header) => planLabel(header.uuid.toLowerCase()) === value)) {
+      warnings.push(`No forecast ${selector.trim()} in company ${companyId} for the given filters.`);
+    }
+  }
+  return { plans, headers, warnings };
+}
+
+/** The months of a plan's items, optionally of some inventory items only. */
+export function expandPlan(plan: ForecastPlan, reference: ForecastReference | null, inventoryIds?: Set<number>): ForecastRow[] {
+  const { header } = plan;
+  const updatedAt = formatTimestamp(header.updated_at);
+  const rows: ForecastRow[] = [];
+  for (const item of plan.items) {
+    if (inventoryIds && !inventoryIds.has(item.inventory_id)) continue;
+    const scenarioId = item.scenario ? Number(item.scenario.id) : null;
+    const scenario = scenarioId === null ? undefined : reference?.scenarios.get(scenarioId);
+    item.units.forEach((units, month) => {
+      rows.push({
+        company_id: plan.company_id,
+        forecast_uuid: header.uuid,
+        forecast_status: header.status,
+        inventory_id: item.inventory_id,
+        sku: nullableString(item.sku),
+        country_code: header.marketplace.toUpperCase(),
+        sales_channel: nullableString(header.sales_channel),
+        forecast_period: addMonths(header.period, month),
+        units_sold: units,
+        sales_amount: units === 0 ? 0 : item.price === null ? null : units * item.price,
+        currency: nullableString(header.currency),
+        scenario_uuid: scenario?.uuid ?? null,
+        scenario_id: scenarioId,
+        scenario_name: nullableString(item.scenario?.name) ?? scenario?.name ?? null,
+        calc_period: updatedAt ? updatedAt.slice(0, 7) : null,
+        updated_at: updatedAt,
+      });
+    });
+  }
+  return rows;
+}
+
+/** Sales of items without a price are unknown: they are left out of totals, and the caller says so. */
+export function missingPriceWarning(rows: ForecastRow[]): string | null {
+  const items = new Set(rows.filter((row) => row.sales_amount === null).map((row) => `${row.forecast_uuid}:${row.inventory_id}`));
+  return items.size === 0
+    ? null
+    : `${items.size} forecast item(s) have units but no price: their sales_amount is unknown (null) and left out of sales totals.`;
+}
+
+/** Units and sales summed so that units without a known price don't distort the unit price. */
+export type Amounts = { units_sold: number; sales_amount: number | null; priced_units: number };
+
+export function emptyAmounts(): Amounts {
+  return { units_sold: 0, sales_amount: null, priced_units: 0 };
+}
+
+export function addAmounts(total: Amounts, units: number, sales: number | null, pricedUnits = sales === null ? 0 : units): void {
+  total.units_sold += units;
+  if (sales === null) return;
+  total.sales_amount = (total.sales_amount ?? 0) + sales;
+  total.priced_units += pricedUnits;
+}
+
+/** The amounts as the tools return them. */
+export function amountFields(total: Amounts) {
+  return {
+    units_sold: Math.round(total.units_sold),
+    sales_amount: total.sales_amount === null ? null : round(total.sales_amount, 2),
+    unit_price: total.sales_amount === null ? null : unitPrice(total.priced_units, total.sales_amount),
+  };
 }
 
 /** Reference data is optional decoration (scenario uuid, Amazon marketplace id): never fail on it. */
@@ -147,85 +285,6 @@ export function loadForecastReferenceSafe(companyId: number, warnings: string[])
     warnings.push(`Scenario/marketplace reference data unavailable: ${error instanceof Error ? error.message : String(error)}`);
     return null;
   });
-}
-
-/** Manual rows of several companies (one Forecast API read per company, in parallel). */
-export async function fetchManualForecastRowsByCompany(
-  token: string,
-  companyIds: number[],
-  filters: ForecastListFilters,
-  warnings: string[],
-): Promise<Map<number, ForecastRow[]>> {
-  const results = await Promise.all(
-    [...new Set(companyIds)].map(async (companyId) => {
-      const companyWarnings: string[] = [];
-      const reference = loadForecastReferenceSafe(companyId, companyWarnings);
-      const manual = await fetchManualForecastRows(token, companyId, reference, filters);
-      return { companyId, rows: manual.rows, warnings: [...companyWarnings, ...manual.warnings] };
-    }),
-  );
-  const byCompany = new Map<number, ForecastRow[]>();
-  for (const result of results) {
-    byCompany.set(result.companyId, result.rows);
-    warnings.push(...result.warnings);
-  }
-  return byCompany;
-}
-
-/**
- * A manual plan is one run per scenario: forecasts_v2 rows are overwritten in place (no run history)
- * and each carries its own updated_at, so the run is dated by its newest row.
- */
-export type ManualRun = {
-  scenario_uuid: string | null;
-  scenario_id: number | null;
-  scenario_name: string | null;
-  calc_period: string | null;
-  updated_at: string | null;
-  rows: ForecastRow[];
-};
-
-export function groupManualRuns(rows: ForecastRow[]): ManualRun[] {
-  const byScenario = new Map<string, ForecastRow[]>();
-  for (const row of rows) {
-    const key = row.scenario_id !== null ? `id:${row.scenario_id}` : `name:${row.scenario_name ?? ''}`;
-    const group = byScenario.get(key);
-    if (group) group.push(row);
-    else byScenario.set(key, [row]);
-  }
-  return [...byScenario.values()].map((group) => {
-    const updatedAt = group.map((row) => row.updated_at ?? '').sort().at(-1) || null;
-    const first = group[0];
-    return {
-      scenario_uuid: first.scenario_uuid,
-      scenario_id: first.scenario_id,
-      scenario_name: first.scenario_name,
-      calc_period: updatedAt ? updatedAt.slice(0, 7) : null,
-      updated_at: updatedAt,
-      rows: group,
-    };
-  });
-}
-
-/** The label a manual scenario has always had in the comparison output: 'manual:<scenario_uuid>'. */
-export function manualScenarioLabel(row: Pick<ForecastRow, 'scenario_uuid' | 'scenario_id'>): string {
-  return `manual:${row.scenario_uuid ?? (row.scenario_id !== null ? String(row.scenario_id) : 'unknown')}`;
-}
-
-/**
- * Whether a row belongs to one of the requested scenarios. Selectors match the dataset/method
- * ('rwlt_monthly_plan', 'manual'), the scenario uuid, the scenario name or the numeric scenario id,
- * case-insensitively, plus any extra labels (e.g. 'manual:<uuid>').
- */
-export function matchesScenarioSelector(
-  selectors: string[],
-  row: Pick<ForecastRow, 'dataset' | 'scenario_uuid' | 'scenario_id' | 'scenario_name'>,
-  extraLabels: string[] = [],
-): boolean {
-  if (selectors.length === 0) return true;
-  const wanted = new Set(selectors.map((value) => value.trim().toLowerCase()).filter((value) => value.length > 0));
-  const candidates = [row.dataset, row.scenario_uuid, row.scenario_name, row.scenario_id === null ? null : String(row.scenario_id), ...extraLabels];
-  return candidates.some((candidate) => candidate !== null && candidate !== undefined && wanted.has(String(candidate).trim().toLowerCase()));
 }
 
 export function round(value: number, digits: number): number {

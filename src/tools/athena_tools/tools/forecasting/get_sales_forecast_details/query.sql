@@ -3,8 +3,8 @@
 -- - lh_marts.inventory_planning_core: latest snapshot of the items, with lh_marts.sku_dimensions for
 --   the product attributes;
 -- - lh_marts.sales_forecast_all: automatic forecasts and actuals for every period (deduplicated by the
---   mart). Its manual rows are left out; register.ts reads manual forecasts live from the NeonPanel
---   Forecast API and lays them over the automatic plan (a manual forecast outranks any automatic run).
+--   mart). Its manual rows are left out; register.ts reads approved forecasts live from the NeonPanel
+--   Forecast API and lays them over the automatic plan (an approved forecast outranks any automatic run).
 -- One row per snapshot item. The selected automatic run's plan and the actuals come back as JSON
 -- arrays of {currency, period, units_sold, sales_amount}; register.ts splits the rows by currency and
 -- builds the series (detail) or the per-period group totals (grouped).

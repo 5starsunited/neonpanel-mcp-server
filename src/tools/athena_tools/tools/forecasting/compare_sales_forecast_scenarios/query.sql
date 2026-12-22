@@ -1,7 +1,7 @@
 -- Tool: forecasting_compare_sales_forecast_scenarios (detail mode)
 -- Sources (Athena): items.sql (lh_marts.inventory_planning_core + lh_marts.sku_dimensions) and
---   lh_marts.sales_forecast_all (automatic runs and actuals, every period). Manual forecasts are read
---   live from the NeonPanel Forecast API and merged by register.ts, so the mart's manual rows are left out.
+--   lh_marts.sales_forecast_all (automatic runs and actuals, every period). NeonPanel forecasts are read
+--   live from the NeonPanel Forecasts API and merged by register.ts, so the mart's manual rows are left out.
 -- One row per item x series x scenario x run x period x currency; the most recent rows only.
 -- Notes:
 -- - company_id filtering is REQUIRED for authorization.

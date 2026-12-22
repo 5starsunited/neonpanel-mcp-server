@@ -1,7 +1,7 @@
 -- Tool: forecasting_compare_sales_forecast_scenarios (selected items)
 -- Source: lh_marts.inventory_planning_core (latest snapshot) with lh_marts.sku_dimensions for the
 --   product attributes. Inlined as the items CTE of query.sql / query_grouped.sql, and run on its own
---   so register.ts can attach the item attributes to the manual forecasts (NeonPanel Forecast API).
+--   so register.ts can attach the item attributes to the NeonPanel forecasts (NeonPanel Forecasts API).
 -- One row per company x SKU x marketplace (lowest inventory_id), at most {{max_items}} (0 = all).
 -- Notes:
 -- - company_id filtering is REQUIRED for authorization.
