@@ -6,7 +6,7 @@
 --   mart). Its manual rows are left out; register.ts reads approved forecasts live from the NeonPanel
 --   Forecast API and lays them over the automatic plan (an approved forecast outranks any automatic run).
 -- One row per snapshot item. The selected automatic run's plan and the actuals come back as JSON
--- arrays of {currency, period, units_sold, sales_amount}; register.ts splits the rows by currency and
+-- arrays of {currency, period, units_sold, sales_amount} (the plan's also by country_code); register.ts splits the rows by currency and
 -- builds the series (detail) or the per-period group totals (grouped).
 -- Notes:
 -- - company_id filtering is REQUIRED for authorization.
@@ -76,18 +76,19 @@ forecast_latest_rows AS (
 forecast_item_periods AS (
   SELECT
     company_id, inventory_id, coalesce(currency, 'UNKNOWN') AS currency, forecast_period,
+    upper(trim(coalesce(country_code, ''))) AS country_code,
     max(calc_period) AS run_calc_period, max(updated_at) AS run_updated_at, max(dataset) AS dataset,
     max(scenario_uuid) AS scenario_uuid, max(scenario_id) AS scenario_id, max(sku) AS sku,
     sum(coalesce(units_sold, 0e0)) AS units_sold, sum(coalesce(sales_amount, 0e0)) AS sales_amount
   FROM forecast_latest_rows
-  GROUP BY company_id, inventory_id, coalesce(currency, 'UNKNOWN'), forecast_period
+  GROUP BY company_id, inventory_id, coalesce(currency, 'UNKNOWN'), forecast_period, upper(trim(coalesce(country_code, '')))
 ),
 forecast_item_plan AS (
   SELECT
     company_id, inventory_id, max(run_calc_period) AS run_calc_period, max(run_updated_at) AS run_updated_at,
     max(dataset) AS dataset, max(scenario_uuid) AS scenario_uuid, max(scenario_id) AS scenario_id, max(sku) AS sku,
-    json_format(CAST(array_agg(CAST(ROW(currency, forecast_period, units_sold, sales_amount)
-      AS ROW(currency varchar, period varchar, units_sold double, sales_amount double))) AS JSON)) AS auto_plan_json
+    json_format(CAST(array_agg(CAST(ROW(currency, forecast_period, country_code, units_sold, sales_amount)
+      AS ROW(currency varchar, period varchar, country_code varchar, units_sold double, sales_amount double))) AS JSON)) AS auto_plan_json
   FROM forecast_item_periods
   GROUP BY company_id, inventory_id
 ),
