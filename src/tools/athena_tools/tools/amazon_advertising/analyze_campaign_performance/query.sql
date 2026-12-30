@@ -11,6 +11,11 @@
 -- through time_window_start).
 -- Money: `cost` / `attributed_sales` are in the campaign currency; `currency_rate` is that day's
 -- native -> USD rate (NULL for USD), so USD = amount * COALESCE(currency_rate, 1.0).
+-- Keywords: Marketing Stream splits traffic and conversions. Conversion rows carry only
+-- target_keyword_id (no keyword text or match type), so both are restored from the traffic rows
+-- of the same keyword id (kw_dim) BEFORE filtering or grouping; otherwise every sale lands on a
+-- NULL-keyword row and each keyword shows spend with zero sales. Sales whose id has no traffic row
+-- in the window stay on the NULL keyword rather than being dropped.
 -- History: rows exist only from the first ads_athena run onward (plus the frozen ads_v1 slices);
 -- older periods may be empty for some companies.
 WITH params AS (
@@ -32,6 +37,27 @@ WITH params AS (
     CAST({{periods_back}} AS INTEGER) AS periods_back
 ),
 
+-- ─── Keyword id → keyword text / match type (one row per id, so the join never duplicates) ──
+-- Deliberately ignores the optional filters: a filter on e.g. purchased ASIN must not remove the
+-- traffic row that names the keyword.
+kw_dim AS (
+  SELECT
+    d.company_id,
+    d.target_keyword_id,
+    max(nullif(d.target_keyword, '')) AS target_keyword,
+    max(nullif(d.match_type, ''))     AS match_type
+  FROM "{{catalog}}"."amazon_ads"."ads_dataset" AS d
+  CROSS JOIN params p
+  WHERE
+    d.dataset IN ('sponsored_products', 'sponsored_display', 'sponsored_brands',
+                  'sp_advertised_product', 'sd_advertised_product', 'sb_ads')
+    AND contains(p.company_ids, d.company_id)
+    AND nullif(d.target_keyword_id, '') IS NOT NULL
+    AND d.time_window_start >= CAST(COALESCE(p.start_date, date_add('week', -(p.periods_back + 2), current_date)) AS TIMESTAMP)
+    AND d.time_window_start <  CAST(date_add('day', 1, COALESCE(p.end_date, current_date)) AS TIMESTAMP)
+  GROUP BY d.company_id, d.target_keyword_id
+),
+
 -- ─── Normalise + broad date prefilter + optional filters ────────────────────
 enriched AS (
   SELECT
@@ -45,9 +71,9 @@ enriched AS (
     a.campaign_name                                         AS campaign_name,
     a.campaign_id                                           AS campaign_id,
     a.ad_group_name                                         AS ad_group_name,
-    a.target_keyword                                        AS target_keyword,
+    COALESCE(nullif(a.target_keyword, ''), k.target_keyword) AS target_keyword,
     a.placement                                             AS placement,
-    a.match_type                                            AS match_type,
+    COALESCE(nullif(a.match_type, ''), k.match_type)         AS match_type,
     a.currency                                              AS currency,
     a.company_id                                            AS company_id,
     a.advertised_asin                                       AS advertised_asin,
@@ -76,6 +102,9 @@ enriched AS (
 
   FROM "{{catalog}}"."amazon_ads"."ads_dataset" AS a
   CROSS JOIN params p
+  LEFT JOIN kw_dim AS k
+    ON k.company_id = a.company_id
+   AND k.target_keyword_id = a.target_keyword_id
 
   WHERE
     -- Ad rows only: the table also holds `placed_orders` (organic) rows.
@@ -123,11 +152,11 @@ enriched AS (
       cardinality(p.target_keywords) = 0
       OR CASE p.keyword_match_type
            WHEN 'exact' THEN
-             any_match(p.target_keywords, t -> lower(t) = lower(a.target_keyword))
+             any_match(p.target_keywords, t -> lower(t) = lower(COALESCE(nullif(a.target_keyword, ''), k.target_keyword)))
            WHEN 'starts_with' THEN
-             any_match(p.target_keywords, t -> lower(a.target_keyword) LIKE lower(t) || '%')
+             any_match(p.target_keywords, t -> lower(COALESCE(nullif(a.target_keyword, ''), k.target_keyword)) LIKE lower(t) || '%')
            ELSE -- 'contains'
-             any_match(p.target_keywords, t -> lower(a.target_keyword) LIKE '%' || lower(t) || '%')
+             any_match(p.target_keywords, t -> lower(COALESCE(nullif(a.target_keyword, ''), k.target_keyword)) LIKE '%' || lower(t) || '%')
          END
     )
 
@@ -140,7 +169,7 @@ enriched AS (
     -- Optional match type filter
     AND (
       cardinality(p.match_types) = 0
-      OR any_match(p.match_types, mt -> lower(mt) = lower(a.match_type))
+      OR any_match(p.match_types, mt -> lower(mt) = lower(COALESCE(nullif(a.match_type, ''), k.match_type)))
     )
 
     -- ASIN dimension filters (purchased/advertised ASIN, product family, brand)
